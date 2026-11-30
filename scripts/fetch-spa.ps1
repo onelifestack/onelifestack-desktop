@@ -32,12 +32,15 @@ if ($commit -notmatch '^[0-9a-f]{40}$') { throw 'SPA_COMMIT must hold one full 4
 $cache = if ($env:OLS_SPA_CACHE) { $env:OLS_SPA_CACHE } else { Join-Path $root '.cache\onelifestack-app' }
 $repo = if ($env:OLS_SPA_REPO) { $env:OLS_SPA_REPO } else { 'https://github.com/onelifestack/onelifestack-app.git' }
 
-$auth = @()
+$header = $null
 if ($env:OLS_SPA_TOKEN) {
   $basic = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$($env:OLS_SPA_TOKEN)"))
   if ($env:GITHUB_ACTIONS) { Write-Host "::add-mask::$basic" }  # CI masks the raw secret, not this encoding of it
-  $auth = @('-c', "http.https://github.com/.extraheader=AUTHORIZATION: basic $basic")
+  $header = "AUTHORIZATION: basic $basic"
+  Remove-Variable basic
 }
+# the SPA's npm install and build run third-party code: the token is gone before they start
+Remove-Item Env:OLS_SPA_TOKEN -ErrorAction SilentlyContinue
 
 if (-not (Test-Path -LiteralPath (Join-Path $cache '.git'))) { Invoke-Native git @('init', '-q', $cache) 'git init' }
 # (5.1 turns redirected stderr of a native command into an error under 'Stop')
@@ -49,7 +52,16 @@ if ($hasOrigin) { Invoke-Native git @('-C', $cache, 'remote', 'set-url', 'origin
 else { Invoke-Native git @('-C', $cache, 'remote', 'add', 'origin', $repo) 'git remote add' }
 # the clone is someone else's code: never run its hooks
 $noHooks = @('-c', 'core.hooksPath=NUL')
-Invoke-Native git (@('-C', $cache) + $auth + $noHooks + @('fetch', '-q', '--depth', '1', 'origin', $commit)) "git fetch of $commit"
+# the header goes in through git's environment config for this one command, so it is in no command line
+if ($header) {
+  $env:GIT_CONFIG_COUNT = '1'; $env:GIT_CONFIG_KEY_0 = 'http.https://github.com/.extraheader'; $env:GIT_CONFIG_VALUE_0 = $header
+}
+try {
+  Invoke-Native git (@('-C', $cache) + $noHooks + @('fetch', '-q', '--depth', '1', 'origin', $commit)) "git fetch of $commit"
+} finally {
+  Remove-Item Env:GIT_CONFIG_COUNT, Env:GIT_CONFIG_KEY_0, Env:GIT_CONFIG_VALUE_0 -ErrorAction SilentlyContinue
+  $header = $null
+}
 Invoke-Native git (@('-C', $cache) + $noHooks + @('checkout', '-q', '--force', $commit)) "git checkout of $commit"
 $head = (& git -C $cache rev-parse HEAD).Trim()
 if ($head -ne $commit) { throw "checked out $head, wanted $commit" }

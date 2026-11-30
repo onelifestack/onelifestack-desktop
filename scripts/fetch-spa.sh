@@ -19,18 +19,27 @@ if ! [[ $commit =~ ^[0-9a-f]{40}$ ]]; then echo "SPA_COMMIT must hold one full 4
 cache=${OLS_SPA_CACHE:-$root/.cache/onelifestack-app}
 repo=${OLS_SPA_REPO:-https://github.com/onelifestack/onelifestack-app.git}
 
-auth=()
+header=""
 if [ -n "${OLS_SPA_TOKEN:-}" ]; then
   basic=$(printf 'x-access-token:%s' "$OLS_SPA_TOKEN" | base64 | tr -d '\n')
-  [ -n "${GITHUB_ACTIONS:-}" ] && echo "::add-mask::$basic"  # CI masks the raw secret, not this encoding of it
-  auth=(-c "http.https://github.com/.extraheader=AUTHORIZATION: basic $basic")
+  if [ -n "${GITHUB_ACTIONS:-}" ]; then echo "::add-mask::$basic"; fi  # CI masks the raw secret, not this encoding of it
+  header="AUTHORIZATION: basic $basic"
 fi
+# the SPA's npm install and build run third-party code: the token is gone before they start
+unset OLS_SPA_TOKEN basic
 
 [ -d "$cache/.git" ] || git init -q "$cache"
 if git -C "$cache" remote get-url origin >/dev/null 2>&1; then git -C "$cache" remote set-url origin "$repo"
 else git -C "$cache" remote add origin "$repo"; fi
-# the clone is someone else's code: never run its hooks
-git -C "$cache" "${auth[@]}" -c core.hooksPath=/dev/null fetch -q --depth 1 origin "$commit"
+# the clone is someone else's code: never run its hooks. The header goes in through git's environment config for this
+# one command, so it is in no command line.
+if [ -n "$header" ]; then
+  GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader GIT_CONFIG_VALUE_0="$header" \
+    git -C "$cache" -c core.hooksPath=/dev/null fetch -q --depth 1 origin "$commit"
+else
+  git -C "$cache" -c core.hooksPath=/dev/null fetch -q --depth 1 origin "$commit"
+fi
+header=""
 git -C "$cache" -c core.hooksPath=/dev/null checkout -q --force "$commit"
 head=$(git -C "$cache" rev-parse HEAD)
 if [ "$head" != "$commit" ]; then echo "checked out $head, wanted $commit" >&2; exit 1; fi
