@@ -1,0 +1,13 @@
+{
+  "name": "onelifestack-desktop",
+  "private": true,
+  "license": "UNLICENSED",
+  "version": "0.1.0",
+  "scripts": {
+    "tauri": "tauri",
+    "fetch-spa": "bash scripts/fetch-spa.sh",
+    "fetch-spa:placeholder": "bash scripts/fetch-spa.sh --placeholder",
+    "wincheck": "node lab/wincheck.mjs"
+  },
+  "devDependencies": { "@tauri-apps/cli": "2.12.5" }
+}

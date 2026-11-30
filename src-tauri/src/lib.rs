@@ -1,0 +1,102 @@
+//! OneLifeStack for desktop, phase 1: one window with the pinned screen-time SPA (dist/, scripts/fetch-spa), its `/api`
+//! calls bridged to the server (bridge.rs), a tray with Open and Quit, one running copy, and start at login registered
+//! but left off until onboarding (phase 2) asks.
+pub mod bridge;
+pub mod tray;
+
+use tauri::{AppHandle, Manager, WebviewWindowBuilder, WindowEvent};
+
+/// Shows the main window, restores it if it was minimized and gives it focus.
+pub fn focus_main(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        if w.is_minimized().unwrap_or(false) {
+            let _ = w.unminimize();
+        }
+        let _ = w.set_focus();
+    }
+}
+
+pub fn run() {
+    let base = bridge::resolve_base(std::env::var("OLS_API_BASE").ok().as_deref());
+    tauri::Builder::default()
+        // one running copy: a second launch brings this one forward (has to be the first plugin)
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| focus_main(app)))
+        // registered only: nothing turns it on until onboarding asks (phase 2); the window has no permission for it
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
+        .manage(bridge::Bridge::new(base))
+        .invoke_handler(tauri::generate_handler![bridge::api_fetch])
+        .setup(|app| {
+            // the window is declared in tauri.conf.json with "create": false, so the bridge runs before the SPA
+            let conf = app.config().app.windows.iter().find(|w| w.label == "main").expect("main window in tauri.conf.json").clone();
+            let window = WebviewWindowBuilder::from_config(app.handle(), &conf)?
+                .initialization_script(bridge::BRIDGE_JS)
+                .build()?;
+            // closing the window keeps OneLifeStack in the tray; Quit there ends it
+            let w = window.clone();
+            window.on_window_event(move |e| {
+                if let WindowEvent::CloseRequested { api, .. } = e {
+                    api.prevent_close();
+                    let _ = w.hide();
+                }
+            });
+            tray::build(app.handle())?;
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running OneLifeStack");
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    fn conf() -> Value {
+        serde_json::from_str(include_str!("../tauri.conf.json")).unwrap()
+    }
+
+    #[test]
+    fn identity() {
+        let c = conf();
+        assert_eq!(c["identifier"], "com.onelifestack.desktop");
+        assert_eq!(c["productName"], "OneLifeStack");
+    }
+
+    #[test]
+    fn main_window_is_built_in_setup_with_the_brand_background() {
+        let w = &conf()["app"]["windows"][0];
+        assert_eq!(w["label"], "main");
+        assert_eq!(w["create"], false, "setup() builds it, with the /api bridge");
+        assert_eq!(w["dragDropEnabled"], false);
+        assert_eq!(w["backgroundColor"], "#f2f7f1");
+    }
+
+    #[test]
+    fn window_permissions_stay_at_core_default() {
+        let cap: Value = serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        assert_eq!(cap["permissions"], serde_json::json!(["core:default"]));
+    }
+
+    #[test]
+    fn content_policy_keeps_the_page_to_itself() {
+        let csp = conf()["app"]["security"]["csp"].as_str().unwrap().to_string();
+        assert!(csp.contains("default-src 'self'"));
+        assert!(csp.contains("connect-src 'self' ipc: http://ipc.localhost"));
+        assert!(!csp.contains("unsafe-eval"));
+        assert!(!csp.contains("homelab"), "the server is reached through the bridge, never by the page");
+    }
+
+    #[test]
+    fn installer_is_per_user_nsis() {
+        let b = &conf()["bundle"];
+        assert_eq!(b["targets"], serde_json::json!(["nsis"]));
+        assert_eq!(b["windows"]["nsis"]["installMode"], "currentUser");
+    }
+
+    #[test]
+    fn spa_pin_is_one_full_commit() {
+        let pin = include_str!("../../SPA_COMMIT").trim();
+        assert_eq!(pin.len(), 40);
+        assert!(pin.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    }
+}

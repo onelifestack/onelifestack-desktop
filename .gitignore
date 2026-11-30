@@ -1,0 +1,9 @@
+node_modules
+# the SPA build (scripts/fetch-spa), never committed
+dist
+# the onelifestack-app clone fetch-spa builds from
+.cache
+target
+src-tauri/gen
+.desk
+lab/shots

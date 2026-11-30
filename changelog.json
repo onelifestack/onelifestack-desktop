@@ -1,0 +1,5 @@
+{
+  "releases": [
+    { "version": "0.1.0", "date": "2026-12-01", "title": "The first build.", "changes": ["**OneLifeStack** opens your screen-time app in its own window, with a tray icon to open and quit it."] }
+  ]
+}

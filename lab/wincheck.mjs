@@ -1,0 +1,148 @@
+// Window check on Windows (desktop-pipeline docs/WINDOWS-CHECK.md, run on the Predator itself): starts the built app with
+// a scratch webview profile (never the owner's), drives it over the DevTools protocol and checks the phase 1 journey:
+//   1. the window shows the SPA's Welcome screen, reached through the /api bridge (GET /api/auth/me answers 401 from the server)
+//   2. a second launch exits and leaves one copy running
+//   3. after a restart, Welcome again
+// Pictures are the page's own (Page.captureScreenshot): never the screen. They land in lab/shots/.
+// Usage: node lab/wincheck.mjs [path\to\OneLifeStack.exe]   (default target/release/onelifestack-desktop.exe)
+import { spawn } from "node:child_process";
+import { mkdirSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { join, resolve } from "node:path";
+
+const root = resolve(import.meta.dirname, "..");
+const exe = resolve(process.argv[2] ?? join(root, "target/release/onelifestack-desktop.exe"));
+const port = 9333;
+const scratch = join(root, ".desk/wincheck");
+const shots = join(root, "lab/shots");
+const WELCOME = "Your time, across your devices.";
+const results = [];
+const consoleLines = [];
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function record(name, ok, detail = "") {
+  results.push({ name, ok, detail });
+  console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? ` - ${detail}` : ""}`);
+}
+
+function launch() {
+  const env = {
+    ...process.env,
+    WEBVIEW2_USER_DATA_FOLDER: join(scratch, "webview"),
+    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`,
+  };
+  return spawn(exe, [], { env, stdio: "ignore" });
+}
+
+async function pageTarget(timeoutMs = 60000) {
+  const end = Date.now() + timeoutMs;
+  while (Date.now() < end) {
+    try {
+      const list = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+      const t = list.find((x) => x.type === "page" && /^https?:\/\/tauri\.localhost/.test(x.url));
+      if (t) return t;
+    } catch {}
+    await sleep(500);
+  }
+  throw new Error("no page on the debugging port");
+}
+
+async function connect(wsUrl) {
+  const ws = new WebSocket(wsUrl);
+  await new Promise((ok, bad) => { ws.onopen = ok; ws.onerror = bad; });
+  let id = 0;
+  const waiting = new Map();
+  ws.onmessage = (m) => {
+    const msg = JSON.parse(m.data);
+    if (msg.id && waiting.has(msg.id)) { waiting.get(msg.id)(msg); waiting.delete(msg.id); }
+    else if (msg.method === "Runtime.consoleAPICalled") consoleLines.push(`${msg.params.type}: ${msg.params.args.map((a) => a.value ?? a.description).join(" ")}`);
+    else if (msg.method === "Log.entryAdded") consoleLines.push(`${msg.params.entry.level}: ${msg.params.entry.text}`);
+  };
+  const send = (method, params = {}) => new Promise((ok) => { const i = ++id; waiting.set(i, ok); ws.send(JSON.stringify({ id: i, method, params })); });
+  await send("Runtime.enable");
+  await send("Log.enable");
+  return { send, close: () => ws.close() };
+}
+
+async function evaluate(cdp, expression) {
+  const r = await cdp.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+  return r.result?.result?.value;
+}
+
+async function waitWelcome(cdp, timeoutMs = 60000) {
+  const end = Date.now() + timeoutMs;
+  while (Date.now() < end) {
+    const s = await evaluate(cdp, "JSON.stringify({ path: location.pathname, text: document.body ? document.body.innerText : '' })");
+    const v = s ? JSON.parse(s) : null;
+    if (v && v.path === "/welcome" && v.text.includes(WELCOME)) return v;
+    await sleep(500);
+  }
+  const s = await evaluate(cdp, "JSON.stringify({ path: location.pathname, text: document.body ? document.body.innerText.slice(0, 300) : '' })");
+  throw new Error(`no Welcome screen; page: ${s}`);
+}
+
+async function shot(cdp, name) {
+  const r = await cdp.send("Page.captureScreenshot", { format: "png" });
+  const f = join(shots, name);
+  writeFileSync(f, Buffer.from(r.result.data, "base64"));
+  return f;
+}
+
+function stop(child) {
+  return new Promise((ok) => {
+    if (child.exitCode !== null) return ok();
+    child.once("exit", ok);
+    spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore" });
+  });
+}
+
+async function run(label, child) {
+  const t = await pageTarget();
+  const cdp = await connect(t.webSocketDebuggerUrl);
+  try {
+    const v = await waitWelcome(cdp);
+    record(`${label}: Welcome screen`, true, v.path);
+    const me = await evaluate(cdp, "fetch('/api/auth/me').then(r => r.status, e => 'rejected: ' + e)");
+    record(`${label}: /api reaches the server (GET /api/auth/me)`, me === 401, String(me));
+    const title = await evaluate(cdp, "document.title");
+    record(`${label}: page title`, typeof title === "string" && title.length > 0, title);
+    record(`${label}: picture`, true, await shot(cdp, `${label}-welcome.png`));
+  } finally {
+    cdp.close();
+  }
+  return child;
+}
+
+if (!existsSync(exe)) { console.error(`no app at ${exe}: build it first`); process.exit(2); }
+rmSync(scratch, { recursive: true, force: true });
+mkdirSync(scratch, { recursive: true });
+mkdirSync(shots, { recursive: true });
+
+let first;
+try {
+  first = launch();
+  await run("start", first);
+
+  // a second launch hands over to the running copy and exits
+  const second = launch();
+  const exited = await Promise.race([new Promise((ok) => second.once("exit", () => ok(true))), sleep(15000).then(() => false)]);
+  record("second launch exits (one copy)", exited);
+  if (!exited) await stop(second);
+  record("first copy still running", first.exitCode === null);
+
+  await stop(first);
+  await sleep(2000); // let msedgewebview2 let go of the profile
+  first = launch();
+  await run("restart", first);
+} catch (e) {
+  record("journey", false, e.message);
+} finally {
+  if (first) await stop(first);
+  await sleep(2000);
+  rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 1000 });
+}
+
+const problems = consoleLines.filter((l) => /^(error|warning)/i.test(l) || /Content Security Policy/i.test(l));
+if (problems.length) console.log(`console (${problems.length}):\n  ${problems.slice(0, 20).join("\n  ")}`);
+const failed = results.filter((r) => !r.ok).length;
+console.log(`${failed ? "FAIL" : "PASS"} window check: ${results.length - failed}/${results.length}`);
+process.exit(failed ? 1 : 0);

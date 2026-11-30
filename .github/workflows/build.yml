@@ -1,0 +1,65 @@
+name: Build
+
+# Rust tests and clippy, then the unsigned Windows installer, on every push to develop and every pull request.
+on:
+  push:
+    branches: [develop]
+  pull_request:
+  workflow_dispatch:
+
+# Read-only by default. Third-party actions are pinned to a commit; Dependabot proposes the bumps.
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # The native side's own tests. They compile against the placeholder page, so they don't need the SPA.
+  rust:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with: { key: tests }
+      - run: bash scripts/fetch-spa.sh --placeholder
+      - run: cargo test --workspace
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  # The installer with the pinned SPA (SPA_COMMIT). onelifestack-app is private: the repository secret
+  # OLS_SPA_TOKEN (a fine-grained token with Contents: read on onelifestack-app only) lets fetch-spa clone it.
+  installer:
+    needs: rust
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with: { node-version: 22, cache: npm }
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with: { toolchain: stable }
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with: { key: installer }
+      - name: SPA token
+        shell: bash
+        env: { OLS_SPA_TOKEN: '${{ secrets.OLS_SPA_TOKEN }}' }
+        run: |
+          if [ -z "$OLS_SPA_TOKEN" ]; then echo "::error::Set the OLS_SPA_TOKEN secret (read access to onelifestack-app) to build the installer."; exit 1; fi
+      - name: SPA at the pin
+        shell: pwsh
+        env: { OLS_SPA_TOKEN: '${{ secrets.OLS_SPA_TOKEN }}' }
+        run: ./scripts/fetch-spa.ps1
+      - run: npm ci
+      # Unsigned preview build (owner, plan 5): no code signing, no update signing.
+      - run: npm run tauri build -- --bundles nsis
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: onelifestack-desktop-windows
+          if-no-files-found: error
+          path: target/release/bundle/nsis/*.exe

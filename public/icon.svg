@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- the OneLifeStack mark (onelifestack-app BrandLogo: three layers and a sprout) on the brand green -->
+  <rect width="1024" height="1024" rx="224" fill="#2f6b4a"/>
+  <g transform="translate(160 150) scale(22)" fill="#f2f7f1">
+    <rect x="3" y="26" width="26" height="3.7" rx="1.85" opacity="0.38"/>
+    <rect x="3" y="21.4" width="26" height="3.7" rx="1.85" opacity="0.62"/>
+    <rect x="3" y="16.8" width="26" height="3.7" rx="1.85"/>
+    <path d="M16 17V9.5" fill="none" stroke="#f2f7f1" stroke-width="2.2" stroke-linecap="round"/>
+    <path d="M16 11.5c-4.2 0-6.4-2.2-6.4-5.6 4.2 0 6.4 2.2 6.4 5.6z"/>
+    <path d="M16 9c0-3.6 2-5.6 5.6-5.6 0 3.6-2 5.6-5.6 5.6z"/>
+  </g>
+</svg>
