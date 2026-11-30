@@ -103,6 +103,10 @@ async function run(label, child) {
     record(`${label}: Welcome screen`, true, v.path);
     const me = await evaluate(cdp, "fetch('/api/auth/me').then(r => r.status, e => 'rejected: ' + e)");
     record(`${label}: /api reaches the server (GET /api/auth/me)`, me === 401, String(me));
+    // a state-changing call the way the SPA makes one (csrf first, then POST): the bridge adds the XSRF header from its
+    // cookie jar, so the server must not refuse it with 403. Logging out with no session changes nothing.
+    const post = await evaluate(cdp, "fetch('/api/auth/csrf').then(() => fetch('/api/auth/logout', { method: 'POST', headers: { Accept: 'application/json' } })).then(r => r.status, e => 'rejected: ' + e)");
+    record(`${label}: POST through the bridge passes CSRF (POST /api/auth/logout)`, typeof post === "number" && post !== 403 && post < 500, String(post));
     const title = await evaluate(cdp, "document.title");
     record(`${label}: page title`, typeof title === "string" && title.length > 0, title);
     record(`${label}: picture`, true, await shot(cdp, `${label}-welcome.png`));

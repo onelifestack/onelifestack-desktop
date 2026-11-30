@@ -22,6 +22,7 @@ repo=${OLS_SPA_REPO:-https://github.com/onelifestack/onelifestack-app.git}
 auth=()
 if [ -n "${OLS_SPA_TOKEN:-}" ]; then
   basic=$(printf 'x-access-token:%s' "$OLS_SPA_TOKEN" | base64 | tr -d '\n')
+  [ -n "${GITHUB_ACTIONS:-}" ] && echo "::add-mask::$basic"  # CI masks the raw secret, not this encoding of it
   auth=(-c "http.https://github.com/.extraheader=AUTHORIZATION: basic $basic")
 fi
 

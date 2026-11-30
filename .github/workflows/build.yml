@@ -23,13 +23,25 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: stable
-          components: clippy
+        with: { toolchain: stable }
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with: { key: tests }
       - run: bash scripts/fetch-spa.sh --placeholder
       - run: cargo test --workspace
+
+  # Lints (warnings fail the job). Its own job, so a lint never holds back the installer.
+  clippy:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with: { key: clippy }
+      - run: bash scripts/fetch-spa.sh --placeholder
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
   # The installer with the pinned SPA (SPA_COMMIT). onelifestack-app is private: the repository secret

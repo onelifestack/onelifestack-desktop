@@ -7,6 +7,7 @@
     "tauri": "tauri",
     "fetch-spa": "bash scripts/fetch-spa.sh",
     "fetch-spa:placeholder": "bash scripts/fetch-spa.sh --placeholder",
+    "fetch-spa:ps": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-spa.ps1",
     "wincheck": "node lab/wincheck.mjs"
   },
   "devDependencies": { "@tauri-apps/cli": "2.12.5" }

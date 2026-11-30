@@ -11,9 +11,10 @@ $root = Split-Path -Parent $PSScriptRoot
 $out = Join-Path $root 'dist'
 
 function Invoke-Native {
-  param([string]$Exe, [string[]]$Arguments)
+  param([string]$Exe, [string[]]$Arguments, [string]$Label)
   & $Exe @Arguments
-  if ($LASTEXITCODE -ne 0) { throw "$Exe $($Arguments -join ' ') failed with exit code $LASTEXITCODE" }
+  # the message names the step, never the arguments: the fetch carries the token's header
+  if ($LASTEXITCODE -ne 0) { throw "$Label failed with exit code $LASTEXITCODE" }
 }
 function Reset-Dir([string]$Path) {
   if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Recurse -Force }
@@ -34,31 +35,32 @@ $repo = if ($env:OLS_SPA_REPO) { $env:OLS_SPA_REPO } else { 'https://github.com/
 $auth = @()
 if ($env:OLS_SPA_TOKEN) {
   $basic = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$($env:OLS_SPA_TOKEN)"))
+  if ($env:GITHUB_ACTIONS) { Write-Host "::add-mask::$basic" }  # CI masks the raw secret, not this encoding of it
   $auth = @('-c', "http.https://github.com/.extraheader=AUTHORIZATION: basic $basic")
 }
 
-if (-not (Test-Path -LiteralPath (Join-Path $cache '.git'))) { Invoke-Native git @('init', '-q', $cache) }
+if (-not (Test-Path -LiteralPath (Join-Path $cache '.git'))) { Invoke-Native git @('init', '-q', $cache) 'git init' }
 # (5.1 turns redirected stderr of a native command into an error under 'Stop')
 $ErrorActionPreference = 'Continue'
 & git -C $cache remote get-url origin *> $null
 $hasOrigin = $LASTEXITCODE -eq 0
 $ErrorActionPreference = 'Stop'
-if ($hasOrigin) { Invoke-Native git @('-C', $cache, 'remote', 'set-url', 'origin', $repo) }
-else { Invoke-Native git @('-C', $cache, 'remote', 'add', 'origin', $repo) }
+if ($hasOrigin) { Invoke-Native git @('-C', $cache, 'remote', 'set-url', 'origin', $repo) 'git remote set-url' }
+else { Invoke-Native git @('-C', $cache, 'remote', 'add', 'origin', $repo) 'git remote add' }
 # the clone is someone else's code: never run its hooks
 $noHooks = @('-c', 'core.hooksPath=NUL')
-Invoke-Native git (@('-C', $cache) + $auth + $noHooks + @('fetch', '-q', '--depth', '1', 'origin', $commit))
-Invoke-Native git (@('-C', $cache) + $noHooks + @('checkout', '-q', '--force', $commit))
+Invoke-Native git (@('-C', $cache) + $auth + $noHooks + @('fetch', '-q', '--depth', '1', 'origin', $commit)) "git fetch of $commit"
+Invoke-Native git (@('-C', $cache) + $noHooks + @('checkout', '-q', '--force', $commit)) "git checkout of $commit"
 $head = (& git -C $cache rev-parse HEAD).Trim()
 if ($head -ne $commit) { throw "checked out $head, wanted $commit" }
 
 $web = Join-Path $cache 'apps\web'
 Push-Location $web
 try {
-  Invoke-Native npm @('ci', '--no-audit', '--no-fund')
+  Invoke-Native npm @('ci', '--no-audit', '--no-fund') 'npm ci'
   $env:VITE_OLS_SHELL = 'desktop'
   $env:OLS_COMMIT = $commit
-  Invoke-Native npm @('run', 'build:device')
+  Invoke-Native npm @('run', 'build:device') 'npm run build:device'
 } finally {
   Pop-Location
   Remove-Item Env:VITE_OLS_SHELL -ErrorAction SilentlyContinue
