@@ -7,7 +7,8 @@
 //! Secrets stay on this side: the server's cookies (session, XSRF-TOKEN) live in this process's cookie jar, the XSRF
 //! header is added here, and the bearer token comes from a [`TokenStore`]. A page-supplied `Authorization` is always
 //! dropped; when the page asked for one, the stored token is sent instead. The token is captured from the server's
-//! answer to `POST /api/auth/token` and `/api/auth/token/refresh` and cleared by `DELETE /api/auth/session`. Phase 2
+//! answer to `POST /api/auth/token` and `/api/auth/token/refresh` (the page gets a stand-in without the signature,
+//! [`page_token`]) and cleared by `DELETE /api/auth/session`. Phase 2
 //! puts the store in Windows Credential Manager. Bodies travel as base64 both ways, so files and form data keep their
 //! bytes.
 use std::sync::{Arc, Mutex};
@@ -173,10 +174,25 @@ pub fn xsrf_token(cookie_header: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// The token in a successful answer to a token call (`{"token": "..."}`).
-pub fn token_from_answer(body: &[u8]) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
-    v.get("token")?.as_str().filter(|t| !t.is_empty()).map(str::to_string)
+const HELD: &str = "held-by-the-app";
+
+/// What the page gets instead of the token. A JWT keeps its header and claims (not secret; the pinned SPA reads the
+/// `sid` claim) and loses its signature, so the page holds nothing the server would accept. Anything else is replaced.
+pub fn page_token(token: &str) -> String {
+    let parts: Vec<&str> = token.split('.').collect();
+    if parts.len() == 3 && parts.iter().all(|p| !p.is_empty()) {
+        format!("{}.{}.{HELD}", parts[0], parts[1])
+    } else {
+        HELD.to_string()
+    }
+}
+
+/// A successful answer to a token call (`{"token": "...", ...}`): the body the page may see, and the token to keep.
+pub fn redact_token_answer(body: &[u8]) -> Option<(Vec<u8>, String)> {
+    let mut v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let token = v.get("token")?.as_str().filter(|t| !t.is_empty())?.to_string();
+    v["token"] = serde_json::Value::String(page_token(&token));
+    Some((serde_json::to_vec(&v).ok()?, token))
 }
 
 /// The bridge script with the server's origin in it, as a JSON string literal.
@@ -263,10 +279,12 @@ impl Bridge {
         let res = rb.send().await.map_err(|_| "network".to_string())?;
         let status = res.status();
         let headers = response_headers(res.headers().iter().filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str(), v))));
-        let bytes = res.bytes().await.map_err(|_| "network".to_string())?;
+        let mut bytes = res.bytes().await.map_err(|_| "network".to_string())?.to_vec();
         if method == reqwest::Method::POST && status.is_success() && TOKEN_PATHS.contains(&path.as_str()) {
-            if let Some(t) = token_from_answer(&bytes) {
+            // the token stays here; the page gets a stand-in it can hand back as its "bearer"
+            if let Some((page_body, t)) = redact_token_answer(&bytes) {
                 self.tokens.set(Some(t));
+                bytes = page_body;
             }
         }
         if method == reqwest::Method::DELETE && path == SIGN_OUT_PATH {
@@ -571,23 +589,45 @@ mod tests {
     }
 
     #[test]
-    fn the_token_is_not_in_errors_or_response_headers() {
-        const PLANTED: &str = "planted-token-91c2";
-        let f = fake(vec![(200, format!(r#"{{"token":"{PLANTED}"}}"#).into_bytes()), (200, b"{}".to_vec())]);
+    fn the_token_never_reaches_the_page() {
+        // a JWT: the page keeps its claims (the SPA reads `sid`) but never the signature, so it holds nothing usable
+        const SIG: &str = "c2lnbmF0dXJlLXBsYW50ZWQtOTFjMg";
+        let jwt = format!("eyJhbGciOiJIUzI1NiJ9.eyJzaWQiOiJzMSJ9.{SIG}");
+        let f = fake(vec![
+            (200, format!(r#"{{"token":"{jwt}","expiresAt":"2027-01-01T00:00:00Z","user":{{"id":"u"}}}}"#).into_bytes()),
+            (200, b"{}".to_vec()),
+        ]);
         let b = Bridge::new(f.base.clone());
-        run(b.send(req("POST", "/api/auth/token/refresh", &[], Some(b"{}")))).unwrap();
-        assert_eq!(b.tokens.get().as_deref(), Some(PLANTED));
+        let r = run(b.send(req("POST", "/api/auth/token/refresh", &[], Some(b"{}")))).unwrap();
+        assert_eq!(b.tokens.get().as_deref(), Some(jwt.as_str()));
+        let body: serde_json::Value = serde_json::from_slice(&B64.decode(&r.body).unwrap()).unwrap();
+        assert_eq!(body["token"], "eyJhbGciOiJIUzI1NiJ9.eyJzaWQiOiJzMSJ9.held-by-the-app");
+        assert_eq!(body["expiresAt"], "2027-01-01T00:00:00Z");
+        assert_eq!(body["user"]["id"], "u");
+        assert!(!B64.decode(&r.body).map(|v| String::from_utf8_lossy(&v).contains(SIG)).unwrap());
         let r = run(b.send(req("GET", "/api/x", &[("Authorization", "Bearer p")], None))).unwrap();
-        assert!(!format!("{:?}", r.headers).contains(PLANTED));
+        assert!(!format!("{:?}", r).contains(SIG));
         let e = run(b.send(req("GET", "https://evil.test/api/x", &[("Authorization", "Bearer p")], None))).unwrap_err();
-        assert!(!e.contains(PLANTED));
+        assert!(!e.contains(SIG));
+    }
+
+    #[test]
+    fn a_token_that_is_not_a_jwt_is_replaced_whole() {
+        assert_eq!(page_token("opaque-secret"), "held-by-the-app");
+        assert_eq!(page_token("a.b.c"), "a.b.held-by-the-app");
+        assert_eq!(page_token("a.b"), "held-by-the-app");
+        let (body, token) = redact_token_answer(br#"{"token":"opaque-secret","x":1}"#).unwrap();
+        assert_eq!(token, "opaque-secret");
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v, serde_json::json!({"token": "held-by-the-app", "x": 1}));
+        assert!(redact_token_answer(b"not json").is_none());
     }
 
     #[test]
     fn a_failed_token_call_keeps_the_old_token() {
-        assert_eq!(token_from_answer(br#"{"token":"a"}"#).as_deref(), Some("a"));
-        assert_eq!(token_from_answer(br#"{"token":""}"#), None);
-        assert_eq!(token_from_answer(b"\xff"), None);
+        assert_eq!(redact_token_answer(br#"{"token":"a"}"#).map(|(_, t)| t).as_deref(), Some("a"));
+        assert!(redact_token_answer(br#"{"token":""}"#).is_none());
+        assert!(redact_token_answer(b"\xff").is_none());
         let f = fake(vec![(401, br#"{"token":"nope"}"#.to_vec())]);
         let store = MemoryTokenStore::default();
         store.set(Some("old".into()));

@@ -122,9 +122,11 @@ mod tests {
         assert!(super::starts_hidden(["app.exe", "--minimized"]));
         assert!(!super::starts_hidden(["app.exe"]));
         assert!(!super::starts_hidden(["--minimized"]), "argv[0] is the program, not a flag");
-        let src = include_str!("lib.rs");
-        assert!(src.contains("LaunchAgent, Some(vec![MINIMIZED])"), "autostart registers with --minimized");
-        assert!(!src.contains(concat!(".en", "able()")), "start at login stays off");
+        // the needles are built with concat! so they never match this test's own text
+        for src in [include_str!("lib.rs"), include_str!("tray.rs"), include_str!("bridge.rs"), include_str!("nav.rs")] {
+            assert!(!src.contains(concat!(".en", "able()")), "start at login stays off");
+        }
+        assert!(include_str!("lib.rs").contains(concat!("LaunchAgent, ", "Some(vec![MINIMIZED])")), "autostart registers with --minimized");
     }
 
     #[test]

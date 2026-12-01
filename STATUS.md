@@ -13,29 +13,38 @@ PR #2. Next: phase 2, sign in and device (plan 5).
   the following Content Security policy directive ... 'unsafe-eval' is not an allowed source"). The fixed build
   compiles it. Both are now in `lab/wincheck.mjs`.
 - A second sign-up was not possible afterwards: the homelab server's `/register` then answered "invite-only", so
-  `accountcheck` needs an invite (or an open server) to run again.
-## Checked (on the Predator, 2026-12-01, this branch)
-- `cargo test --workspace`: 32 passed, 0 failed, 0 skipped.
+  `accountcheck` needs an invite (or an open server) to run again. It ran on the build before the review fixes below
+  (token stand-in, narrower navigation); it was not re-run on the final build.
+## Checked (on the Predator, 2026-12-01, this branch, final build)
+- `cargo test --workspace`: 35 passed, 0 failed, 0 skipped.
 - `cargo clippy --workspace --all-targets -- -D warnings`: clean (clippy is installed now).
-- `lab/wincheck.mjs` on the release exe: 20/20. Per start: Welcome; `/api/auth/me` 401 through the bridge; csrf +
+- `lab/wincheck.mjs` on the release exe: 24/24. Per start: Welcome; `/api/auth/me` 401 through the bridge; csrf +
   POST 204; WebAssembly compiles; a non-UTF-8 POST body goes through the bridge; an absolute
   `https://homelab...:8445/api/auth/me` with a page bearer goes through the bridge (401: the page's bearer is dropped,
-  no token stored); `https://example.com` refused by the CSP. One copy; Welcome after a restart. The window gets only
+  no token stored); `https://example.com` refused by the CSP; `location.href = http://127.0.0.1:9/` refused (stays
+  on `/welcome`); `window.open` returns null, still one page. One copy; Welcome after a restart. The window gets only
   `allow-api-fetch` (no `core:default`) and the bridge works with that.
+- Independent review of the diff. Taken: the token-call answer gave the page the real token (a page script could
+  then send it out through a browser navigation): the page now gets a stand-in without the signature; the system
+  browser never gets loopback, private-range, `*.localhost`, `*.local` or single-label hosts; the app origin is
+  exact per platform; a self-matching test fixed; JS drops fragments and rejects status < 200. Left: no user-gesture
+  or rate limit on opening public pages in the browser (WebView2 gives no gesture flag here); abort does not cancel
+  the native request; no body size cap.
 - `scripts/fetch-spa.sh` from an empty cache (Git Bash): `dist/` with the SPA at 5fe69832.
 ## How the bridge works now
 - Takes `/api/...` on the app origin and absolute URLs that begin with exactly the server's origin plus `/`; any other
   origin, user info, port or scheme is refused in Rust. `connect-src` is unchanged (no server in it).
 - The page's `Authorization` is always dropped. When the page sent a bearer, the native side sends its own token from
   `TokenStore` (in memory). It is captured from a 2xx answer to `POST /api/auth/token` or `/api/auth/token/refresh`
-  and cleared by `DELETE /api/auth/session`. The answer body still reaches the page unchanged (the pinned SPA keeps
-  the token in its config and checks its `sid` claim; hiding it is phase 2 work, with the SPA).
+  and cleared by `DELETE /api/auth/session`. The page gets the answer with a stand-in token: a JWT keeps its header
+  and claims (the pinned SPA reads `sid`) with the signature replaced by `held-by-the-app`; anything else is replaced
+  whole. The SPA stores the stand-in and sends it as its bearer; the bridge drops it and sends the real one.
 - Bodies are base64 both ways. `Location` and `Content-Disposition` pass through; `Set-Cookie` never does.
 ## Not checked
 - Sync end to end (connect, push, pull) in the window: the SPA's sync was not run against the server. Unit tests cover
   the token swap against a local fake server.
-- The navigation guard and new-window handling in the real window (they would open the system browser on the
-  owner's desktop); unit tests cover the decision. Start with `--minimized` (hidden in the tray) by hand.
+- A public link opening in the system browser (would open a browser on the owner's desktop); unit tests cover the
+  decision, the window check covers the refusals. Start with `--minimized` (hidden in the tray) by hand.
 - `desk gate --no-build`: not run. Its `unsafe-eval` and `core:default` rules were written for the old setup: the
   CSP now has `'wasm-unsafe-eval'` and the window has no `core:default`, both by the owner's instruction (issue #3).
 - Tray menu by hand, close-to-tray, installing the setup, dark mode, scaling. CI: cannot start (org billing).

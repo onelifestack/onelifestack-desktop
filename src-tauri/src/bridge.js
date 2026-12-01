@@ -6,7 +6,7 @@
 (() => {
   const SERVER = __OLS_SERVER_ORIGIN__;
   const realFetch = window.fetch.bind(window);
-  const NO_BODY = new Set([101, 103, 204, 205, 304]);
+  const NO_BODY = new Set([204, 205, 304]);
 
   function isApi(pathname) {
     return pathname === "/api" || pathname.startsWith("/api/");
@@ -21,7 +21,8 @@
       return null;
     }
     if (url.origin === location.origin) return isApi(url.pathname) ? url.pathname + url.search : null;
-    if (url.origin === SERVER) return url.href; // the native side checks it again, strictly
+    // like fetch, never send the fragment; the native side checks the URL again, strictly
+    if (url.origin === SERVER) return url.origin + url.pathname + url.search;
     return null;
   }
 
@@ -57,6 +58,8 @@
       throw new TypeError("Failed to fetch");
     }
     if (req.signal.aborted) throw aborted();
+    // a Response can't carry an informational status (and fetch never shows one)
+    if (res.status < 200) throw new TypeError("Failed to fetch");
     const empty = NO_BODY.has(res.status) || req.method === "HEAD";
     return new Response(empty ? null : fromBase64(res.body), { status: res.status, headers: res.headers });
   };

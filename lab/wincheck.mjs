@@ -122,6 +122,16 @@ async function run(label, child) {
     record(`${label}: absolute server URL goes through the bridge`, server === 401, String(server));
     const other = await evaluate(cdp, "fetch('https://example.com/api/x').then(r => 'answered ' + r.status, e => 'refused')");
     record(`${label}: any other origin is refused (CSP)`, other === "refused", String(other));
+    // the navigation guard, with addresses it blocks (so nothing opens on the desktop): the window stays on the app and
+    // window.open makes no window
+    await evaluate(cdp, "location.href = 'http://127.0.0.1:9/away'; 'sent'");
+    await sleep(2000);
+    const stayed = await evaluate(cdp, "location.origin + location.pathname");
+    record(`${label}: navigation away is refused (stays on the app)`, /^https?:\/\/tauri\.localhost\/welcome$/.test(String(stayed)), String(stayed));
+    const popup = await evaluate(cdp, "String(window.open('http://127.0.0.1:9/popup'))");
+    await sleep(1000);
+    const pages = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).filter((x) => x.type === "page").length;
+    record(`${label}: window.open makes no window`, popup === "null" && pages === 1, `open() -> ${popup}, ${pages} page(s)`);
     const title = await evaluate(cdp, "document.title");
     record(`${label}: page title`, typeof title === "string" && title.length > 0, title);
     record(`${label}: picture`, true, await shot(cdp, `${label}-welcome.png`));
