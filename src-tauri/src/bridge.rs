@@ -604,7 +604,8 @@ impl Bridge {
             return false;
         }
         self.device.set(Some(token.to_string()));
-        true
+        // Credential Manager may refuse it (the slot then stays empty): not kept
+        self.device.get().as_deref() == Some(token)
     }
 
     /// Stores a device token unless a sign-out started after `started`; false when it did.
@@ -613,8 +614,9 @@ impl Bridge {
         if self.sign_outs.load(Ordering::SeqCst) != started {
             return false;
         }
-        self.device.set(Some(token));
-        true
+        self.device.set(Some(token.clone()));
+        // Credential Manager may refuse it (the slot then stays empty): not kept, so its session gets ended
+        self.device.get() == Some(token)
     }
 
     /// The jar holds the account's session cookie (`ols_session`) for this server.
@@ -678,6 +680,12 @@ impl Bridge {
                 if self.promote_pairing(&t, started) {
                     return Ok(ApiResponse { status: 204, headers: vec![], body: String::new() });
                 }
+                // not kept (a sign-out came first, or Credential Manager refused it): nobody holds the token now, so its
+                // session ends, and the page's trade fails as a spent token's would
+                if self.pairing.get().as_deref() != Some(t.as_str()) {
+                    self.end_late_session(&t).await;
+                    return Ok(ApiResponse { status: 401, headers: vec![], body: String::new() });
+                }
             }
         }
         // an account call (same origin, no bearer of the page's) while no cookie session is here: this computer's token
@@ -690,10 +698,15 @@ impl Bridge {
         if let Some(t) = &sent {
             headers.push(("authorization".into(), format!("Bearer {t}")));
         }
-        // the page is done with this session whatever the server answers (the SPA forgets its copy on failure too)
-        if let (true, Some(s)) = (ends_session(&method, &path), slot) {
+        let ending = ends_session(&method, &path);
+        // the page ends a session it holds a stand-in for (stop syncing, endTokenSession): it is done with it whatever
+        // the server answers (the SPA forgets its copy on failure too), so the slot goes now
+        if let (true, Some(s), Some(_)) = (ending, slot, &page_sent) {
             self.forget(s);
         }
+        // the account's Sign out on this computer's token (no cookie session here): like the cookie one below, the
+        // logout goes first and the token goes after, unless the server refused the logout
+        let signing_out_on_token = ending && page_sent.is_none() && slot == Some(Slot::Device);
         // the account's Sign out (a cookie logout, no bearer) while signed in here: sync's token goes too, and its
         // session is ended after the logout (best effort). Only with a session cookie in the jar, so a logout that
         // signs nobody out (the window check's) never deletes a stored credential.
@@ -712,9 +725,17 @@ impl Bridge {
         }
         // a network failure rejects, so the page's own "Can't reach OneLifeStack" path runs
         let res = rb.send().await;
-        // the logout went first; then sync's credential goes (whether or not the logout got through), and its session
-        // is ended in the background, so the page's answer never waits for that
-        if signing_out_account {
+        // the logout went first; then sync's credential goes, unless the server answered and refused (then the page
+        // stays signed in too, and so does sync): on a success or no answer at all. After a cookie logout sync's own
+        // session is ended in the background, so the page's answer never waits for that.
+        let logged_out = match &res {
+            Ok(r) => r.status().is_success(),
+            Err(_) => true,
+        };
+        if signing_out_on_token && logged_out {
+            self.forget(Slot::Device);
+        }
+        if signing_out_account && logged_out {
             let t = self.device.get();
             self.forget(Slot::Device);
             if let Some(t) = t {
@@ -819,10 +840,19 @@ mod tests {
         String::from_utf8_lossy(raw).lines().next().unwrap_or("").to_string()
     }
 
+    /// Tests with a fake server run one at a time: run in parallel on Windows, a few of them now and then failed with
+    /// "network" after the 10 s connect timeout (never with --test-threads=1; cause not found, see STATUS.md).
+    static ONE_SERVER_AT_A_TIME: Mutex<()> = Mutex::new(());
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        ONE_SERVER_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     /// One fake server answer per call: records each raw request, answers `status` with `body`.
     struct Fake {
         base: Url,
         seen: Arc<Mutex<Vec<Vec<u8>>>>,
+        /// held until the test ends
+        _serial: std::sync::MutexGuard<'static, ()>,
     }
     fn fake(answers: Vec<(u16, Vec<u8>)>) -> Fake {
         fake_slow(answers, Duration::ZERO)
@@ -870,7 +900,7 @@ mod tests {
                 let _ = s.write_all(head.as_bytes()).and_then(|_| s.write_all(&body));
             }
         });
-        Fake { base, seen }
+        Fake { base, seen, _serial: serial() }
     }
     /// A fake server that takes each connection on its own thread and answers by request line ("POST /api/x"); the
     /// answer to `gated` waits until the returned sender sends (or is dropped). Requests are logged as they arrive.
@@ -910,7 +940,7 @@ mod tests {
                 });
             }
         });
-        (Fake { base, seen }, open)
+        (Fake { base, seen, _serial: serial() }, open)
     }
     /// A server that can't be reached usefully: it takes each connection and drops it at once, so a call fails as
     /// "network" right away (a closed port on Windows loopback takes ~2 s of SYN retries, which made parallel tests slow
@@ -1429,7 +1459,7 @@ mod tests {
                 });
             }
         });
-        (Fake { base, seen }, state)
+        (Fake { base, seen, _serial: serial() }, state)
     }
 
     #[test]
@@ -1602,6 +1632,66 @@ mod tests {
         assert_eq!(lines[1], "CREDENTIAL DELETED", "{lines:?}");
         assert!(lines[2].starts_with("DELETE /api/auth/session "), "{lines:?}");
         assert_eq!(header_of(&seen[2], "authorization").as_deref(), Some("Bearer device-secret-9a9a"));
+    }
+
+    #[test]
+    fn a_refused_account_logout_keeps_the_sync_credential() {
+        // review: the SPA stays signed in when the server refuses its logout (403, say); sync must not be signed out
+        // behind its back
+        let f = fake(vec![(403, b"{}".to_vec()), (403, b"{}".to_vec())]);
+        let disk = Shared::default();
+        disk.set(Some("device-secret-4f4f".into()));
+        let b = Bridge::with_store(f.base.clone(), Box::new(disk.clone()));
+        // on this computer's token (no cookie session here)
+        assert_eq!(run(b.send(req("POST", "/api/auth/logout", &[], None))).unwrap().status, 403);
+        assert_eq!(disk.get().as_deref(), Some("device-secret-4f4f"));
+        // on a cookie session
+        b.jar.add_cookie_str("ols_session=browser; Path=/", &f.base);
+        assert_eq!(run(b.send(req("POST", "/api/auth/logout", &[], None))).unwrap().status, 403);
+        assert_eq!(disk.get().as_deref(), Some("device-secret-4f4f"));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(f.seen.lock().unwrap().len(), 2, "no DELETE of sync's session");
+    }
+
+    #[test]
+    fn a_logout_on_this_computers_token_goes_before_the_token_does() {
+        // review: follow-up 9's order on the token path follow-up 2 made
+        let f = fake(vec![(204, vec![])]);
+        let disk = Shared::default();
+        disk.set(Some("device-secret-4e4e".into()));
+        let b = Bridge::with_store(f.base.clone(), Box::new(Marking(disk.clone(), f.seen.clone())));
+        run(b.send(req("POST", "/api/auth/logout", &[], None))).unwrap();
+        let lines: Vec<String> = f.seen.lock().unwrap().iter().map(|r| request_line(r)).collect();
+        assert!(lines[0].starts_with("POST /api/auth/logout "), "{lines:?}");
+        assert_eq!(lines[1], "CREDENTIAL DELETED", "{lines:?}");
+        assert_eq!(disk.get(), None);
+    }
+
+    /// A device slot whose vault refuses every write (it stays empty).
+    struct Refusing;
+    impl TokenStore for Refusing {
+        fn get(&self) -> Option<String> {
+            None
+        }
+        fn set(&self, _: Option<String>) {}
+    }
+
+    #[test]
+    fn a_trade_whose_token_cant_be_kept_ends_its_session() {
+        // review: Credential Manager refused the paired token; nobody holds it, so its session is ended and the page's
+        // trade fails (it would otherwise think it is signed in, with nothing behind it)
+        let (f, server) = api_fake();
+        let b = Bridge::with_store(f.base.clone(), Box::new(Refusing));
+        let poll = text(&run(b.send(req("GET", "/api/pair/p1", &[("X-Pair-Secret", "s")], None))).unwrap());
+        let stand_in = serde_json::from_str::<serde_json::Value>(&poll).unwrap()["token"].as_str().unwrap().to_string();
+        let bearer = format!("Bearer {stand_in}");
+        let r = run(b.send(req("POST", "/api/auth/token/session", &[("Authorization", bearer.as_str())], None))).unwrap();
+        assert_eq!(r.status, 401);
+        let seen = f.seen.lock().unwrap();
+        let last = seen.last().unwrap();
+        assert!(request_line(last).starts_with("DELETE /api/auth/session "), "{}", request_line(last));
+        assert_eq!(header_of(last, "authorization").as_deref(), Some("Bearer app-token-paired-2a2a"));
+        assert_eq!(server.lock().unwrap().trades, 0);
     }
 
     #[test]
