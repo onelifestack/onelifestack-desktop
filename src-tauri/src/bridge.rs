@@ -620,22 +620,24 @@ impl Bridge {
         let mut bytes = res.bytes().await.map_err(|_| "network".to_string())?.to_vec();
         if status.is_success() {
             if let Some(call) = token_call(&method, &path) {
+                // a refresh goes to the slot whose token it sent; one sent with no token of ours belongs to no slot
                 let into = match call {
-                    TokenCall::SignIn => Slot::Device,
-                    TokenCall::Refresh => slot.unwrap_or(Slot::Device),
-                    TokenCall::PairPoll => Slot::Pairing,
+                    TokenCall::SignIn => Some(Slot::Device),
+                    TokenCall::Refresh => slot.filter(|_| sent.is_some()),
+                    TokenCall::PairPoll => Some(Slot::Pairing),
                 };
                 // the token stays here; the page gets a stand-in it can hand back as its "bearer"
-                let (page_body, token) = redact_token_answer(&bytes, into);
+                let (page_body, token) = redact_token_answer(&bytes, into.unwrap_or(Slot::Device));
                 bytes = page_body;
                 if let Some(t) = token {
-                    self.remember(&t, into);
+                    self.remember(&t, into.unwrap_or(Slot::Device));
                     // a sign-out that started after this call wins over the token it brings back, and the session
-                    // that token stands for is ended
+                    // that token stands for is ended; so is a token that belongs to no slot (nobody would hold it)
                     let kept = match into {
                         // a new pairing (the poll) always counts; a refresh of a pairing token only if its slot lives
-                        Slot::Pairing => self.keep_pairing_token(t.clone(), (call == TokenCall::Refresh).then_some(pairing_started)),
-                        Slot::Device => self.keep_device_token(t.clone(), started),
+                        Some(Slot::Pairing) => self.keep_pairing_token(t.clone(), (call == TokenCall::Refresh).then_some(pairing_started)),
+                        Some(Slot::Device) => self.keep_device_token(t.clone(), started),
+                        None => false,
                     };
                     if !kept {
                         self.end_late_session(&t).await;
@@ -993,7 +995,7 @@ mod tests {
             (200, b"{}".to_vec()),
         ]);
         let b = Bridge::new(f.base.clone());
-        let r = run(b.send(req("POST", "/api/auth/token/refresh", &[], Some(b"{}")))).unwrap();
+        let r = run(b.send(req("POST", "/api/auth/token", &[], Some(b"{}")))).unwrap();
         assert_eq!(b.device.get().as_deref(), Some(jwt.as_str()));
         let body: serde_json::Value = serde_json::from_slice(&B64.decode(&r.body).unwrap()).unwrap();
         assert_eq!(body["token"], "eyJhbGciOiJIUzI1NiJ9.eyJzaWQiOiJzMSJ9.held-by-the-app");
@@ -1047,9 +1049,12 @@ mod tests {
 
     #[test]
     fn a_spelled_out_token_path_still_gets_the_stand_in() {
+        // (a refresh needs a token of ours to send: since follow-up 5 one sent with none stores nothing)
         let f = fake(vec![(200, br#"{"token":"real-secret"}"#.to_vec())]);
-        let b = Bridge::new(f.base.clone());
-        let r = run(b.send(req("POST", "/api/auth/%74oken/refresh", &[("Authorization", "Bearer x")], Some(b"{}")))).unwrap();
+        let store = MemoryTokenStore::default();
+        store.set(Some("old-device-secret".into()));
+        let b = Bridge::with_store(f.base.clone(), Box::new(store));
+        let r = run(b.send(req("POST", "/api/auth/%74oken/refresh", &[("Authorization", "Bearer held-by-the-app")], Some(b"{}")))).unwrap();
         assert!(!String::from_utf8(B64.decode(&r.body).unwrap()).unwrap().contains("real-secret"));
         assert_eq!(b.device.get().as_deref(), Some("real-secret"));
     }
@@ -1398,6 +1403,24 @@ mod tests {
         assert!(request_line(&seen[2]).starts_with("DELETE /api/auth/session "), "{}", request_line(&seen[2]));
         assert_eq!(header_of(&seen[2], "authorization").as_deref(), Some("Bearer late-secret-3c4d"));
         assert_eq!(header_of(&seen[2], "cookie"), None);
+    }
+
+    #[test]
+    fn a_refresh_with_no_slot_stores_its_token_nowhere() {
+        // review #6 follow-up 5: a refresh the page sent without a bearer of ours is not the device's; its token is kept
+        // from the page (stand-in), stored in no slot, and its session is ended (nobody holds it)
+        let f = fake(vec![(200, br#"{"token":"orphan-secret-5a5a"}"#.to_vec()), (204, vec![])]);
+        let disk = Shared::default();
+        disk.set(Some("device-secret-5b5b".into()));
+        let b = Bridge::with_store(f.base.clone(), Box::new(disk.clone()));
+        let r = run(b.send(req("POST", "/api/auth/token/refresh", &[], Some(b"{}")))).unwrap();
+        assert!(!text(&r).contains("orphan-secret-5a5a"));
+        assert_eq!(disk.get().as_deref(), Some("device-secret-5b5b"), "the sync token was replaced");
+        assert_eq!(b.pairing.get(), None);
+        let seen = f.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "the orphan's session was ended");
+        assert!(request_line(&seen[1]).starts_with("DELETE /api/auth/session "));
+        assert_eq!(header_of(&seen[1], "authorization").as_deref(), Some("Bearer orphan-secret-5a5a"));
     }
 
     #[test]
