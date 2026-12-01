@@ -189,17 +189,52 @@ fn needles(secrets: &[(String, String)]) -> Vec<(Vec<u8>, Vec<u8>)> {
     out
 }
 
+/// The base64 and base64url forms of each token, at each of the three byte alignments it can have inside a longer
+/// encoded value (only the characters the token alone decides). Tokens shorter than 16 bytes are not looked for.
+/// (Percent-encoded forms are found by decoding the answer instead: encoders differ in what they escape.)
+fn encoded_needles(secrets: &[(String, String)]) -> Vec<Vec<u8>> {
+    use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for (secret, _) in secrets {
+        if secret.len() < 16 {
+            continue;
+        }
+        for k in 0..3usize {
+            let mut bytes = vec![0u8; k];
+            bytes.extend_from_slice(secret.as_bytes());
+            let start = [0, 2, 3][k];
+            let full = bytes.len() / 3 * 4;
+            for enc in [STANDARD_NO_PAD.encode(&bytes), URL_SAFE_NO_PAD.encode(&bytes)] {
+                if full > start + 8 {
+                    out.push(enc.as_bytes()[start..full].to_vec());
+                }
+            }
+        }
+    }
+    out.retain(|n| !n.is_empty());
+    out.dedup();
+    out
+}
+
 /// Every token this run has held, replaced by its stand-in wherever it appears in an answer (body and headers), on
-/// every status. Fails closed: a body that still holds one afterwards reaches the page empty, a header is dropped.
+/// every status. Fails closed: a body that still holds one afterwards, as it is or encoded (base64, base64url,
+/// percent-encoded), reaches the page empty; such a header is dropped.
 pub fn redact_values(body: &[u8], headers: Vec<(String, String)>, secrets: &[(String, String)]) -> (Vec<u8>, Vec<(String, String)>) {
     let n = needles(secrets);
+    let raw: Vec<Vec<u8>> = n.iter().map(|(needle, _)| needle.clone()).collect();
+    let encoded = encoded_needles(secrets);
+    // after the replacing: anything of a token left, as it is, encoded, or once percent-decoded
+    let left = |v: &[u8]| {
+        let decoded: Vec<u8> = percent_encoding::percent_decode(v).collect();
+        raw.iter().chain(&encoded).any(|needle| contains_bytes(v, needle)) || raw.iter().any(|needle| contains_bytes(&decoded, needle))
+    };
     let mut b = body.to_vec();
     for (needle, with) in &n {
         if contains_bytes(&b, needle) {
             b = replace_bytes(&b, needle, with);
         }
     }
-    if n.iter().any(|(needle, _)| contains_bytes(&b, needle)) {
+    if left(&b) {
         b = Vec::new();
     }
     let headers = headers
@@ -209,8 +244,8 @@ pub fn redact_values(body: &[u8], headers: Vec<(String, String)>, secrets: &[(St
             for (needle, with) in &n {
                 v = replace_bytes(&v, needle, with);
             }
-            let left = n.iter().any(|(needle, _)| contains_bytes(&v, needle));
-            String::from_utf8(v).ok().filter(|_| !left).map(|v| (k, v))
+            let gone = left(&v);
+            String::from_utf8(v).ok().filter(|_| !gone).map(|v| (k, v))
         })
         .collect();
     (b, headers)
@@ -1369,6 +1404,38 @@ mod tests {
         let (body, _) = redact_values(&bin, vec![], &secrets);
         assert!(!contains_bytes(&body, b"c2lnbmF0dXJlLWhlYWRlcnM"));
         assert_eq!(&body[..2], &[0xff, 0x00]);
+    }
+
+    #[test]
+    fn an_encoded_token_empties_the_body_and_drops_the_header() {
+        // follow-up 6: the fail-closed branch, reached. An opaque token with characters that percent-encoding changes.
+        const TOKEN: &str = "opaque/token+with=odd~chars-6e6e";
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let secrets = vec![(TOKEN.to_string(), HELD.to_string())];
+        let pct = percent_encoding::utf8_percent_encode(TOKEN, percent_encoding::NON_ALPHANUMERIC).to_string();
+        let cases: Vec<Vec<u8>> = vec![
+            format!("{{\"b64\":\"{}\"}}", B64.encode(TOKEN)).into_bytes(),
+            format!("{{\"b64url\":\"{}\"}}", URL_SAFE_NO_PAD.encode(TOKEN)).into_bytes(),
+            // inside a longer encoded value, at another byte alignment
+            format!("{{\"inner\":\"{}\"}}", URL_SAFE_NO_PAD.encode(format!("x={TOKEN}"))).into_bytes(),
+            format!("{{\"inner2\":\"{}\"}}", B64.encode(format!("xy:{TOKEN};"))).into_bytes(),
+            format!("next=%2Fapi%3Ft%3D{}", pct.replace("%2D", "-")).into_bytes(),
+            format!("lower={}", pct.to_ascii_lowercase()).into_bytes(),
+        ];
+        for body in cases {
+            let (out, _) = redact_values(&body, vec![], &secrets);
+            assert!(out.is_empty(), "passed: {}", String::from_utf8_lossy(&body));
+        }
+        let (out, headers) = redact_values(
+            b"fine",
+            vec![("location".into(), format!("/api/x?t={}", URL_SAFE_NO_PAD.encode(TOKEN))), ("content-type".into(), "text/plain".into())],
+            &secrets,
+        );
+        assert_eq!(out, b"fine", "an answer without the token passes");
+        assert_eq!(headers, vec![("content-type".to_string(), "text/plain".to_string())]);
+        // the plain form is still replaced, not emptied
+        let (out, _) = redact_values(format!("t={TOKEN}").as_bytes(), vec![], &secrets);
+        assert_eq!(out, b"t=held-by-the-app");
     }
 
     #[test]
