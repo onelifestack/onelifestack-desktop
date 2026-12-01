@@ -829,7 +829,7 @@ mod tests {
                 log.lock().unwrap().push(buf);
                 std::thread::sleep(delays.get(i).copied().unwrap_or_default());
                 let head = format!(
-                    "HTTP/1.1 {status} X\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nLocation: /api/next\r\nContent-Disposition: attachment; filename=\"a.bin\"\r\nSet-Cookie: SESSION=s\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nLocation: /api/next\r\nContent-Disposition: attachment; filename=\"a.bin\"\r\nSet-Cookie: SESSION=s\r\nSet-Cookie: XSRF-TOKEN=xsrf-from-the-jar; Path=/\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
                 // a caller that gave up (a capped wait) has closed its end
@@ -837,6 +837,52 @@ mod tests {
             }
         });
         Fake { base, seen }
+    }
+    /// A fake server that takes each connection on its own thread and answers by request line ("POST /api/x"); the
+    /// answer to `gated` waits until the returned sender sends (or is dropped). Requests are logged as they arrive.
+    fn gated_fake(routes: Vec<(&'static str, u16, Vec<u8>)>, gated: &'static str) -> (Fake, std::sync::mpsc::Sender<()>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = parse_base(&format!("http://127.0.0.1:{}", l.local_addr().unwrap().port())).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Arc::new(Mutex::new(gate));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for conn in l.incoming() {
+                let Ok(mut s) = conn else { return };
+                let (log, gate, routes) = (log.clone(), gate.clone(), routes.clone());
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let n = s.read(&mut chunk).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let line = request_line(&buf);
+                    log.lock().unwrap().push(buf);
+                    if line.starts_with(&format!("{gated} ")) {
+                        let _ = gate.lock().unwrap().recv();
+                    }
+                    let (status, body) = routes
+                        .iter()
+                        .find(|(r, _, _)| line.starts_with(&format!("{r} ")))
+                        .map(|(_, st, b)| (*st, b.clone()))
+                        .unwrap_or((404, vec![]));
+                    let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = s.write_all(head.as_bytes()).and_then(|_| s.write_all(&body));
+                });
+            }
+        });
+        (Fake { base, seen }, open)
+    }
+    fn wait_for(f: &Fake, n: usize) {
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while f.seen.lock().unwrap().len() < n && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
     fn header_of(raw: &[u8], name: &str) -> Option<String> {
         let end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
@@ -1512,7 +1558,8 @@ mod tests {
 
     #[test]
     fn credentials_omit_sends_no_cookies() {
-        // every fake answer sets SESSION=s; an "omit" call must not send it (nor an XSRF header from the jar)
+        // every fake answer sets SESSION=s and XSRF-TOKEN; an "omit" call must send neither cookie nor an XSRF header
+        // taken from the jar (follow-up 8: the XSRF half is real now that the jar holds one)
         let f = fake(vec![(200, b"{}".to_vec()), (204, vec![]), (204, vec![])]);
         let b = Bridge::new(f.base.clone());
         run(b.send(req("GET", "/api/auth/csrf", &[], None))).unwrap();
@@ -1520,7 +1567,10 @@ mod tests {
         run(b.send(req("POST", "/api/auth/logout", &[], None))).unwrap();
         let seen = f.seen.lock().unwrap();
         assert_eq!(header_of(&seen[1], "cookie"), None, "omit sent the jar's cookies");
-        assert_eq!(header_of(&seen[2], "cookie").as_deref(), Some("SESSION=s"), "the jar works otherwise");
+        assert_eq!(header_of(&seen[1], "x-xsrf-token"), None, "omit sent the jar's XSRF token");
+        let jar = header_of(&seen[2], "cookie").unwrap_or_default();
+        assert!(jar.contains("SESSION=s") && jar.contains("XSRF-TOKEN=xsrf-from-the-jar"), "the jar works otherwise: {jar}");
+        assert_eq!(header_of(&seen[2], "x-xsrf-token").as_deref(), Some("xsrf-from-the-jar"), "the jar's XSRF goes otherwise");
     }
 
     #[test]
@@ -1587,21 +1637,31 @@ mod tests {
 
     #[test]
     fn a_sign_out_during_a_token_call_wins() {
-        // the refresh's answer is held back; sign-out starts meanwhile; the late token must not come back, and the
-        // session it stands for is ended too (the third call)
-        let f = fake_slow(vec![(200, br#"{"token":"late-secret-3c4d"}"#.to_vec()), (204, vec![]), (204, vec![])], Duration::from_millis(800));
-        let b = Bridge::new(f.base.clone());
+        // follow-up 8: no timing. The refresh is in flight (its request reached the server, whose answer waits on a
+        // gate); the sign-out then runs to the end; then the gate opens. The late token must not be kept, must not reach
+        // the page, and the session it stands for is ended (a third request).
+        let (f, open) = gated_fake(
+            vec![("POST /api/auth/token/refresh", 200, br#"{"token":"late-secret-3c4d"}"#.to_vec()), ("DELETE /api/auth/session", 204, vec![])],
+            "POST /api/auth/token/refresh",
+        );
+        let store = MemoryTokenStore::default();
+        store.set(Some("device-secret-3e3e".into()));
+        let b = Bridge::with_store(f.base.clone(), Box::new(store));
         std::thread::scope(|s| {
-            let refresh = s.spawn(|| run(b.send(req("POST", "/api/auth/token/refresh", &[("Authorization", "Bearer x")], Some(b"{}")))));
-            std::thread::sleep(Duration::from_millis(300));
-            let out = s.spawn(|| run(b.send(req("DELETE", "/api/auth/session", &[("Authorization", "Bearer x")], None))));
+            let refresh = s.spawn(|| run(b.send(req("POST", "/api/auth/token/refresh", &[("Authorization", "Bearer held-by-the-app")], Some(b"{}")))));
+            wait_for(&f, 1);
+            assert!(request_line(&f.seen.lock().unwrap()[0]).starts_with("POST /api/auth/token/refresh "), "the refresh is in flight");
+            run(b.send(req("DELETE", "/api/auth/session", &[("Authorization", "Bearer held-by-the-app")], None))).unwrap();
+            assert_eq!(b.device.get(), None, "signed out while the refresh waits");
+            open.send(()).unwrap();
             let r = refresh.join().unwrap().unwrap();
             assert!(!text(&r).contains("late-secret-3c4d"));
-            out.join().unwrap().unwrap();
         });
-        assert_eq!(b.device.get(), None);
+        assert_eq!(b.device.get(), None, "the late token came back after the sign-out");
+        wait_for(&f, 3);
         let seen = f.seen.lock().unwrap();
         assert_eq!(seen.len(), 3, "the late session was ended");
+        assert_eq!(header_of(&seen[1], "authorization").as_deref(), Some("Bearer device-secret-3e3e"), "the sign-out");
         assert!(request_line(&seen[2]).starts_with("DELETE /api/auth/session "), "{}", request_line(&seen[2]));
         assert_eq!(header_of(&seen[2], "authorization").as_deref(), Some("Bearer late-secret-3c4d"));
         assert_eq!(header_of(&seen[2], "cookie"), None);
