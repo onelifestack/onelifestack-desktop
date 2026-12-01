@@ -125,9 +125,11 @@ async function run(label, child) {
     const me = await evaluate(cdp, "fetch('/api/auth/me').then(r => r.status, e => 'rejected: ' + e)");
     record(`${label}: /api reaches the server (GET /api/auth/me)`, me === 401, String(me));
     // a state-changing call the way the SPA makes one (csrf first, then POST): the bridge adds the XSRF header from its
-    // cookie jar, so the server must not refuse it with 403. Logging out with no session changes nothing.
-    const post = await evaluate(cdp, "fetch('/api/auth/csrf').then(() => fetch('/api/auth/logout', { method: 'POST', headers: { Accept: 'application/json' } })).then(r => r.status, e => 'rejected: ' + e)");
-    record(`${label}: POST through the bridge passes CSRF (POST /api/auth/logout)`, typeof post === "number" && post !== 403 && post < 500, String(post));
+    // cookie jar, so the server must not refuse it with 403. An empty sign-in changes nothing (400/401). Not a logout:
+    // with no cookie session the bridge sends this computer's token as the account session, so a bare logout here
+    // would sign a stored desktop out (follow-up 2).
+    const post = await evaluate(cdp, "fetch('/api/auth/csrf').then(() => fetch('/api/auth/login', { method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/json' }, body: '{}' })).then(r => r.status, e => 'rejected: ' + e)");
+    record(`${label}: POST through the bridge passes CSRF (POST /api/auth/login, empty)`, typeof post === "number" && post !== 403 && post < 500, String(post));
     // the device vault is sql.js (WebAssembly): the CSP must let the page compile wasm ('wasm-unsafe-eval')
     const wasm = await evaluate(cdp, "WebAssembly.compile(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])).then(() => 'compiled', e => 'refused: ' + e.message)");
     record(`${label}: WebAssembly compiles (the sql.js vault)`, wasm === "compiled", String(wasm));
@@ -217,27 +219,54 @@ try {
 }
 
 // ---- the token across a restart, against a local fake server (--lab) ----
+const b64u = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
 function fakeServer() {
-  const b64u = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
   const sig = randomBytes(24).toString("base64url");
   const jwt = `${b64u({ alg: "HS256" })}.${b64u({ sid: "wincheck" })}.${sig}`;
   const seen = [];
+  // app tokens as API.md has them: live, and whether a device is registered on it. The pairing poll mints one; the
+  // trade (POST /api/auth/token/session) spends a token with no device (its session ends, a cookie session starts),
+  // answers 409 has_device for one with a device and 401 for a spent one.
+  const paired = `${b64u({ alg: "HS256" })}.${b64u({ sid: "wincheck-paired" })}.${randomBytes(24).toString("base64url")}`;
+  const tokens = new Map([[jwt, { live: true, device: false }]]);
+  const state = { trades: 0, browser: 0 };
   const server = createServer((req, res) => {
     const auth = req.headers.authorization ?? "";
-    seen.push(`${req.method} ${req.url} ${auth === `Bearer ${jwt}` ? "real-token" : auth ? "other-bearer" : "no-bearer"}`);
+    const bearer = auth.startsWith("Bearer ") ? auth.slice(7) : null;
+    const name = bearer === jwt ? "real-token" : bearer === paired ? "paired-token" : auth ? "other-bearer" : "no-bearer";
+    seen.push(`${req.method} ${req.url} ${name}`);
     req.resume();
     req.on("end", () => {
-      const json = (status, o) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(o === undefined ? undefined : JSON.stringify(o)); };
+      const json = (status, o, extra = {}) => { res.writeHead(status, { "Content-Type": "application/json", ...extra }); res.end(o === undefined ? undefined : JSON.stringify(o)); };
       const path = req.url.split("?")[0];
+      const live = bearer !== null && tokens.get(bearer)?.live === true;
+      const browser = /(?:^|; )ols_session=browser-/.test(req.headers.cookie ?? "");
       if (req.method === "POST" && path === "/api/auth/token") return json(200, { token: jwt, expiresAt: "2099-01-01T00:00:00Z", user: { id: "u" } });
-      if (req.method === "GET" && path === "/api/auth/me") return auth === `Bearer ${jwt}` ? json(200, { id: "u", email: "wincheck@example.invalid" }) : json(401, { code: "unauthorized" });
+      if (req.method === "GET" && path === "/api/pair/wincheck-pair") {
+        tokens.set(paired, { live: true, device: false });
+        return json(200, { status: "done", sealedRoot: "cm9vdA", token: paired, expiresAt: "2099-01-01T00:00:00Z" });
+      }
+      if (req.method === "POST" && path === "/api/auth/token/session") {
+        state.trades++;
+        if (live && tokens.get(bearer).device) return json(409, { code: "has_device" });
+        if (!live) return json(401, { code: "unauthorized" });
+        tokens.get(bearer).live = false;
+        state.browser++;
+        return json(204, undefined, { "Set-Cookie": `ols_session=browser-${state.browser}; Path=/; HttpOnly` });
+      }
+      if (req.method === "POST" && path === "/api/devices") {
+        if (!live && !browser) return json(401, { code: "unauthorized" });
+        if (live) tokens.get(bearer).device = true;
+        return json(201, { id: "wincheck-device", kind: "desktop" });
+      }
+      if (req.method === "GET" && path === "/api/auth/me") return live || browser ? json(200, { id: "u", email: "wincheck@example.invalid" }) : json(401, { code: "unauthorized" });
       // echoes what it was sent: the bridge must not let the token through
       if (path === "/api/other") return json(200, { youSent: auth, signatureAlone: auth.split(".")[2] ?? "" });
       if (req.method === "DELETE" && path === "/api/auth/session") return json(204);
       return json(404, { code: "not_found" });
     });
   });
-  return new Promise((ok) => server.listen(0, "127.0.0.1", () => ok({ server, origin: `http://127.0.0.1:${server.address().port}`, jwt, sig, seen })));
+  return new Promise((ok) => server.listen(0, "127.0.0.1", () => ok({ server, origin: `http://127.0.0.1:${server.address().port}`, jwt, sig, seen, paired, tokens, state })));
 }
 
 // Credential Manager through cmdkey: whether a generic credential with this target exists (never its secret)
@@ -299,6 +328,30 @@ if (labExe) {
       // stop syncing: the credential is deleted
       const out = await evaluate(cdp, `fetch('/api/auth/session', { method: 'DELETE', headers: { Authorization: ${bearer} } }).then(r => r.status)`);
       record("lab: stop syncing deletes the credential", out === 204 && !credentialThere(target), `${out}, credential ${credentialThere(target) ? "still there" : "gone"}`);
+
+      // QR pairing the way the pinned SPA's PairPage.join makes its calls (follow-up 2): the poll hands over a token,
+      // tradeTokenForSession sends its stand-in, then account calls go without a bearer (the "cookie session"). The
+      // fake server spends a traded token as API.md says, so a trade that reached it would fail the restart check.
+      // (The pairing screens themselves aren't driven: approving needs a claiming device's crypto, which the fake
+      // server doesn't have.)
+      const poll = await evaluate(cdp, "fetch('/api/pair/wincheck-pair', { headers: { 'X-Pair-Secret': 'wincheck' } }).then(r => r.text())");
+      const pairStandIn = (() => { try { return JSON.parse(poll).token; } catch { return null; } })();
+      record("lab: pairing poll gives the page a stand-in", typeof pairStandIn === "string" && !poll.includes(fake.paired.split(".")[2]), String(pairStandIn));
+      const trade = await evaluate(cdp, `fetch('/api/auth/token/session', { method: 'POST', headers: { Authorization: ${JSON.stringify(`Bearer ${pairStandIn}`)}, Accept: 'application/json' }, credentials: 'same-origin' }).then(r => r.status)`);
+      record("lab: the trade is answered by the app, not spent on the server", trade === 204 && fake.state.trades === 0, `${trade}, ${fake.state.trades} trade(s) reached the server`);
+      record("lab: the paired token is in Credential Manager", credentialThere(target), target);
+      const meNow = await evaluate(cdp, "fetch('/api/auth/me').then(r => r.status)");
+      record("lab: account call after pairing (200)", meNow === 200, String(meNow));
+      const reg = await evaluate(cdp, "fetch('/api/devices', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Wincheck', kind: 'web', boxPub: 'a', signPub: 'b' }) }).then(r => r.status)");
+      record("lab: this computer registers on the paired token", reg === 201 && fake.tokens.get(fake.paired)?.device === true, String(reg));
+      cdp.close();
+      await stop(app);
+      await sleep(2000);
+      app = launch(labExe, env);
+      cdp = await labPage();
+      const meAfter = await evaluate(cdp, "fetch('/api/auth/me').then(r => r.status)");
+      const lastMe = fake.seen.filter((l) => l.startsWith("GET /api/auth/me ")).at(-1) ?? "";
+      record("lab: after a restart, a QR-paired desktop is still signed in (GET /api/auth/me 200)", meAfter === 200 && lastMe.endsWith("paired-token"), `${meAfter}, ${lastMe}`);
       cdp.close();
     } catch (e) {
       record("lab journey", false, e.message);

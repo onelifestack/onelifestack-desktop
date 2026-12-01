@@ -112,6 +112,22 @@ fn spends_token(method: &reqwest::Method, path: &str) -> bool {
     *method == reqwest::Method::POST && canonical_path(path) == TRADE_PATH
 }
 
+/// Calls a signed-out device makes (API.md: public, or the new device's side of pairing): they never get this
+/// computer's token as an account session. Sign-in, sign-up, password reset, e-mail checks, the trade, a new pairing,
+/// its poll and its `ready`.
+fn public_call(method: &reqwest::Method, path: &str) -> bool {
+    let p = canonical_path(path);
+    const PUBLIC: &[&str] = &[
+        "/api/auth/login", "/api/auth/register", "/api/auth/token", "/api/auth/token/session", "/api/auth/forgot-password",
+        "/api/auth/reset-password", "/api/auth/verify-email", "/api/auth/registration",
+    ];
+    if PUBLIC.contains(&p.as_str()) || (*method == reqwest::Method::POST && p == PAIR_PATH) || is_pair_poll(&p) {
+        return true;
+    }
+    // POST /api/pair/{id}/ready: the new device's step (claim, claimer, reveal and approve are the signed-in device's)
+    p.strip_prefix(PAIR_PREFIX).and_then(|rest| rest.strip_suffix("/ready")).is_some_and(|id| !id.is_empty() && !id.contains('/'))
+}
+
 /// `POST /api/devices` (register) and `POST /api/pair` (a new device's pairing) name the device's kind.
 fn names_kind(method: &reqwest::Method, path: &str) -> bool {
     let p = canonical_path(path);
@@ -651,7 +667,25 @@ impl Bridge {
         // the sign-out count before the token: a sign-out between the two then always counts as "after this started"
         let started = self.sign_outs.load(Ordering::SeqCst);
         let pairing_started = self.pairing_ends.load(Ordering::SeqCst);
-        let slot = page_bearer(&req.headers).and_then(|b| self.slot_of(&b));
+        let page_sent = page_bearer(&req.headers);
+        let mut slot = page_sent.as_deref().and_then(|b| self.slot_of(b));
+        // the pinned SPA's PairPage trades the pairing token for a cookie session; on the server that spends it, and
+        // the jar's cookie ends at Quit, so this computer would hold nothing after a restart. With no sync token here
+        // the bridge answers the trade itself: the token becomes this computer's (Credential Manager) and stands in for
+        // the cookie session from then on (below).
+        if slot == Some(Slot::Pairing) && spends_token(&method, &path) && self.device.get().is_none() {
+            if let Some(t) = self.pairing.get() {
+                if self.promote_pairing(&t, started) {
+                    return Ok(ApiResponse { status: 204, headers: vec![], body: String::new() });
+                }
+            }
+        }
+        // an account call (same origin, no bearer of the page's) while no cookie session is here: this computer's token
+        // is its session (a QR-paired desktop, or any desktop after a restart). Never on the public sign-in and
+        // new-device pairing calls, and never with credentials "omit".
+        if page_sent.is_none() && !omit && req.url.starts_with('/') && !self.has_session_cookie(&url) && !public_call(&method, &path) {
+            slot = self.device.get().map(|_| Slot::Device);
+        }
         let sent = slot.and_then(|s| self.store(s).get());
         if let Some(t) = &sent {
             headers.push(("authorization".into(), format!("Bearer {t}")));
@@ -1225,12 +1259,12 @@ mod tests {
         assert_eq!(v["token"], "held-by-the-app-for-pairing-1");
         assert_eq!(v["sealedRoot"], "r");
         assert_eq!(b.device.get(), None, "a pairing token is not the device's");
-        // the trade for a cookie session sends the stand-in as its bearer; the server gets the real one
-        run(b.send(req("POST", "/api/auth/token/session", &[("Authorization", "Bearer held-by-the-app-for-pairing-1")], None))).unwrap();
-        assert_eq!(header_of(&f.seen.lock().unwrap()[1], "authorization").as_deref(), Some("Bearer paired-secret"));
-        // traded: the token is spent, and it never became the device's
+        // the trade for a cookie session (follow-up 2): answered here, the token becomes this computer's
+        let r = run(b.send(req("POST", "/api/auth/token/session", &[("Authorization", "Bearer held-by-the-app-for-pairing-1")], None))).unwrap();
+        assert_eq!(r.status, 204);
+        assert_eq!(f.seen.lock().unwrap().len(), 1, "the trade never reaches the server");
         assert_eq!(b.pairing.get(), None);
-        assert_eq!(b.device.get(), None);
+        assert_eq!(b.device.get().as_deref(), Some("paired-secret"));
     }
 
     #[test]
@@ -1302,23 +1336,155 @@ mod tests {
         assert_eq!(b.device.get().as_deref(), Some("device-secret-0a1b"));
     }
 
+    /// A server that keeps API.md's rules for app tokens, cookie sessions and the trade (`POST /api/auth/token/session`:
+    /// only an app token with no device on it, 409 `has_device` otherwise; the app session ends, a second use is 401; a
+    /// cookie session starts). Each connection on its own thread; every request is logged.
+    #[derive(Default)]
+    struct ApiState {
+        /// app token -> (live, has a device)
+        tokens: std::collections::HashMap<String, (bool, bool)>,
+        browser_sessions: u32,
+        /// trades that reached the server
+        trades: u32,
+        devices: u32,
+    }
+    fn api_fake() -> (Fake, Arc<Mutex<ApiState>>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = parse_base(&format!("http://127.0.0.1:{}", l.local_addr().unwrap().port())).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let state = Arc::new(Mutex::new(ApiState::default()));
+        let (log, st) = (seen.clone(), state.clone());
+        std::thread::spawn(move || {
+            for conn in l.incoming() {
+                let Ok(mut s) = conn else { return };
+                let (log, st) = (log.clone(), st.clone());
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let n = s.read(&mut chunk).unwrap_or(0);
+                        buf.extend_from_slice(&chunk[..n]);
+                        if n == 0 {
+                            break;
+                        }
+                        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let len = header_of(&buf, "content-length").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+                            if buf.len() >= end + 4 + len {
+                                break;
+                            }
+                        }
+                    }
+                    let line = request_line(&buf);
+                    let bearer = header_of(&buf, "authorization").and_then(|a| a.strip_prefix("Bearer ").map(str::to_string));
+                    let cookie = header_of(&buf, "cookie").unwrap_or_default();
+                    log.lock().unwrap().push(buf);
+                    let mut g = st.lock().unwrap();
+                    let live = |g: &ApiState, t: &Option<String>| t.as_ref().is_some_and(|t| g.tokens.get(t).is_some_and(|x| x.0));
+                    let browser = cookie.contains("ols_session=browser-");
+                    let route = line.split(' ').take(2).collect::<Vec<_>>().join(" ");
+                    let (status, body, set_cookie): (u16, String, Option<String>) = match route.as_str() {
+                        "GET /api/pair/p1" => {
+                            g.tokens.insert("app-token-paired-2a2a".into(), (true, false));
+                            (200, r#"{"status":"done","sealedRoot":"r","token":"app-token-paired-2a2a"}"#.into(), None)
+                        }
+                        "POST /api/auth/token/session" => {
+                            g.trades += 1;
+                            match &bearer {
+                                Some(t) if g.tokens.get(t).is_some_and(|x| x.0 && x.1) => (409, r#"{"code":"has_device"}"#.into(), None),
+                                Some(t) if live(&g, &bearer) => {
+                                    g.tokens.insert(t.clone(), (false, false));
+                                    g.browser_sessions += 1;
+                                    (204, String::new(), Some(format!("ols_session=browser-{}; Path=/", g.browser_sessions)))
+                                }
+                                _ => (401, String::new(), None),
+                            }
+                        }
+                        "GET /api/auth/me" if live(&g, &bearer) || browser => (200, r#"{"id":"u"}"#.into(), None),
+                        "POST /api/devices" if live(&g, &bearer) || browser => {
+                            if let Some(t) = &bearer {
+                                g.tokens.get_mut(t).unwrap().1 = true;
+                            }
+                            g.devices += 1;
+                            (201, r#"{"id":"d1","kind":"desktop"}"#.into(), None)
+                        }
+                        _ => (401, String::new(), None),
+                    };
+                    drop(g);
+                    let extra = set_cookie.map(|c| format!("Set-Cookie: {c}\r\n")).unwrap_or_default();
+                    let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n", body.len());
+                    let _ = s.write_all(head.as_bytes()).and_then(|_| s.write_all(body.as_bytes()));
+                });
+            }
+        });
+        (Fake { base, seen }, state)
+    }
+
     #[test]
-    fn a_completed_pairing_makes_its_token_the_devices() {
-        let f = fake(vec![
-            (200, br#"{"status":"done","sealedRoot":"r","token":"pairing-secret-77aa"}"#.to_vec()),
-            (201, br#"{"id":"d1","kind":"desktop"}"#.to_vec()),
-            (200, b"{}".to_vec()),
-        ]);
-        let b = Bridge::new(f.base.clone());
-        run(b.send(req("GET", "/api/pair/p1", &[("X-Pair-Secret", "s")], None))).unwrap();
-        assert_eq!(b.device.get(), None, "not before the pairing completes");
+    fn a_qr_paired_desktop_keeps_a_device_token_across_a_restart() {
+        // follow-up 2, the pinned SPA's PairPage.join: poll (the token), tradeTokenForSession(stand-in), then account
+        // calls on the "cookie session" (no bearer): GET /api/auth/me, POST /api/devices. Then Quit and start: GET
+        // /api/auth/me through the bridge still answers 200, with the token from Credential Manager.
+        let (f, server) = api_fake();
+        let disk = Shared::default();
+        let b = Bridge::with_store(f.base.clone(), Box::new(disk.clone()));
+        let poll = text(&run(b.send(req("GET", "/api/pair/p1", &[("X-Pair-Secret", "s")], None))).unwrap());
+        let stand_in = serde_json::from_str::<serde_json::Value>(&poll).unwrap()["token"].as_str().unwrap().to_string();
+        assert!(!poll.contains("app-token-paired-2a2a"));
+        let bearer = format!("Bearer {stand_in}");
+        let trade = run(b.send(req("POST", "/api/auth/token/session", &[("Authorization", bearer.as_str()), ("Accept", "application/json")], None))).unwrap();
+        assert_eq!(trade.status, 204, "the page's trade succeeds");
+        assert_eq!(server.lock().unwrap().trades, 0, "the trade reached the server: it would have spent the token");
+        assert_eq!(disk.get().as_deref(), Some("app-token-paired-2a2a"), "the token is this computer's now (Credential Manager)");
+        assert_eq!(run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap().status, 200);
         let reg = br#"{"name":"Edge on Windows","kind":"web","boxPub":"a","signPub":"b"}"#;
-        run(b.send(req("POST", "/api/devices", &[("Authorization", "Bearer held-by-the-app-for-pairing-1")], Some(reg)))).unwrap();
-        assert_eq!(b.device.get().as_deref(), Some("pairing-secret-77aa"));
-        assert_eq!(b.pairing.get(), None);
-        // from now on the page's old stand-in finds the device token
-        run(b.send(req("GET", "/api/sync/pull", &[("Authorization", "Bearer held-by-the-app-for-pairing-1")], None))).unwrap();
-        assert_eq!(header_of(&f.seen.lock().unwrap()[2], "authorization").as_deref(), Some("Bearer pairing-secret-77aa"));
+        assert_eq!(run(b.send(req("POST", "/api/devices", &[("Content-Type", "application/json")], Some(reg)))).unwrap().status, 201);
+        assert_eq!(server.lock().unwrap().tokens.get("app-token-paired-2a2a"), Some(&(true, true)), "registered on the token");
+        drop(b);
+
+        // Quit, start: a new bridge (empty cookie jar) on the same Credential Manager entry
+        let again = Bridge::with_store(f.base.clone(), Box::new(disk.clone()));
+        assert_eq!(run(again.send(req("GET", "/api/auth/me", &[], None))).unwrap().status, 200, "signed out after a restart");
+        let seen = f.seen.lock().unwrap();
+        assert_eq!(header_of(seen.last().unwrap(), "authorization").as_deref(), Some("Bearer app-token-paired-2a2a"));
+        for raw in seen.iter() {
+            assert!(!String::from_utf8_lossy(raw).contains(stand_in.as_str()), "a stand-in reached the server");
+        }
+    }
+
+    #[test]
+    fn account_calls_get_no_token_when_the_jar_has_a_session_or_nothing_is_held() {
+        // the token goes on same-origin account calls only while no cookie session is here, and never on the public
+        // sign-in, pairing or sync-with-a-bearer calls
+        let f = fake(vec![(200, b"{}".to_vec()), (200, b"{}".to_vec()), (200, b"{}".to_vec()), (200, b"{}".to_vec()), (200, b"{}".to_vec())]);
+        let disk = Shared::default();
+        let b = Bridge::with_store(f.base.clone(), Box::new(disk.clone()));
+        run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap();
+        disk.set(Some("device-secret-2c2c".into()));
+        run(b.send(req("POST", "/api/auth/login", &[], Some(br#"{"email":"a@b.c","password":"p"}"#)))).unwrap();
+        run(b.send(req("GET", "/api/pair/p9", &[("X-Pair-Secret", "s")], None))).unwrap();
+        b.jar.add_cookie_str("ols_session=browser; Path=/", &f.base);
+        run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap();
+        run(b.send(omitting(req("GET", "/api/auth/me", &[], None)))).unwrap();
+        let seen = f.seen.lock().unwrap();
+        for (i, why) in ["nothing held", "a sign-in", "the pairing poll", "a cookie session", "credentials omit"].iter().enumerate() {
+            assert_eq!(header_of(&seen[i], "authorization"), None, "{why}");
+        }
+    }
+
+    #[test]
+    fn a_trade_with_a_sync_token_here_goes_to_the_server() {
+        // with sync's token already here the pairing token can't become the device's: the trade goes as before
+        let (f, server) = api_fake();
+        let disk = Shared::default();
+        disk.set(Some("device-secret-2d2d".into()));
+        let b = Bridge::with_store(f.base.clone(), Box::new(disk.clone()));
+        let poll = text(&run(b.send(req("GET", "/api/pair/p1", &[("X-Pair-Secret", "s")], None))).unwrap());
+        let stand_in = serde_json::from_str::<serde_json::Value>(&poll).unwrap()["token"].as_str().unwrap().to_string();
+        let bearer = format!("Bearer {stand_in}");
+        assert_eq!(run(b.send(req("POST", "/api/auth/token/session", &[("Authorization", bearer.as_str())], None))).unwrap().status, 204);
+        assert_eq!(server.lock().unwrap().trades, 1);
+        assert_eq!(disk.get().as_deref(), Some("device-secret-2d2d"));
+        assert_eq!(b.pairing.get(), None, "spent");
     }
 
     #[test]
@@ -1439,14 +1605,19 @@ mod tests {
     }
 
     #[test]
-    fn a_logout_with_no_session_here_keeps_the_sync_credential() {
-        // the window check posts a bare logout on every start: that must never delete a stored credential
-        let f = fake(vec![(204, vec![])]);
+    fn a_logout_with_no_cookie_session_signs_this_computer_out() {
+        // follow-up 2: with no cookie session here, this computer's token is the account session, so the SPA's Sign out
+        // (a bare logout) carries it and forgets it. (The window check no longer probes with a logout: see wincheck.mjs.)
+        let f = fake(vec![(204, vec![]), (204, vec![])]);
         let disk = Shared::default();
         disk.set(Some("device-secret-9c0d".into()));
         let b = Bridge::with_store(f.base.clone(), Box::new(disk.clone()));
         run(b.send(req("POST", "/api/auth/logout", &[], None))).unwrap();
-        assert_eq!(disk.get().as_deref(), Some("device-secret-9c0d"));
+        assert_eq!(disk.get(), None);
+        assert_eq!(header_of(&f.seen.lock().unwrap()[0], "authorization").as_deref(), Some("Bearer device-secret-9c0d"));
+        // with nothing held, a bare logout carries nothing
+        run(b.send(req("POST", "/api/auth/logout", &[], None))).unwrap();
+        assert_eq!(header_of(&f.seen.lock().unwrap()[1], "authorization"), None);
     }
 
     #[test]
@@ -1479,6 +1650,8 @@ mod tests {
         let disk = Shared::default();
         disk.set(Some("kept-device-token".into()));
         let b = Bridge::with_store(f.base.clone(), Box::new(disk.clone()));
+        // a cookie session is here, so the account call goes on the cookie and its 401 is the cookie's
+        b.jar.add_cookie_str("ols_session=browser; Path=/", &f.base);
         run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap();
         assert_eq!(disk.get().as_deref(), Some("kept-device-token"));
     }
@@ -1699,6 +1872,8 @@ mod tests {
         let disk = Shared::default();
         disk.set(Some("device-secret-5b5b".into()));
         let b = Bridge::with_store(f.base.clone(), Box::new(disk.clone()));
+        // a cookie session's refresh (with no cookie session here the token would be the account's, follow-up 2)
+        b.jar.add_cookie_str("ols_session=browser; Path=/", &f.base);
         let r = run(b.send(req("POST", "/api/auth/token/refresh", &[], Some(b"{}")))).unwrap();
         assert!(!text(&r).contains("orphan-secret-5a5a"));
         assert_eq!(disk.get().as_deref(), Some("device-secret-5b5b"), "the sync token was replaced");
