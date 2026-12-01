@@ -726,11 +726,12 @@ impl Bridge {
         }
         // a network failure rejects, so the page's own "Can't reach OneLifeStack" path runs
         let res = rb.send().await;
-        // the logout went first; then sync's credential goes, unless the server answered and refused (then the page
-        // stays signed in too, and so does sync): on a success or no answer at all. After a cookie logout sync's own
-        // session is ended in the background, so the page's answer never waits for that.
+        // the logout went first; then sync's credential goes, unless the server answered and refused it with a 4xx (then
+        // the page stays signed in too, and so does sync). A success, a 5xx or no answer at all signs out, as the SPA
+        // does (account.tsx forgets its token then too). After a cookie logout sync's own session is ended in the
+        // background, so the page's answer never waits for that.
         let logged_out = match &res {
-            Ok(r) => r.status().is_success(),
+            Ok(r) => !r.status().is_client_error(),
             Err(_) => true,
         };
         if signing_out_on_token && logged_out {
@@ -1658,6 +1659,24 @@ mod tests {
         assert_eq!(disk.get().as_deref(), Some("device-secret-4f4f"));
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(f.seen.lock().unwrap().len(), 2, "no DELETE of sync's session");
+    }
+
+    #[test]
+    fn a_logout_the_server_fails_on_still_signs_sync_out() {
+        // PR #8 follow-up 1: like the SPA (account.tsx), a network error or a 5xx forgets the device token; only a 4xx
+        // (the server answered and refused) keeps it
+        let f = fake(vec![(503, b"{}".to_vec()), (503, b"{}".to_vec()), (204, vec![])]);
+        let disk = Shared::default();
+        disk.set(Some("device-secret-5a03".into()));
+        let b = Bridge::with_store(f.base.clone(), Box::new(disk.clone()));
+        // on this computer's token (no cookie session here)
+        assert_eq!(run(b.send(req("POST", "/api/auth/logout", &[], None))).unwrap().status, 503);
+        assert_eq!(disk.get(), None, "a 503 on the token logout kept the token");
+        // on a cookie session
+        disk.set(Some("device-secret-5a04".into()));
+        b.jar.add_cookie_str("ols_session=browser; Path=/", &f.base);
+        assert_eq!(run(b.send(req("POST", "/api/auth/logout", &[], None))).unwrap().status, 503);
+        assert_eq!(disk.get(), None, "a 503 on the account logout kept sync's token");
     }
 
     #[test]
