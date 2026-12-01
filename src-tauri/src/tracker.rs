@@ -7,7 +7,8 @@
 //! - another app (or none, an ignored one, the lock screen) ends the session at that sample;
 //! - idle for [`IDLE_MS`] or more ends the session at the last input (sample time minus idle time);
 //! - a gap between samples over [`GAP_MS`] (the PC slept) or a clock that went back ends it at the last sample;
-//! - sessions split at every UTC hour (`usage_hour` is per UTC hour) and at local midnight (the day it counts for);
+//! - its time splits at every UTC hour (`usage_hour` is per UTC hour) and at local midnight (today's total); the
+//!   session itself stays one record, written when it ends;
 //! - pausing ends the session at once and records nothing until the pause ends;
 //! - a session seen by fewer than [`MIN_SAMPLES`] samples, or shorter than [`MIN_SESSION_MS`] in all, is dropped
 //!   (alt-tab noise).
@@ -119,8 +120,20 @@ pub struct Outbox {
 }
 
 impl Outbox {
+    /// Time in front, [start, end) within one UTC hour: added to that hour.
+    fn add_time(&mut self, app_id: &str, start: i64, end: i64) {
+        *self.hours.entry((app_id.to_string(), utc_hour(start))).or_default() += end - start;
+    }
+
+    /// Tests: a whole session inside one hour, its time and its record.
+    #[cfg(test)]
     fn add(&mut self, s: Session) {
-        *self.hours.entry((s.app_id.clone(), utc_hour(s.start))).or_default() += s.end - s.start;
+        self.add_time(&s.app_id, s.start, s.end);
+        self.add_session(s);
+    }
+
+    /// A session that ended (its time went in with [`Outbox::add_time`]).
+    fn add_session(&mut self, s: Session) {
         self.sessions.push(s);
         if self.sessions.len() > MAX_PENDING_SESSIONS {
             let over = self.sessions.len() - MAX_PENDING_SESSIONS;
@@ -233,12 +246,13 @@ impl Tracker {
         }
     }
 
-    /// Records the pieces of [start, end) (split at boundaries) and returns how much was recorded.
+    /// Counts [start, end) for `app`: its hours (split at every UTC hour) and today's total (split at local midnight).
+    /// No session record: that is written once, when the session ends ([`Tracker::close`]).
     fn record(&mut self, app: &App, start: i64, end: i64, offset: i64) {
         let mut s = start;
         while s < end {
             let e = next_boundary(s, offset).min(end);
-            self.outbox.add(Session { app_id: app.id.clone(), start: s, end: e });
+            self.outbox.add_time(&app.id, s, e);
             let day = local_day(s, offset);
             if day > self.today.0 {
                 self.today = (day, 0);
@@ -261,6 +275,11 @@ impl Tracker {
         }
         if end > o.recorded_to {
             self.record(&o.app, o.recorded_to, end, offset);
+        }
+        // one record for the whole session: an hour or a midnight inside it is a continuation (PR #8 follow-up 5)
+        let end = end.max(o.recorded_to);
+        if end > o.start {
+            self.outbox.add_session(Session { app_id: o.app.id.clone(), start: o.start, end });
         }
     }
 
@@ -460,13 +479,14 @@ mod tests {
     }
 
     #[test]
-    fn a_session_over_a_utc_hour_splits_there() {
+    fn a_session_over_a_utc_hour_splits_its_hours_there_and_stays_one_session() {
+        // PR #8 follow-up 5: the hour split is a continuation, not a second session record
         let mut t = Tracker::new();
         let s = DAY0 + 11 * 60 * MIN + 50 * MIN; // 11:50Z
         run(&mut t, s, s + 20 * MIN, app("excel.exe"), busy);
         t.sample(&Sample { at: s + 20 * MIN, app: None, idle_ms: 0 }, IST);
         let b = t.take(None);
-        assert_eq!(sessions(&b), vec![("excel.exe".into(), s - DAY0, 12 * 60 * MIN), ("excel.exe".into(), 12 * 60 * MIN, s - DAY0 + 20 * MIN)]);
+        assert_eq!(sessions(&b), vec![("excel.exe".into(), s - DAY0, s - DAY0 + 20 * MIN)]);
         assert_eq!(hours(&b), vec![("excel.exe".into(), 11 * 60 * MIN, 600), ("excel.exe".into(), 12 * 60 * MIN, 600)]);
     }
 
@@ -482,7 +502,8 @@ mod tests {
         t.sample(&Sample { at: s + 20 * MIN, app: None, idle_ms: 0 }, IST);
         let b = t.take(None);
         let midnight = 18 * 60 * MIN + 30 * MIN;
-        assert_eq!(sessions(&b), vec![("game.exe".into(), s - DAY0, midnight), ("game.exe".into(), midnight, s - DAY0 + 20 * MIN)]);
+        // one session record (follow-up 5); the day split shows in today's total above
+        assert_eq!(sessions(&b), vec![("game.exe".into(), s - DAY0, s - DAY0 + 20 * MIN)]);
         assert_eq!(hours(&b), vec![("game.exe".into(), 18 * 60 * MIN, 1200)]);
         assert_eq!(local_day(DAY0 + midnight - 1, IST) + 1, local_day(DAY0 + midnight, IST));
     }
@@ -584,10 +605,15 @@ mod tests {
         let mut t = Tracker::new();
         let s = DAY0 + 9 * 60 * MIN;
         run(&mut t, s, s + 61 * MIN, app("code.exe"), busy);
-        // still open: the finished hour is out already
+        // still open: the finished hour's seconds are out already, the session record waits for its end
         let b = t.take(None);
         assert_eq!(hours(&b), vec![("code.exe".into(), 9 * 60 * MIN, 3600)]);
-        assert_eq!(sessions(&b), vec![("code.exe".into(), 9 * 60 * MIN, 10 * 60 * MIN)]);
+        assert_eq!(sessions(&b), vec![]);
+        // it ends: one record, start to end, and only the hours not handed out before
+        t.sample(&Sample { at: s + 61 * MIN, app: None, idle_ms: 0 }, IST);
+        let b2 = t.take(Some(b.id));
+        assert_eq!(sessions(&b2), vec![("code.exe".into(), 9 * 60 * MIN, 10 * 60 * MIN + MIN)]);
+        assert_eq!(hours(&b2), vec![("code.exe".into(), 10 * 60 * MIN, 60)]);
     }
 
     #[test]
