@@ -30,10 +30,18 @@ Worked with the `desktop-pipeline` skill, but in the OneLifeStack look: this app
 - `src-tauri/src/nav.rs`: the window loads only the app's origin; public http(s) pages and new windows open in the
   system browser after a native confirm ("Open <host> in your browser?", dialog plugin from Rust, one at a time, at
   most one every 2 s); this computer, the local network and other schemes go nowhere.
-- Capabilities: the window gets `allow-api-fetch`, `allow-open-file`, `allow-tracker-take`, `allow-tracker-settings`
-  only (app manifest in `build.rs`); no `core:default`, no plugin permissions.
-- `src-tauri/src/tray.rs`: today's total, Pause tracking for 1 hour / Resume, Apps to ignore…, Open, Quit. Closing the
-  window hides it to the tray; tracking goes on until Quit.
+- Tracking is off until the person allows it (`settings/tracking` in Credential Manager; a native confirm with exactly
+  `tracker::NOTICE` at start, the tray's "Turn on tracking…"). A pause is kept there too (`settings/paused-until`).
+  Quit and a Windows shutdown (`endsession.rs`) close the open session and wait ≤ 3 s for the page's last take.
+- `src-tauri/src/desktop.js` (after bridge.js, before the SPA): `Notification` becomes a Windows toast (`toast.rs`)
+  with the page pop-up's buttons, and a press presses that button; Windows input reaches the SPA's activity as a
+  window `mousemove` (`presence.rs`); the vault's idle lock defaults to "never" when unset. Tested by `npm run test:js`.
+- `src-tauri/src/revoke.rs`: a 401 on a sync call (`/api/relay/…`, `/api/devices…`) with this computer's token or
+  session cookie wipes the token, the settings, the tracker's records and the WebView's data, then Welcome.
+- Capabilities: the window gets `allow-api-fetch`, `allow-open-file`, `allow-tracker-take`, `allow-tracker-settings`,
+  `allow-reminder-toast` only (app manifest in `build.rs`); no `core:default`, no plugin permissions.
+- `src-tauri/src/tray.rs`: today's total, Pause tracking for 1 hour / Resume (or Turn on tracking…), Apps to ignore…,
+  Open, Quit. Closing the window hides it to the tray; tracking, sync, presence and reminders go on until Quit.
 - `tauri-plugin-autostart` is registered with `--minimized` (start hidden in the tray) and never enabled; the window
   has no permission for it (onboarding, phase 2).
 - One running copy (`tauri-plugin-single-instance`). The window is declared with `"create": false` and built in
@@ -41,8 +49,9 @@ Worked with the `desktop-pipeline` skill, but in the OneLifeStack look: this app
 
 ## Checks
 - `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings` (needs `dist/`: fetch-spa first).
-- Window check on Windows: `lab/wincheck.mjs` (see the file) against a built exe, with one restart; `--lab <debug exe>`
-  adds the token's restart check against a local fake server (`cargo build -p onelifestack-desktop --features custom-protocol`);
+- Window check on Windows: `npm run wincheck` (`lab/wincheck.mjs`) against a built exe, with one restart; `--lab <debug
+  exe>` adds the token's restart check and the phase 4 journey against local fake servers
+  (`cargo build -p onelifestack-desktop --features custom-protocol`); `npm run test:js` tests `desktop.js`;
   `lab/accountcheck.mjs` signs up a throwaway account and goes past the recovery words (needs a server open to sign-ups;
   it refuses a server with no owner yet unless `--may-own`).
 - `desk gate --no-build` from desktop-pipeline: the kit, app.json/tokens, commit-email and typecheck/vitest checks don't
