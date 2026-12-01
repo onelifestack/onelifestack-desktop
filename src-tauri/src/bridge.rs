@@ -33,7 +33,35 @@ const PASS_RESPONSE: &[&str] = &["content-type", "cache-control", "retry-after",
 const METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
 /// Answers that carry a new bearer token (`{"token": "..."}`), and the call that ends it.
 const TOKEN_PATHS: &[&str] = &["/api/auth/token", "/api/auth/token/refresh"];
+const PAIR_PREFIX: &str = "/api/pair/";
 const SIGN_OUT_PATH: &str = "/api/auth/session";
+
+/// The path as a server would route it: percent-decoded, without `;` parameters or trailing slashes. Used to
+/// recognise the token calls however the page spells them.
+fn canonical_path(path: &str) -> String {
+    let decoded = percent_encoding::percent_decode_str(path).decode_utf8_lossy();
+    let mut p: String = decoded.split('/').map(|seg| seg.split(';').next().unwrap_or("")).collect::<Vec<_>>().join("/");
+    while p.len() > 1 && p.ends_with('/') {
+        p.pop();
+    }
+    p
+}
+
+/// A call whose successful answer carries a bearer token: sign-in for a device (`POST /api/auth/token`), a refresh,
+/// or the new device's side of pairing (`GET /api/pair/{id}`, which mints one once).
+pub fn carries_token(method: &reqwest::Method, path: &str) -> bool {
+    let p = canonical_path(path);
+    match *method {
+        reqwest::Method::POST => TOKEN_PATHS.contains(&p.as_str()),
+        reqwest::Method::GET => p.strip_prefix(PAIR_PREFIX).is_some_and(|id| !id.is_empty() && !id.contains('/')),
+        _ => false,
+    }
+}
+
+/// The call that ends the bearer session (the SPA's "stop syncing").
+pub fn ends_session(method: &reqwest::Method, path: &str) -> bool {
+    *method == reqwest::Method::DELETE && canonical_path(path) == SIGN_OUT_PATH
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum BridgeError {
@@ -262,12 +290,15 @@ impl Bridge {
                 headers.push(("x-xsrf-token".into(), t));
             }
         }
-        if wants_bearer(&req.headers) {
-            if let Some(t) = self.tokens.get() {
-                headers.push(("authorization".into(), format!("Bearer {t}")));
-            }
-        }
         let path = url.path().to_string();
+        let bearer = if wants_bearer(&req.headers) { self.tokens.get() } else { None };
+        if let Some(t) = bearer {
+            headers.push(("authorization".into(), format!("Bearer {t}")));
+        }
+        // the page is done with this session whatever the server answers (the SPA forgets its copy on failure too)
+        if ends_session(&method, &path) {
+            self.tokens.set(None);
+        }
         let mut rb = self.client.request(method.clone(), url);
         for (k, v) in headers {
             rb = rb.header(k, v);
@@ -280,15 +311,12 @@ impl Bridge {
         let status = res.status();
         let headers = response_headers(res.headers().iter().filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str(), v))));
         let mut bytes = res.bytes().await.map_err(|_| "network".to_string())?.to_vec();
-        if method == reqwest::Method::POST && status.is_success() && TOKEN_PATHS.contains(&path.as_str()) {
+        if status.is_success() && carries_token(&method, &path) {
             // the token stays here; the page gets a stand-in it can hand back as its "bearer"
             if let Some((page_body, t)) = redact_token_answer(&bytes) {
                 self.tokens.set(Some(t));
                 bytes = page_body;
             }
-        }
-        if method == reqwest::Method::DELETE && path == SIGN_OUT_PATH {
-            self.tokens.set(None);
         }
         Ok(ApiResponse { status: status.as_u16(), headers, body: B64.encode(&bytes) })
     }
@@ -609,6 +637,67 @@ mod tests {
         assert!(!format!("{:?}", r).contains(SIG));
         let e = run(b.send(req("GET", "https://evil.test/api/x", &[("Authorization", "Bearer p")], None))).unwrap_err();
         assert!(!e.contains(SIG));
+    }
+
+    #[test]
+    fn token_answers_are_found_however_the_path_is_spelled() {
+        use reqwest::Method as M;
+        for (m, p) in [
+            (M::POST, "/api/auth/token"),
+            (M::POST, "/api/auth/token/refresh"),
+            (M::POST, "/api/auth/%74oken/refresh"),
+            (M::POST, "/api/auth/token/"),
+            (M::POST, "/api/auth/token;x=1"),
+            (M::POST, "/api/auth/token%2Frefresh"),
+            (M::GET, "/api/pair/abc123"),
+            (M::GET, "/api/pair/%61bc"),
+        ] {
+            assert!(carries_token(&m, p), "{m} {p}");
+        }
+        for (m, p) in [
+            (M::GET, "/api/auth/token"),
+            (M::POST, "/api/auth/token/session"),
+            (M::GET, "/api/auth/csrf"),
+            (M::GET, "/api/pair/abc/claimer"),
+            (M::POST, "/api/pair"),
+            (M::POST, "/api/pair/claim"),
+            (M::GET, "/api/pair/"),
+        ] {
+            assert!(!carries_token(&m, p), "{m} {p}");
+        }
+        assert!(ends_session(&M::DELETE, "/api/auth/%73ession/"));
+        assert!(!ends_session(&M::GET, "/api/auth/session"));
+    }
+
+    #[test]
+    fn a_spelled_out_token_path_still_gets_the_stand_in() {
+        let f = fake(vec![(200, br#"{"token":"real-secret"}"#.to_vec())]);
+        let b = Bridge::new(f.base.clone());
+        let r = run(b.send(req("POST", "/api/auth/%74oken/refresh", &[("Authorization", "Bearer x")], Some(b"{}")))).unwrap();
+        assert!(!String::from_utf8(B64.decode(&r.body).unwrap()).unwrap().contains("real-secret"));
+        assert_eq!(b.tokens.get().as_deref(), Some("real-secret"));
+    }
+
+    #[test]
+    fn pairing_mints_a_token_the_page_never_holds() {
+        let f = fake(vec![(200, br#"{"status":"done","sealedRoot":"r","token":"paired-secret"}"#.to_vec()), (204, vec![])]);
+        let b = Bridge::new(f.base.clone());
+        let r = run(b.send(req("GET", "/api/pair/p1", &[], None))).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&B64.decode(&r.body).unwrap()).unwrap();
+        assert_eq!(v["token"], "held-by-the-app");
+        assert_eq!(v["sealedRoot"], "r");
+        // the trade for a cookie session sends the stand-in as its bearer; the server gets the real one
+        run(b.send(req("POST", "/api/auth/token/session", &[("Authorization", "Bearer held-by-the-app")], None))).unwrap();
+        assert_eq!(header_of(&f.seen.lock().unwrap()[1], "authorization").as_deref(), Some("Bearer paired-secret"));
+    }
+
+    #[test]
+    fn signing_out_forgets_the_token_even_when_the_server_cannot_be_reached() {
+        let store = MemoryTokenStore::default();
+        store.set(Some("t".into()));
+        let b = Bridge::with_store(parse_base("http://127.0.0.1:9").unwrap(), Box::new(store));
+        assert_eq!(run(b.send(req("DELETE", "/api/auth/session", &[("Authorization", "Bearer x")], None))).unwrap_err(), "network");
+        assert_eq!(b.tokens.get(), None);
     }
 
     #[test]

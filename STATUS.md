@@ -1,4 +1,9 @@
 # Status (2026-12-01)
+## Owner, read first
+- The homelab snapshot (https://homelab.tail38d2ad.ts.net:8445) had no owner. The account check's sign-up screen said
+  "You'll be the owner of this server", so the throwaway `desktop-check+1796096677454@example.com` is now its owner,
+  with a random password nobody kept. Sign-up there is now invite-only. Resetting the snapshot's database (or the
+  owner's password) is needed before anyone else can own it.
 ## Resume here
 Phase 1 (shell and the SPA) plus the review fixes (issue #3) on `feat/issue-3`, which carries `feat/shell` and replaces
 PR #2. Next: phase 2, sign in and device (plan 5).
@@ -16,7 +21,7 @@ PR #2. Next: phase 2, sign in and device (plan 5).
   `accountcheck` needs an invite (or an open server) to run again. It ran on the build before the review fixes below
   (token stand-in, narrower navigation); it was not re-run on the final build.
 ## Checked (on the Predator, 2026-12-01, this branch, final build)
-- `cargo test --workspace`: 35 passed, 0 failed, 0 skipped.
+- `cargo test --workspace`: 39 passed, 0 failed, 0 skipped.
 - `cargo clippy --workspace --all-targets -- -D warnings`: clean (clippy is installed now).
 - `lab/wincheck.mjs` on the release exe: 24/24. Per start: Welcome; `/api/auth/me` 401 through the bridge; csrf +
   POST 204; WebAssembly compiles; a non-UTF-8 POST body goes through the bridge; an absolute
@@ -27,7 +32,10 @@ PR #2. Next: phase 2, sign in and device (plan 5).
 - Independent review of the diff. Taken: the token-call answer gave the page the real token (a page script could
   then send it out through a browser navigation): the page now gets a stand-in without the signature; the system
   browser never gets loopback, private-range, `*.localhost`, `*.local` or single-label hosts; the app origin is
-  exact per platform; a self-matching test fixed; JS drops fragments and rejects status < 200. Left: no user-gesture
+  exact per platform; a self-matching test fixed; JS drops fragments and rejects status < 200. After that: token
+  calls are recognised however the path is spelled (`%74oken`, `;x`, trailing `/`), pairing's token is captured too,
+  sign-out forgets the token even when the server can't be reached. Not opening the browser for loopback, private or
+  100.64/10 (Tailscale) hosts goes beyond the issue's "every other http(s) URL". Left: no user-gesture
   or rate limit on opening public pages in the browser (WebView2 gives no gesture flag here); abort does not cancel
   the native request; no body size cap.
 - `scripts/fetch-spa.sh` from an empty cache (Git Bash): `dist/` with the SPA at 5fe69832.
@@ -35,8 +43,8 @@ PR #2. Next: phase 2, sign in and device (plan 5).
 - Takes `/api/...` on the app origin and absolute URLs that begin with exactly the server's origin plus `/`; any other
   origin, user info, port or scheme is refused in Rust. `connect-src` is unchanged (no server in it).
 - The page's `Authorization` is always dropped. When the page sent a bearer, the native side sends its own token from
-  `TokenStore` (in memory). It is captured from a 2xx answer to `POST /api/auth/token` or `/api/auth/token/refresh`
-  and cleared by `DELETE /api/auth/session`. The page gets the answer with a stand-in token: a JWT keeps its header
+  `TokenStore` (in memory). It is captured from a 2xx answer to `POST /api/auth/token`, `/api/auth/token/refresh` or
+  `GET /api/pair/{id}` (pairing), matched on the decoded path, and cleared before `DELETE /api/auth/session` is sent. The page gets the answer with a stand-in token: a JWT keeps its header
   and claims (the pinned SPA reads `sid`) with the signature replaced by `held-by-the-app`; anything else is replaced
   whole. The SPA stores the stand-in and sends it as its bearer; the bridge drops it and sends the real one.
 - Bodies are base64 both ways. `Location` and `Content-Disposition` pass through; `Set-Cookie` never does.
@@ -45,7 +53,7 @@ PR #2. Next: phase 2, sign in and device (plan 5).
   the token swap against a local fake server.
 - A public link opening in the system browser (would open a browser on the owner's desktop); unit tests cover the
   decision, the window check covers the refusals. Start with `--minimized` (hidden in the tray) by hand.
-- `desk gate --no-build`: not run. Its `unsafe-eval` and `core:default` rules were written for the old setup: the
+- `desk gate --no-build`: not run (needed approval this session, again). Its `unsafe-eval` and `core:default` rules were written for the old setup: the
   CSP now has `'wasm-unsafe-eval'` and the window has no `core:default`, both by the owner's instruction (issue #3).
 - Tray menu by hand, close-to-tray, installing the setup, dark mode, scaling. CI: cannot start (org billing).
 ## Known limits

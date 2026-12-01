@@ -1,6 +1,6 @@
 OneLifeStack for desktop includes:
-- Tauri and its plugins (single-instance, autostart), MIT or Apache-2.0, https://tauri.app
-- reqwest, rustls, serde, url, MIT or Apache-2.0
+- Tauri and its plugins (single-instance, autostart, opener), MIT or Apache-2.0, https://tauri.app
+- reqwest, rustls, serde, url, base64, percent-encoding, open, MIT or Apache-2.0
 - The OneLifeStack web app (onelifestack-app, the commit in SPA_COMMIT) and the open-source packages it bundles; its own
   notices apply.
 The full list of Rust crates and their licences is in Cargo.lock; `cargo about` can render it when a public build needs it.
