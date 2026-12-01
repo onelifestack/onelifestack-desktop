@@ -13,11 +13,9 @@
   computer's sign-in wipes at once: an unlink, but also "sign out everywhere", a password change or an ended session,
   unsynced changes included. Races are closed (no wipe for a token a refresh replaced, or during a sign-out). Say if
   it should first confirm the unlink (sign in again, then check the device list).
-- **Tracked time on Home: proven against the fake server, not against the homelab snapshot (unowned).** The lab signs
-  up on a local fake server, the SPA pulls the tracker's batches and Home lists the tracked apps (`lab/shots/lab-home.png`).
-  "The browser on the snapshot sees the Predator's minutes / the reminder's Done": not proven against the snapshot
-  (unowned: no sign-up there); the fake server sees the sealed batches arrive instead.
-- Checks: see "Checks" below (all run here on 2026-12-01, Predator, worker session, real SPA `28e651b3` in `dist/`).
+- **"The snapshot's browser sees the minutes / the Done": not proven against the snapshot (unowned).** Proven against
+  the fake server: Home lists the tracked apps (`lab/shots/lab-home.png`), the sealed batches arrive. Checks below
+  (run here on 2026-12-01, Predator, worker session, real SPA `28e651b3` in `dist/`).
 ## Phase 4: what runs where
 - **Hidden in the tray.** Closing the window hides it (as before); the page goes on running. Measured with
   `lab/probe-hidden.mjs` (WM_CLOSE, like the X button): the hidden page stays `visibilityState: visible` with full-rate
