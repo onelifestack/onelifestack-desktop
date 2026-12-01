@@ -663,9 +663,27 @@ mod tests {
     #[test]
     fn the_tracker_never_reads_window_titles_screens_or_keys() {
         // the needles are built with concat! so they never match this test's own text
-        for src in [include_str!("tracker.rs"), include_str!("tracker_win.rs"), include_str!("lib.rs")] {
-            for needle in [concat!("GetWindow", "Text"), concat!("GetWindow", "TextLength"), concat!("Bit", "Blt"), concat!("SetWindows", "HookEx"), concat!("GetAsync", "KeyState"), concat!("GetKeyboard", "State"), concat!("Print", "Window"), concat!("Get", "DC(")] {
-                assert!(!src.contains(needle), "{needle}");
+        // (PR #8 follow-up 11: the run-time loop too, and a title asked for by message through SendMessage)
+        for (file, src) in [
+            ("tracker.rs", include_str!("tracker.rs")),
+            ("tracker_win.rs", include_str!("tracker_win.rs")),
+            ("tracking.rs", include_str!("tracking.rs")),
+            ("lib.rs", include_str!("lib.rs")),
+        ] {
+            for needle in [
+                concat!("GetWindow", "Text"),
+                concat!("GetWindow", "TextLength"),
+                concat!("WM_GET", "TEXT"),
+                concat!("WM_GET", "TEXTLENGTH"),
+                concat!("InternalGet", "WindowText"),
+                concat!("Bit", "Blt"),
+                concat!("SetWindows", "HookEx"),
+                concat!("GetAsync", "KeyState"),
+                concat!("GetKeyboard", "State"),
+                concat!("Print", "Window"),
+                concat!("Get", "DC("),
+            ] {
+                assert!(!src.contains(needle), "{file} names {needle}");
             }
         }
     }
