@@ -15,6 +15,9 @@
 //! - a session seen by fewer than [`MIN_SAMPLES`] samples, or shorter than [`MIN_SESSION_MS`] in all, is dropped
 //!   (alt-tab noise).
 //!
+//! A take hands out the open session's seconds so far too ([`Tracker::settle`]), so an empty take means everything up
+//! to the last input is in the page's store.
+//!
 //! What it records waits in memory ([`Outbox`]) until the page takes it ([`Tracker::take`]); nothing about usage is
 //! written to a file here. Hour seconds are handed over as amounts to add to what the page's store already holds for
 //! that hour (`usage_hour` is whole-record last-writer-wins, so a count that started again at 0 after a restart
@@ -422,7 +425,26 @@ impl Tracker {
         ms
     }
 
-    pub fn take(&mut self, ack: Option<u64>) -> Batch {
+    /// Counts the open session's time so far, up to its last input, as hour seconds (they add up), and leaves its
+    /// session record for its end. Not for a session seen by one sample yet (it may be alt-tab noise). What lies after
+    /// the last input isn't settled: an idle stop could still cut it off.
+    pub fn settle(&mut self, offset: impl Offset) {
+        let Some(o) = &mut self.open else { return };
+        if o.samples < MIN_SAMPLES {
+            return;
+        }
+        let upto = o.last.min(o.last_input);
+        if upto > o.recorded_to {
+            let (app, from) = (o.app.clone(), o.recorded_to);
+            o.recorded_to = upto;
+            self.record(&app, from, upto, offset);
+        }
+    }
+
+    /// What the page takes: everything recorded up to now, the open session's seconds so far included (the page marks
+    /// its usage as complete up to an empty take: onelifestack-app `desktopIntake.ts`).
+    pub fn take(&mut self, ack: Option<u64>, offset: impl Offset) -> Batch {
+        self.settle(offset);
         self.outbox.take(ack)
     }
 }
@@ -477,7 +499,7 @@ mod tests {
         run(&mut t, s, s + 2 * MIN, app("code.exe"), busy);
         run(&mut t, s + 2 * MIN, s + 5 * MIN, app("chrome.exe"), busy);
         t.sample(&Sample { at: s + 5 * MIN, app: None, idle_ms: 0 }, IST);
-        let b = t.take(None);
+        let b = t.take(None, IST);
         assert_eq!(
             sessions(&b),
             vec![("code.exe".into(), 9 * 60 * MIN, 9 * 60 * MIN + 2 * MIN), ("chrome.exe".into(), 9 * 60 * MIN + 2 * MIN, 9 * 60 * MIN + 5 * MIN)]
@@ -496,7 +518,7 @@ mod tests {
         // back at 10:06 with input
         run(&mut t, s + 6 * MIN, s + 7 * MIN, app("word.exe"), busy);
         t.sample(&Sample { at: s + 7 * MIN, app: None, idle_ms: 0 }, IST);
-        let b = t.take(None);
+        let b = t.take(None, IST);
         assert_eq!(sessions(&b), vec![("word.exe".into(), 10 * 60 * MIN, 10 * 60 * MIN + 3 * MIN), ("word.exe".into(), 10 * 60 * MIN + 6 * MIN, 10 * 60 * MIN + 7 * MIN)]);
         assert_eq!(hours(&b), vec![("word.exe".into(), 10 * 60 * MIN, 240)]);
     }
@@ -507,7 +529,7 @@ mod tests {
         let s = DAY0 + 10 * 60 * MIN;
         run(&mut t, s, s + 4 * MIN, app("vlc.exe"), |at| ((at - s) % (110 * SEC)) as u64);
         t.sample(&Sample { at: s + 4 * MIN, app: None, idle_ms: 0 }, IST);
-        assert_eq!(sessions(&t.take(None)), vec![("vlc.exe".into(), 10 * 60 * MIN, 10 * 60 * MIN + 4 * MIN)]);
+        assert_eq!(sessions(&t.take(None, IST)), vec![("vlc.exe".into(), 10 * 60 * MIN, 10 * 60 * MIN + 4 * MIN)]);
     }
 
     #[test]
@@ -517,7 +539,7 @@ mod tests {
         let s = DAY0 + 11 * 60 * MIN + 50 * MIN; // 11:50Z
         run(&mut t, s, s + 20 * MIN, app("excel.exe"), busy);
         t.sample(&Sample { at: s + 20 * MIN, app: None, idle_ms: 0 }, IST);
-        let b = t.take(None);
+        let b = t.take(None, IST);
         assert_eq!(sessions(&b), vec![("excel.exe".into(), s - DAY0, s - DAY0 + 20 * MIN)]);
         assert_eq!(hours(&b), vec![("excel.exe".into(), 11 * 60 * MIN, 600), ("excel.exe".into(), 12 * 60 * MIN, 600)]);
     }
@@ -532,7 +554,7 @@ mod tests {
         // today's total just after midnight counts only the new day
         assert_eq!(t.today_ms(s + 20 * MIN - 5 * SEC, IST), 10 * MIN - 5 * SEC);
         t.sample(&Sample { at: s + 20 * MIN, app: None, idle_ms: 0 }, IST);
-        let b = t.take(None);
+        let b = t.take(None, IST);
         let midnight = 18 * 60 * MIN + 30 * MIN;
         // one session record (follow-up 5); the day split shows in today's total above
         assert_eq!(sessions(&b), vec![("game.exe".into(), s - DAY0, s - DAY0 + 20 * MIN)]);
@@ -550,7 +572,7 @@ mod tests {
         let wake = s + 70 * MIN;
         run(&mut t, wake, wake + MIN, app("teams.exe"), |_| 0);
         t.sample(&Sample { at: wake + MIN, app: None, idle_ms: 0 }, IST);
-        let b = t.take(None);
+        let b = t.take(None, IST);
         assert_eq!(sessions(&b), vec![("teams.exe".into(), 13 * 60 * MIN, 13 * 60 * MIN + 3 * MIN - 6 * SEC), ("teams.exe".into(), wake - DAY0, wake - DAY0 + MIN)]);
         // nothing counted for the sleep
         assert_eq!(hours(&b), vec![("teams.exe".into(), 13 * 60 * MIN, 174), ("teams.exe".into(), 14 * 60 * MIN, 60)]);
@@ -566,7 +588,7 @@ mod tests {
         let idle = move |at: i64| if at <= last_input { 1_000 } else { (at - last_input) as u64 };
         run(&mut t, s, s + 3 * MIN, app("teams.exe"), idle);
         t.sample(&Sample { at: s + 70 * MIN, app: None, idle_ms: 0 }, IST);
-        let b = t.take(None);
+        let b = t.take(None, IST);
         assert_eq!(sessions(&b), vec![("teams.exe".into(), 13 * 60 * MIN, 13 * 60 * MIN + 2 * MIN)]);
         assert_eq!(hours(&b), vec![("teams.exe".into(), 13 * 60 * MIN, 120)]);
         // the lock screen (no app in front) at 14:01:05, input last at 14:00:30
@@ -574,7 +596,7 @@ mod tests {
         let last_input = s + 30 * SEC;
         run(&mut t, s, s + MIN + 5 * SEC, app("word.exe"), move |at| if at <= last_input { 0 } else { (at - last_input) as u64 });
         t.sample(&Sample { at: s + MIN + 5 * SEC, app: None, idle_ms: 35_000 }, IST);
-        assert_eq!(sessions(&t.take(Some(b.id))), vec![("word.exe".into(), 14 * 60 * MIN, 14 * 60 * MIN + 30 * SEC)]);
+        assert_eq!(sessions(&t.take(Some(b.id), IST)), vec![("word.exe".into(), 14 * 60 * MIN, 14 * 60 * MIN + 30 * SEC)]);
     }
 
     #[test]
@@ -604,7 +626,7 @@ mod tests {
         run(&mut t, s, s + MIN, app("a.exe"), busy);
         run(&mut t, s - 10 * MIN, s - 9 * MIN, app("a.exe"), busy);
         t.sample(&Sample { at: s - 9 * MIN, app: None, idle_ms: 0 }, IST);
-        let b = t.take(None);
+        let b = t.take(None, IST);
         assert!(b.sessions.iter().all(|x| x.end > x.start));
         assert_eq!(b.sessions.len(), 2);
     }
@@ -619,7 +641,7 @@ mod tests {
         // ignoring the app in front ends its session now
         t.set_ignored(&["steam.exe".into(), "notepad.exe".into()], s + 4 * MIN, IST);
         run(&mut t, s + 4 * MIN, s + 5 * MIN, app("notepad.exe"), busy);
-        let b = t.take(None);
+        let b = t.take(None, IST);
         assert_eq!(sessions(&b), vec![("notepad.exe".into(), 16 * 60 * MIN + 2 * MIN, 16 * 60 * MIN + 4 * MIN - 5 * SEC)]);
         assert!(!b.apps.iter().any(|a| a.app_id == "steam.exe"), "an ignored app's name went to the store");
         assert!(t.seen().iter().any(|a| a.app_id == "steam.exe"), "it is still listed to un-ignore");
@@ -635,7 +657,7 @@ mod tests {
         run(&mut t, s + 10 * MIN, s + 80 * MIN, app("chrome.exe"), busy);
         assert!(!t.is_paused(s + 80 * MIN), "the hour is over");
         t.sample(&Sample { at: s + 80 * MIN, app: None, idle_ms: 0 }, IST);
-        let b = t.take(None);
+        let b = t.take(None, IST);
         assert_eq!(sessions(&b), vec![("chrome.exe".into(), 6 * 60 * MIN, 6 * 60 * MIN + 10 * MIN - 5 * SEC), ("chrome.exe".into(), 7 * 60 * MIN + 10 * MIN, 7 * 60 * MIN + 20 * MIN)]);
         // resume early
         t.pause(s + 90 * MIN, s + 150 * MIN, IST);
@@ -655,7 +677,7 @@ mod tests {
             t.sample(&Sample { at: s + i * 5 * SEC, app: app(a), idle_ms: 0 }, IST);
         }
         t.sample(&Sample { at: s + 300 * SEC, app: None, idle_ms: 0 }, IST);
-        let b = t.take(None);
+        let b = t.take(None, IST);
         assert_eq!(sessions(&b), vec![], "single-sample sessions were kept");
         assert_eq!(hours(&b), vec![]);
         // an app seen by two samples in a row is a session (10 s here: in front at both, gone at the third)
@@ -664,14 +686,14 @@ mod tests {
         t.sample(&Sample { at: s + 5 * SEC, app: app("a.exe"), idle_ms: 0 }, IST);
         t.sample(&Sample { at: s + 10 * SEC, app: app("b.exe"), idle_ms: 0 }, IST);
         t.sample(&Sample { at: s + 15 * SEC, app: None, idle_ms: 0 }, IST);
-        let b = t.take(None);
+        let b = t.take(None, IST);
         assert_eq!(sessions(&b), vec![("a.exe".into(), 8 * 60 * MIN, 8 * 60 * MIN + 10 * SEC)]);
         assert_eq!(hours(&b), vec![("a.exe".into(), 8 * 60 * MIN, 10)]);
         // a blip shorter than 5 s (switched away within one sample, then idle) is dropped
         let mut t = Tracker::new();
         t.sample(&Sample { at: s, app: app("blip.exe"), idle_ms: 0 }, IST);
         t.sample(&Sample { at: s + 5 * SEC, app: app("blip.exe"), idle_ms: 125_000 }, IST);
-        assert!(t.take(None).is_empty());
+        assert!(t.take(None, IST).is_empty());
     }
 
     #[test]
@@ -679,15 +701,39 @@ mod tests {
         let mut t = Tracker::new();
         let s = DAY0 + 9 * 60 * MIN;
         run(&mut t, s, s + 61 * MIN, app("code.exe"), busy);
-        // still open: the finished hour's seconds are out already, the session record waits for its end
-        let b = t.take(None);
-        assert_eq!(hours(&b), vec![("code.exe".into(), 9 * 60 * MIN, 3600)]);
+        // still open: its seconds up to the last input (10:00:54) are out, the session record waits for its end
+        let b = t.take(None, IST);
+        assert_eq!(hours(&b), vec![("code.exe".into(), 9 * 60 * MIN, 3600), ("code.exe".into(), 10 * 60 * MIN, 54)]);
         assert_eq!(sessions(&b), vec![]);
-        // it ends: one record, start to end, and only the hours not handed out before
+        // it ends: one record, start to end, and only the seconds not handed out before
         t.sample(&Sample { at: s + 61 * MIN, app: None, idle_ms: 0 }, IST);
-        let b2 = t.take(Some(b.id));
+        let b2 = t.take(Some(b.id), IST);
         assert_eq!(sessions(&b2), vec![("code.exe".into(), 9 * 60 * MIN, 10 * 60 * MIN + MIN)]);
-        assert_eq!(hours(&b2), vec![("code.exe".into(), 10 * 60 * MIN, 60)]);
+        assert_eq!(hours(&b2), vec![("code.exe".into(), 10 * 60 * MIN, 6)]);
+    }
+
+    #[test]
+    fn a_take_hands_out_the_open_sessions_seconds_so_far_and_the_close_only_the_rest() {
+        // onelifestack-app #767 follow-up: the page sets usageUntil at an empty take, so a take must hold everything up
+        // to now: the open session's seconds up to its last input go out as hour seconds (they add up); its session
+        // record waits for the close, which then adds only what came after
+        let mut t = Tracker::new();
+        let s = DAY0 + 9 * 60 * MIN + 10 * MIN; // 09:10Z
+        run(&mut t, s, s + 20 * MIN + 5 * SEC, app("code.exe"), |_| 0);
+        let first = t.take(None, IST);
+        assert_eq!(hours(&first), vec![("code.exe".into(), 9 * 60 * MIN + 0, 1200)]);
+        assert_eq!(sessions(&first), vec![], "the session record waits for its end");
+        // nothing new since: the next take is empty
+        assert!(t.take(Some(first.id), IST).is_empty());
+        run(&mut t, s + 20 * MIN + 5 * SEC, s + 25 * MIN, app("code.exe"), |_| 0);
+        t.sample(&Sample { at: s + 25 * MIN, app: None, idle_ms: 0 }, IST);
+        let second = t.take(None, IST);
+        assert_eq!(hours(&second), vec![("code.exe".into(), 9 * 60 * MIN, 300)]);
+        assert_eq!(sessions(&second), vec![("code.exe".into(), 9 * 60 * MIN + 10 * MIN, 9 * 60 * MIN + 35 * MIN)]);
+        // a session seen by one sample so far (maybe alt-tab noise) is not handed out yet
+        let mut t = Tracker::new();
+        t.sample(&Sample { at: s, app: app("blip.exe"), idle_ms: 0 }, IST);
+        assert!(t.take(None, IST).is_empty());
     }
 
     #[test]
@@ -698,19 +744,19 @@ mod tests {
         let s = DAY0 + 9 * 60 * MIN;
         run(&mut t, s, s + MIN, app("x.exe"), busy);
         t.sample(&Sample { at: s + MIN, app: None, idle_ms: 0 }, IST);
-        let first = t.take(None);
+        let first = t.take(None, IST);
         assert_eq!(hours(&first), vec![("x.exe".into(), 9 * 60 * MIN, 60)]);
         run(&mut t, s + 2 * MIN, s + 3 * MIN, app("x.exe"), busy);
         t.sample(&Sample { at: s + 3 * MIN, app: None, idle_ms: 0 }, IST);
         // not acked (an older ack, or none): the same batch again
-        assert_eq!(t.take(Some(first.id - 1)), first);
-        assert_eq!(t.take(None), first);
+        assert_eq!(t.take(Some(first.id - 1), IST), first);
+        assert_eq!(t.take(None, IST), first);
         // acked: the next one holds only what came since
-        let second = t.take(Some(first.id));
+        let second = t.take(Some(first.id), IST);
         assert_ne!(second.id, first.id);
         assert_eq!(hours(&second), vec![("x.exe".into(), 9 * 60 * MIN, 60)]);
         assert_eq!(second.sessions.len(), 1);
-        assert!(t.take(Some(second.id)).is_empty());
+        assert!(t.take(Some(second.id), IST).is_empty());
         assert!(!t.outbox.waiting());
     }
 

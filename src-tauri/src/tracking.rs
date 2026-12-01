@@ -120,7 +120,21 @@ pub fn now_and_offset() -> (i64, i64) {
 /// The page takes what waits (and acks the batch it stored last).
 #[tauri::command]
 pub fn tracker_take(state: tauri::State<'_, Tracking>, ack: Option<u64>) -> Batch {
-    state.lock().take(ack)
+    state.lock().take(ack, &zone)
+}
+
+/// This computer's time zone, as a function of the instant (for [`crate::tracker::Offset`]).
+pub fn zone(t: i64) -> i64 {
+    #[cfg(windows)]
+    {
+        use crate::tracker::Os;
+        crate::tracker_win::Windows::default().local_offset_ms(t)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = t;
+        0
+    }
 }
 
 /// The "Apps to ignore" list: read it, or (with `ignored`) replace it.
