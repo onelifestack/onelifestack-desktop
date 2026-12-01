@@ -91,13 +91,14 @@ pub fn reminder_toast(app: AppHandle, toast: ReminderToast) -> Result<(), String
     eprintln!("toast: shown {id} [{}]", buttons.iter().map(|(l, _)| *l).collect::<Vec<_>>().join(", "));
     show(&app, id, &title, &body, &buttons)?;
     // debug builds only (the window check's lab part, nobody at the keyboard): OLS_TOAST_ANSWER=done answers each toast
-    // after 3 s through the same path a press takes
+    // after 8 s through the same path a press takes (8 s: the sync of the reminder's own "fired" is over by then, so a
+    // batch after the answer is the answer's)
     #[cfg(debug_assertions)]
     if let Ok(a) = std::env::var("OLS_TOAST_ANSWER") {
         if label_for(&a).is_some() {
             let app = app.clone();
             std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_secs(3));
+                std::thread::sleep(std::time::Duration::from_secs(8));
                 eprintln!("toast: answered {id} {a} (OLS_TOAST_ANSWER)");
                 activated(&app, id, Some(&a));
             });
