@@ -27,10 +27,15 @@ use tauri::{AppHandle, Manager};
 /// Set while a wipe runs: more 401s from calls already on their way change nothing.
 static WIPING: AtomicBool = AtomicBool::new(false);
 
-/// What the native side keeps goes (the page's data is [`revoke`]'s).
-pub fn wipe_native(bridge: &crate::bridge::Bridge, tracking: &crate::tracking::Tracking, now: i64, keep_settings: bool) {
+/// What the native side keeps goes (the page's data is [`revoke`]'s): the sign-in and device id, the tracker's records
+/// (and, unless `keep_settings`, the settings), and the temporary copies of vault files under `files` (PR #10 follow-up
+/// 7; a copy still open in its app is left, as at Quit, and goes at the next start).
+pub fn wipe_native(bridge: &crate::bridge::Bridge, tracking: &crate::tracking::Tracking, files: Option<&std::path::Path>, now: i64, keep_settings: bool) {
     bridge.forget_all();
     tracking.reset(now, keep_settings);
+    if let Some(root) = files {
+        crate::files::clear(root);
+    }
 }
 
 /// The app's start page for the window's current origin.
@@ -66,7 +71,8 @@ pub fn revoke(app: &AppHandle) {
     }
     eprintln!("revoked: this computer's device was unlinked from the account; wiping and starting again");
     let (now, _) = crate::tracking::now_and_offset();
-    wipe_native(&app.state::<crate::bridge::Bridge>(), &app.state::<crate::tracking::Tracking>(), now, crate::bridge::base_override().is_some());
+    let files = app.try_state::<crate::files::OpenFiles>().map(|f| f.root.clone());
+    wipe_native(&app.state::<crate::bridge::Bridge>(), &app.state::<crate::tracking::Tracking>(), files.as_deref(), now, crate::bridge::base_override().is_some());
     let app = app.clone();
     std::thread::spawn(move || {
         let done = || WIPING.store(false, Ordering::SeqCst);
@@ -203,7 +209,12 @@ mod tests {
     #[test]
     fn a_revoked_computer_keeps_no_token_no_settings_and_no_records() {
         let (v, b, t) = setup();
-        wipe_native(&b, &t, 60_000, false);
+        // a vault file opened in its own app earlier: its temporary copy goes too (PR #10 follow-up 7)
+        let root = std::env::temp_dir().join(format!("ols-revoke-test-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("run-1")).unwrap();
+        std::fs::write(root.join("run-1").join("payslip.pdf"), b"%PDF").unwrap();
+        wipe_native(&b, &t, Some(&root), 60_000, false);
+        assert!(!root.exists(), "the file copies stayed");
         assert!(v.0.lock().unwrap().is_empty(), "left in Credential Manager: {:?}", v.0.lock().unwrap().keys().collect::<Vec<_>>());
         assert_eq!(b.device_id(), None, "the device id goes too (the next sign-up's list would wipe again)");
         assert!(!t.lock().outbox.waiting(), "records still wait for the page");
@@ -219,7 +230,7 @@ mod tests {
     #[test]
     fn the_lab_wipes_its_own_token_and_never_the_users_settings() {
         let (v, b, t) = setup();
-        wipe_native(&b, &t, 60_000, true);
+        wipe_native(&b, &t, None, 60_000, true);
         let left: Vec<String> = v.0.lock().unwrap().keys().cloned().collect();
         assert!(!left.iter().any(|k| k.starts_with("com.onelifestack.desktop/https://")), "the token stayed");
         for k in [ignored_target(), paused_target(), consent_target()] {
