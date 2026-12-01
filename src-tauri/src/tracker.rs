@@ -122,6 +122,8 @@ pub struct Outbox {
     /// handed out, waiting for the page's ack
     in_flight: Option<Batch>,
     next_id: u64,
+    /// how many takes the page made (the nudge stops after a few with none, tracking::Nudger)
+    takes: u64,
 }
 
 impl Outbox {
@@ -155,6 +157,7 @@ impl Outbox {
     /// again unchanged, same id (the page applies an id at most once: hours are amounts to add). Whole seconds only:
     /// the rest of an hour's ms waits for more.
     pub fn take(&mut self, ack: Option<u64>) -> Batch {
+        self.takes += 1;
         if let Some(b) = &self.in_flight {
             if ack != Some(b.id) {
                 return b.clone();
@@ -181,6 +184,10 @@ impl Outbox {
             self.in_flight = Some(b.clone());
         }
         b
+    }
+
+    pub fn takes(&self) -> u64 {
+        self.takes
     }
 
     pub fn waiting(&self) -> bool {

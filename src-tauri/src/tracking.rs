@@ -117,6 +117,40 @@ pub fn now_and_offset() -> (i64, i64) {
     }
 }
 
+/// Nudges without a pull before the nudging stops (until the page pulls, or records wait afresh).
+pub const MAX_UNANSWERED_NUDGES: u32 = 3;
+
+/// When to nudge the page: while records wait, at most once a minute, and not after [`MAX_UNANSWERED_NUDGES`] with no
+/// pull in between (an SPA that doesn't pull isn't poked for ever). A pull, or the outbox emptying and filling again,
+/// starts the count afresh.
+#[derive(Debug, Default)]
+pub struct Nudger {
+    last: Option<i64>,
+    unanswered: u32,
+    takes: u64,
+}
+
+impl Nudger {
+    /// `takes`: how many takes the page made so far (the outbox counts them).
+    pub fn due(&mut self, now: i64, waiting: bool, takes: u64) -> bool {
+        if takes != self.takes {
+            self.takes = takes;
+            self.unanswered = 0;
+        }
+        if !waiting {
+            self.unanswered = 0;
+            self.last = None;
+            return false;
+        }
+        if self.unanswered >= MAX_UNANSWERED_NUDGES || self.last.is_some_and(|l| now >= l && now - l < 60_000) {
+            return false;
+        }
+        self.unanswered += 1;
+        self.last = Some(now);
+        true
+    }
+}
+
 /// How long Quit and a Windows shutdown wait for the page to take the last records.
 pub const LAST_TAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -215,7 +249,7 @@ impl crate::tracker::Os for Scripted {
 /// Every 5 s: a sample, the tray's line, and a nudge to the page when records wait (at most once a minute).
 #[cfg(windows)]
 pub fn run_loop(app: tauri::AppHandle) {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     use tauri::Manager;
 
     use crate::tracker::{today_label, MinuteFlush, Os, Sample, POLL_MS};
@@ -227,7 +261,7 @@ pub fn run_loop(app: tauri::AppHandle) {
                 Some(s) => Box::new(s),
                 None => Box::new(crate::tracker_win::Windows::default()),
             };
-            let mut nudged: Option<Instant> = None;
+            let mut nudger = Nudger::default();
             let mut flush = MinuteFlush::default();
             loop {
                 let now = os.now_ms();
@@ -235,21 +269,20 @@ pub fn run_loop(app: tauri::AppHandle) {
                 // the time zone as a function: each piece counts with the offset in force then (DST)
                 let zone = |t: i64| os.local_offset_ms(t);
                 let state = app.state::<Tracking>();
-                let (label, paused, waiting) = {
+                let (label, paused, waiting, takes) = {
                     let mut t = state.lock();
                     t.sample(&sample, &zone);
                     // once a minute the open session's seconds go to the outbox: a crash loses at most a minute
                     if flush.due(now) {
                         t.settle(&zone);
                     }
-                    (today_label(t.today_ms(now, &zone)), t.is_paused(now), t.outbox.waiting())
+                    (today_label(t.today_ms(now, &zone)), t.is_paused(now), t.outbox.waiting(), t.outbox.takes())
                 };
                 crate::tray::show_state(&app, &label, paused);
-                if waiting && nudged.is_none_or(|n| n.elapsed() >= Duration::from_secs(60)) {
+                if nudger.due(now, waiting, takes) {
                     if let Some(w) = app.get_webview_window("main") {
                         let _ = w.eval(NUDGE_JS);
                     }
-                    nudged = Some(Instant::now());
                 }
                 std::thread::sleep(Duration::from_millis(POLL_MS));
             }
@@ -316,6 +349,26 @@ mod tests {
         assert_eq!(ids, ["lab-one.exe", "lab-one.exe", "lab-two.exe", "lab-two.exe", "lab-one.exe", "lab-one.exe"]);
         assert_eq!(s.idle_ms(), 0);
         assert!(include_str!("tracking.rs").contains("#[cfg(not(debug_assertions))]"), "release builds never read it");
+    }
+
+    #[test]
+    fn nudges_stop_after_three_with_no_pull_until_records_wait_afresh() {
+        // PR #8 ruling: an old SPA that never pulls isn't poked once a minute for ever
+        const M: i64 = 60_000;
+        let mut n = Nudger::default();
+        let mut takes = 0;
+        let sent: Vec<bool> = (0..6).map(|i| n.due(i * M, true, takes)).collect();
+        assert_eq!(sent, [true, true, true, false, false, false]);
+        // the page pulls (a new SPA): nudges again
+        takes += 1;
+        assert!(n.due(6 * M, true, takes));
+        // under a minute since the last: no
+        assert!(!n.due(6 * M + 30_000, true, takes));
+        // three more without a pull, then quiet; nothing waits for a while, then records wait again: nudged again
+        assert!(n.due(7 * M, true, takes) && n.due(8 * M, true, takes));
+        assert!(!n.due(9 * M, true, takes));
+        assert!(!n.due(10 * M, false, takes));
+        assert!(n.due(11 * M, true, takes));
     }
 
     #[test]
