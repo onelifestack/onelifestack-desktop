@@ -1,10 +1,25 @@
 //! OneLifeStack for desktop, phase 1: one window with the pinned screen-time SPA (dist/, scripts/fetch-spa), its `/api`
-//! calls bridged to the server (bridge.rs), a tray with Open and Quit, one running copy, and start at login registered
-//! but left off until onboarding (phase 2) asks.
+//! calls bridged to the server (bridge.rs), the window kept to the app's own pages (nav.rs), a tray with Open and Quit,
+//! one running copy, and start at login registered (hidden in the tray, `--minimized`) but left off until onboarding
+//! (phase 2) asks.
 pub mod bridge;
+pub mod nav;
 pub mod tray;
 
+use tauri::webview::NewWindowResponse;
 use tauri::{AppHandle, Manager, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_opener::OpenerExt;
+
+/// The flag start at login launches with: the app starts hidden in the tray.
+pub const MINIMIZED: &str = "--minimized";
+
+pub fn starts_hidden<S: AsRef<str>>(args: impl IntoIterator<Item = S>) -> bool {
+    args.into_iter().skip(1).any(|a| a.as_ref() == MINIMIZED)
+}
+
+fn open_outside(app: &AppHandle, url: &url::Url) {
+    let _ = app.opener().open_url(url.as_str(), None::<&str>);
+}
 
 /// Shows the main window, restores it if it was minimized and gives it focus.
 pub fn focus_main(app: &AppHandle) {
@@ -18,19 +33,41 @@ pub fn focus_main(app: &AppHandle) {
 }
 
 pub fn run() {
-    let base = bridge::resolve_base(std::env::var("OLS_API_BASE").ok().as_deref());
+    let base = bridge::resolve_base(bridge::base_override().as_deref());
     tauri::Builder::default()
         // one running copy: a second launch brings this one forward (has to be the first plugin)
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| focus_main(app)))
         // registered only: nothing turns it on until onboarding asks (phase 2); the window has no permission for it
-        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec![MINIMIZED])))
+        // used from Rust only (the navigation guard below); the window has no opener permission
+        .plugin(tauri_plugin_opener::init())
         .manage(bridge::Bridge::new(base))
         .invoke_handler(tauri::generate_handler![bridge::api_fetch])
         .setup(|app| {
             // the window is declared in tauri.conf.json with "create": false, so the bridge runs before the SPA
             let conf = app.config().app.windows.iter().find(|w| w.label == "main").expect("main window in tauri.conf.json").clone();
+            let script = bridge::bridge_script(app.state::<bridge::Bridge>().base());
+            let nav_app = app.handle().clone();
+            let popup_app = app.handle().clone();
             let window = WebviewWindowBuilder::from_config(app.handle(), &conf)?
-                .initialization_script(bridge::BRIDGE_JS)
+                .initialization_script(&script)
+                .visible(!starts_hidden(std::env::args()))
+                // the window shows the app and nothing else: web links open in the system browser
+                .on_navigation(move |url| match nav::decide(url) {
+                    nav::Nav::Allow => true,
+                    nav::Nav::External => {
+                        open_outside(&nav_app, url);
+                        false
+                    }
+                    nav::Nav::Block => false,
+                })
+                // no popups: target=_blank and window.open go to the system browser too
+                .on_new_window(move |url, _features| {
+                    if nav::decide_new_window(&url) == nav::Nav::External {
+                        open_outside(&popup_app, &url);
+                    }
+                    NewWindowResponse::Deny
+                })
                 .build()?;
             // closing the window keeps OneLifeStack in the tray; Quit there ends it
             let w = window.clone();
@@ -72,9 +109,22 @@ mod tests {
     }
 
     #[test]
-    fn window_permissions_stay_at_core_default() {
+    fn the_window_may_call_api_fetch_and_nothing_else() {
         let cap: Value = serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
-        assert_eq!(cap["permissions"], serde_json::json!(["core:default"]));
+        assert_eq!(cap["windows"], serde_json::json!(["main"]));
+        assert_eq!(cap["permissions"], serde_json::json!(["allow-api-fetch"]));
+        let build = include_str!("../build.rs");
+        assert!(build.contains(r#".commands(&["api_fetch"])"#), "the app manifest declares api_fetch only");
+    }
+
+    #[test]
+    fn start_at_login_starts_hidden_in_the_tray() {
+        assert!(super::starts_hidden(["app.exe", "--minimized"]));
+        assert!(!super::starts_hidden(["app.exe"]));
+        assert!(!super::starts_hidden(["--minimized"]), "argv[0] is the program, not a flag");
+        let src = include_str!("lib.rs");
+        assert!(src.contains("LaunchAgent, Some(vec![MINIMIZED])"), "autostart registers with --minimized");
+        assert!(!src.contains(concat!(".en", "able()")), "start at login stays off");
     }
 
     #[test]
@@ -82,7 +132,9 @@ mod tests {
         let csp = conf()["app"]["security"]["csp"].as_str().unwrap().to_string();
         assert!(csp.contains("default-src 'self'"));
         assert!(csp.contains("connect-src 'self' ipc: http://ipc.localhost"));
-        assert!(!csp.contains("unsafe-eval"));
+        // sql.js (the device vault) is WebAssembly: 'wasm-unsafe-eval' lets it compile; plain 'unsafe-eval' stays out
+        assert!(csp.contains("script-src 'self' 'wasm-unsafe-eval';"));
+        assert!(!csp.contains("'unsafe-eval'"));
         assert!(!csp.contains("homelab"), "the server is reached through the bridge, never by the page");
     }
 

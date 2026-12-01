@@ -14,6 +14,9 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-single-instance = "2"
 tauri-plugin-autostart = "2"
+# web links from the window open in the system browser (src/nav.rs); called from Rust only
+tauri-plugin-opener = "2"
+base64 = "0.22"
 # the /api bridge (src/bridge.rs): TLS against the system's certificate store, cookies kept on the native side
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "cookies"] }
 serde = { version = "1", features = ["derive"] }

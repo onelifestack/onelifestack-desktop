@@ -1,38 +1,73 @@
-//! The `/api` bridge. The pinned SPA calls its server with relative, same-origin URLs (`fetch("/api/...")`), and in this
-//! window its origin is the app itself, not a server. `bridge.js` (injected before the page's own scripts) hands every
-//! same-origin `/api/...` fetch to [`api_fetch`], which sends it to the configured server. The server's cookies (session,
-//! XSRF-TOKEN) stay in this process's cookie jar and never reach the page; the XSRF header is added here.
-//! Phase 2 replaces the cookie session with a bearer app token kept in Windows Credential Manager.
+//! The `/api` bridge. The pinned SPA calls its server two ways: relative, same-origin URLs (`fetch("/api/...")`, the
+//! account calls) and absolute ones (`fetch(server + "/api/sync/...")` with `Authorization: Bearer`, device sync). In
+//! this window the page's origin is the app itself and its CSP keeps `connect-src` to the app, so `bridge.js` (injected
+//! before the page's own scripts) hands both kinds to [`api_fetch`], which sends them to the configured server. Only
+//! `/api` paths, only that server's origin.
+//!
+//! Secrets stay on this side: the server's cookies (session, XSRF-TOKEN) live in this process's cookie jar, the XSRF
+//! header is added here, and the bearer token comes from a [`TokenStore`]. A page-supplied `Authorization` is always
+//! dropped; when the page asked for one, the stored token is sent instead. The token is captured from the server's
+//! answer to `POST /api/auth/token` and `/api/auth/token/refresh` and cleared by `DELETE /api/auth/session`. Phase 2
+//! puts the store in Windows Credential Manager. Bodies travel as base64 both ways, so files and form data keep their
+//! bytes.
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
 use reqwest::cookie::{CookieStore, Jar};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 use url::Url;
 
-/// Preview builds talk to the homelab snapshot of `develop` unless `OLS_API_BASE` says otherwise.
+/// Preview builds talk to the homelab snapshot of `develop` (debug builds: unless `OLS_API_BASE` says otherwise).
 pub const DEFAULT_API_BASE: &str = "https://homelab.tail38d2ad.ts.net:8445";
-/// The script the window runs before the SPA.
-pub const BRIDGE_JS: &str = include_str!("bridge.js");
+/// The script the window runs before the SPA; [`bridge_script`] fills in the server's origin.
+const BRIDGE_JS: &str = include_str!("bridge.js");
+const ORIGIN_SLOT: &str = "__OLS_SERVER_ORIGIN__";
 
 /// Request headers the page may set; everything else (Cookie, Authorization, Host, Origin...) is dropped.
 const PASS_REQUEST: &[&str] = &["accept", "content-type", "x-xsrf-token"];
 /// Response headers the page sees. Set-Cookie never does.
-const PASS_RESPONSE: &[&str] = &["content-type", "cache-control", "retry-after"];
+const PASS_RESPONSE: &[&str] = &["content-type", "cache-control", "retry-after", "location", "content-disposition"];
 const METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
+/// Answers that carry a new bearer token (`{"token": "..."}`), and the call that ends it.
+const TOKEN_PATHS: &[&str] = &["/api/auth/token", "/api/auth/token/refresh"];
+const SIGN_OUT_PATH: &str = "/api/auth/session";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum BridgeError {
     BadBase(String),
     BadPath(String),
     BadMethod(String),
+    BadBody,
 }
 impl std::fmt::Display for BridgeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::BadBase(s) => write!(f, "server address not allowed: {s}"),
-            Self::BadPath(s) => write!(f, "only /api/ paths go to the server: {s}"),
+            Self::BadPath(s) => write!(f, "only /api/ paths on the configured server go through the bridge: {s}"),
             Self::BadMethod(s) => write!(f, "method not allowed: {s}"),
+            Self::BadBody => write!(f, "request body is not base64"),
+        }
+    }
+}
+
+/// Where the bearer token lives on the native side. In memory for now; Credential Manager in phase 2.
+pub trait TokenStore: Send + Sync {
+    fn get(&self) -> Option<String>;
+    fn set(&self, token: Option<String>);
+}
+
+/// The phase 1 store: the token lasts until Quit.
+#[derive(Default)]
+pub struct MemoryTokenStore(Mutex<Option<String>>);
+impl TokenStore for MemoryTokenStore {
+    fn get(&self) -> Option<String> {
+        self.0.lock().ok().and_then(|t| t.clone())
+    }
+    fn set(&self, token: Option<String>) {
+        if let Ok(mut t) = self.0.lock() {
+            *t = token;
         }
     }
 }
@@ -52,10 +87,22 @@ pub fn parse_base(s: &str) -> Result<Url, BridgeError> {
     Ok(u)
 }
 
-/// `OLS_API_BASE` when it is set and valid, else [`DEFAULT_API_BASE`]. (A Settings field comes with sign-in, phase 2.)
+/// The override when it is set and valid, else [`DEFAULT_API_BASE`]. (A Settings field comes with sign-in, phase 2.)
 pub fn resolve_base(env: Option<&str>) -> Url {
     env.and_then(|s| parse_base(s).ok())
         .unwrap_or_else(|| parse_base(DEFAULT_API_BASE).expect("default base is valid"))
+}
+
+/// `OLS_API_BASE`, read in debug builds only: a release build always talks to its built-in server.
+pub fn base_override() -> Option<String> {
+    #[cfg(debug_assertions)]
+    {
+        std::env::var("OLS_API_BASE").ok()
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        None
+    }
 }
 
 /// The server URL for a page path. Only `/api` and below, with no tricks that could leave the server or the prefix.
@@ -76,6 +123,20 @@ pub fn target_url(base: &Url, path_and_query: &str) -> Result<Url, BridgeError> 
     Ok(u)
 }
 
+/// What the page asked for: a same-origin path (`/api/...`) or an absolute URL. An absolute URL must begin with exactly
+/// the server's origin and a `/` (so no user info, other port, scheme or host can slip in), and its path then passes
+/// the same checks as a relative one.
+pub fn resolve_target(base: &Url, requested: &str) -> Result<Url, BridgeError> {
+    if requested.starts_with('/') && !requested.starts_with("//") {
+        return target_url(base, requested);
+    }
+    let origin = base.origin().ascii_serialization();
+    match requested.strip_prefix(origin.as_str()) {
+        Some(rest) if rest.starts_with('/') && !rest.starts_with("//") => target_url(base, rest),
+        _ => Err(BridgeError::BadPath(requested.to_string())),
+    }
+}
+
 pub fn check_method(m: &str) -> Result<reqwest::Method, BridgeError> {
     let up = m.to_ascii_uppercase();
     if !METHODS.contains(&up.as_str()) {
@@ -89,6 +150,11 @@ pub fn request_headers(h: &[(String, String)]) -> Vec<(String, String)> {
         .filter(|(k, _)| PASS_REQUEST.contains(&k.to_ascii_lowercase().as_str()))
         .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
         .collect()
+}
+
+/// The page sent a bearer of its own: it wants an authorized call, which gets the stored token instead.
+pub fn wants_bearer(h: &[(String, String)]) -> bool {
+    h.iter().any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v.trim_start().to_ascii_lowercase().starts_with("bearer "))
 }
 
 pub fn response_headers<'a>(h: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<(String, String)> {
@@ -107,12 +173,26 @@ pub fn xsrf_token(cookie_header: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+/// The token in a successful answer to a token call (`{"token": "..."}`).
+pub fn token_from_answer(body: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    v.get("token")?.as_str().filter(|t| !t.is_empty()).map(str::to_string)
+}
+
+/// The bridge script with the server's origin in it, as a JSON string literal.
+pub fn bridge_script(base: &Url) -> String {
+    let origin = serde_json::to_string(&base.origin().ascii_serialization()).expect("a string serializes");
+    BRIDGE_JS.replace(ORIGIN_SLOT, &origin)
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ApiRequest {
     pub method: String,
-    pub path: String,
+    /// `/api/...` (same origin) or `https://server/api/...`
+    pub url: String,
     #[serde(default)]
     pub headers: Vec<(String, String)>,
+    /// base64
     pub body: Option<String>,
 }
 
@@ -120,6 +200,7 @@ pub struct ApiRequest {
 pub struct ApiResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
+    /// base64
     pub body: String,
 }
 
@@ -127,10 +208,14 @@ pub struct Bridge {
     base: Url,
     jar: Arc<Jar>,
     client: reqwest::Client,
+    tokens: Box<dyn TokenStore>,
 }
 
 impl Bridge {
     pub fn new(base: Url) -> Self {
+        Self::with_store(base, Box::new(MemoryTokenStore::default()))
+    }
+    pub fn with_store(base: Url, tokens: Box<dyn TokenStore>) -> Self {
         let jar = Arc::new(Jar::default());
         let client = reqwest::Client::builder()
             .cookie_provider(jar.clone())
@@ -140,38 +225,54 @@ impl Bridge {
             .user_agent(concat!("OneLifeStack-desktop/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("http client");
-        Self { base, jar, client }
+        Self { base, jar, client, tokens }
     }
     pub fn base(&self) -> &Url {
         &self.base
     }
 
     pub async fn send(&self, req: ApiRequest) -> Result<ApiResponse, String> {
-        let url = target_url(&self.base, &req.path).map_err(|e| e.to_string())?;
+        let url = resolve_target(&self.base, &req.url).map_err(|e| e.to_string())?;
         let method = check_method(&req.method).map_err(|e| e.to_string())?;
-        let mut headers = request_headers(&req.headers);
         let changes = !matches!(method, reqwest::Method::GET | reqwest::Method::HEAD);
+        let body = match (changes, req.body.as_deref()) {
+            (true, Some(b)) => Some(B64.decode(b).map_err(|_| BridgeError::BadBody.to_string())?),
+            _ => None,
+        };
+        let mut headers = request_headers(&req.headers);
         if changes && !headers.iter().any(|(k, _)| k == "x-xsrf-token") {
             let cookies = self.jar.cookies(&url).and_then(|h| h.to_str().ok().map(str::to_string));
             if let Some(t) = cookies.as_deref().and_then(xsrf_token) {
                 headers.push(("x-xsrf-token".into(), t));
             }
         }
-        let mut rb = self.client.request(method, url);
+        if wants_bearer(&req.headers) {
+            if let Some(t) = self.tokens.get() {
+                headers.push(("authorization".into(), format!("Bearer {t}")));
+            }
+        }
+        let path = url.path().to_string();
+        let mut rb = self.client.request(method.clone(), url);
         for (k, v) in headers {
             rb = rb.header(k, v);
         }
-        if changes {
-            if let Some(b) = req.body {
-                rb = rb.body(b);
-            }
+        if let Some(b) = body {
+            rb = rb.body(b);
         }
         // a network failure rejects, so the page's own "Can't reach OneLifeStack" path runs
         let res = rb.send().await.map_err(|_| "network".to_string())?;
-        let status = res.status().as_u16();
+        let status = res.status();
         let headers = response_headers(res.headers().iter().filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str(), v))));
-        let body = res.text().await.map_err(|_| "network".to_string())?;
-        Ok(ApiResponse { status, headers, body })
+        let bytes = res.bytes().await.map_err(|_| "network".to_string())?;
+        if method == reqwest::Method::POST && status.is_success() && TOKEN_PATHS.contains(&path.as_str()) {
+            if let Some(t) = token_from_answer(&bytes) {
+                self.tokens.set(Some(t));
+            }
+        }
+        if method == reqwest::Method::DELETE && path == SIGN_OUT_PATH {
+            self.tokens.set(None);
+        }
+        Ok(ApiResponse { status: status.as_u16(), headers, body: B64.encode(&bytes) })
     }
 }
 
@@ -183,9 +284,77 @@ pub async fn api_fetch(state: tauri::State<'_, Bridge>, request: ApiRequest) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
 
     fn base() -> Url {
         parse_base(DEFAULT_API_BASE).unwrap()
+    }
+
+    fn req(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> ApiRequest {
+        ApiRequest {
+            method: method.into(),
+            url: url.into(),
+            headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            body: body.map(|b| B64.encode(b)),
+        }
+    }
+
+    /// One fake server answer per call: records each raw request, answers `status` with `body`.
+    struct Fake {
+        base: Url,
+        seen: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+    fn fake(answers: Vec<(u16, Vec<u8>)>) -> Fake {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = parse_base(&format!("http://127.0.0.1:{}", l.local_addr().unwrap().port())).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for (status, body) in answers {
+                let (mut s, _) = l.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = s.read(&mut chunk).unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+                        let len = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                            .unwrap_or(0);
+                        if buf.len() >= end + 4 + len || n == 0 {
+                            break;
+                        }
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                }
+                log.lock().unwrap().push(buf);
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nLocation: /api/next\r\nContent-Disposition: attachment; filename=\"a.bin\"\r\nSet-Cookie: SESSION=s\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                s.write_all(head.as_bytes()).unwrap();
+                s.write_all(&body).unwrap();
+            }
+        });
+        Fake { base, seen }
+    }
+    fn header_of(raw: &[u8], name: &str) -> Option<String> {
+        let end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        String::from_utf8_lossy(&raw[..end])
+            .lines()
+            .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string()))
+    }
+    fn body_of(raw: &[u8]) -> Vec<u8> {
+        let end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        raw[end + 4..].to_vec()
+    }
+    fn run<T>(f: impl std::future::Future<Output = T>) -> T {
+        tauri::async_runtime::block_on(f)
     }
 
     #[test]
@@ -194,11 +363,19 @@ mod tests {
     }
 
     #[test]
-    fn env_base_wins_only_when_valid() {
+    fn override_wins_only_when_valid() {
         assert_eq!(resolve_base(Some("https://example.test")).as_str(), "https://example.test/");
         assert_eq!(resolve_base(Some("http://localhost:8080")).as_str(), "http://localhost:8080/");
         assert_eq!(resolve_base(Some("http://example.test")), base());
         assert_eq!(resolve_base(Some("not a url")), base());
+    }
+
+    #[test]
+    fn base_override_is_read_in_debug_builds_only() {
+        // cargo test is a debug build: the variable is read. A release build compiles the other branch, which is None.
+        std::env::set_var("OLS_API_BASE", "https://example.test");
+        assert_eq!(base_override().as_deref(), if cfg!(debug_assertions) { Some("https://example.test") } else { None });
+        std::env::remove_var("OLS_API_BASE");
     }
 
     #[test]
@@ -223,7 +400,43 @@ mod tests {
             "/", "/index.html", "/apix", "api/auth/me", "//evil.test/api/x", "https://evil.test/api/x", "/api/../admin", "/api/./x",
             "/api/%2e%2e/admin", "/api/%2E%2E/admin", "/api/a%2fb", "/api\\..\\x", "/api/x#frag", "",
         ] {
-            assert!(target_url(&base(), p).is_err(), "{p}");
+            assert!(resolve_target(&base(), p).is_err(), "{p}");
+        }
+    }
+
+    #[test]
+    fn absolute_urls_on_the_configured_origin_are_accepted() {
+        let b = base();
+        assert_eq!(
+            resolve_target(&b, "https://homelab.tail38d2ad.ts.net:8445/api/sync/pull?limit=500").unwrap().as_str(),
+            "https://homelab.tail38d2ad.ts.net:8445/api/sync/pull?limit=500"
+        );
+        assert_eq!(resolve_target(&b, "https://homelab.tail38d2ad.ts.net:8445/api").unwrap().path(), "/api");
+        let plain = parse_base("https://example.test").unwrap();
+        assert_eq!(resolve_target(&plain, "https://example.test/api/auth/token").unwrap().as_str(), "https://example.test/api/auth/token");
+    }
+
+    #[test]
+    fn absolute_urls_on_any_other_origin_are_refused() {
+        for u in [
+            "https://evil.test/api/sync/pull",
+            "https://homelab.tail38d2ad.ts.net/api/x",                 // other port
+            "https://homelab.tail38d2ad.ts.net:8446/api/x",            // other port
+            "http://homelab.tail38d2ad.ts.net:8445/api/x",             // http, not https
+            "https://homelab.tail38d2ad.ts.net:8445.evil.test/api/x",  // a longer host
+            "https://homelab.tail38d2ad.ts.net:8445@evil.test/api/x",  // user info
+            "https://user@homelab.tail38d2ad.ts.net:8445/api/x",       // user info
+            "https://HOMELAB.tail38d2ad.ts.net:8445/api/x",            // not the browser's canonical form
+            "https://homelab.tail38d2ad.ts.net:8445//evil.test/api/x",
+            "https://homelab.tail38d2ad.ts.net:8445/index.html",
+            "https://homelab.tail38d2ad.ts.net:8445/api/../admin",
+            "https://homelab.tail38d2ad.ts.net:8445/api/%2e%2e/admin",
+            "https://homelab.tail38d2ad.ts.net:8445/api/x#frag",
+            "https://homelab.tail38d2ad.ts.net:8445",
+            "ws://homelab.tail38d2ad.ts.net:8445/api/x",
+            "http://tauri.localhost/api/x",
+        ] {
+            assert!(resolve_target(&base(), u).is_err(), "{u}");
         }
     }
 
@@ -244,12 +457,24 @@ mod tests {
             ("X-XSRF-TOKEN".into(), "t".into()),
         ]);
         assert_eq!(h, vec![("content-type".into(), "application/json".into()), ("x-xsrf-token".into(), "t".into())]);
+        assert!(wants_bearer(&[("authorization".into(), "Bearer x".into())]));
+        assert!(!wants_bearer(&[("authorization".into(), "Basic eDp5".into())]));
     }
 
     #[test]
-    fn page_never_sees_set_cookie() {
-        let h = response_headers([("Set-Cookie", "SESSION=s"), ("Content-Type", "application/json"), ("X-Other", "1")].into_iter());
-        assert_eq!(h, vec![("content-type".into(), "application/json".into())]);
+    fn page_never_sees_set_cookie_but_sees_location_and_disposition() {
+        let h = response_headers(
+            [("Set-Cookie", "SESSION=s"), ("Content-Type", "application/json"), ("X-Other", "1"), ("Location", "/api/x"), ("Content-Disposition", "attachment")]
+                .into_iter(),
+        );
+        assert_eq!(
+            h,
+            vec![
+                ("content-type".into(), "application/json".into()),
+                ("location".into(), "/api/x".into()),
+                ("content-disposition".into(), "attachment".into())
+            ]
+        );
     }
 
     #[test]
@@ -260,23 +485,114 @@ mod tests {
     }
 
     #[test]
-    fn bridge_script_routes_only_same_origin_api() {
-        assert!(BRIDGE_JS.contains("api_fetch"));
-        assert!(BRIDGE_JS.contains("location.origin"));
+    fn bridge_script_knows_the_server_origin_as_a_string_literal() {
+        let s = bridge_script(&base());
+        assert!(s.contains("api_fetch"));
+        assert!(s.contains("location.origin"));
+        assert!(s.contains(r#"const SERVER = "https://homelab.tail38d2ad.ts.net:8445";"#));
+        assert!(!s.contains(ORIGIN_SLOT));
     }
 
     #[test]
-    fn refused_paths_never_reach_the_network() {
+    fn refused_urls_never_reach_the_network() {
         let b = Bridge::new(parse_base("https://example.invalid").unwrap());
-        let r = tauri::async_runtime::block_on(b.send(ApiRequest { method: "GET".into(), path: "/secret".into(), headers: vec![], body: None }));
-        assert!(r.unwrap_err().contains("only /api/"));
+        for u in ["/secret", "https://evil.test/api/x"] {
+            let r = run(b.send(req("GET", u, &[], None)));
+            assert!(r.unwrap_err().contains("only /api/"), "{u}");
+        }
     }
 
     #[test]
     fn unreachable_server_rejects_as_network() {
         // nothing listens on port 9 here: the page must see a rejection (its "Can't reach OneLifeStack"), not a status
         let b = Bridge::new(parse_base("http://127.0.0.1:9").unwrap());
-        let r = tauri::async_runtime::block_on(b.send(ApiRequest { method: "GET".into(), path: "/api/auth/me".into(), headers: vec![], body: None }));
+        let r = run(b.send(req("GET", "/api/auth/me", &[], None)));
         assert_eq!(r.unwrap_err(), "network");
+    }
+
+    #[test]
+    fn non_utf8_bytes_round_trip_both_ways() {
+        let sent: Vec<u8> = vec![0xff, 0x00, 0x80, 0xfe, b'\r', b'\n', 0xc3, 0x28];
+        let back: Vec<u8> = (0..=255u8).rev().collect();
+        let f = fake(vec![(200, back.clone())]);
+        let b = Bridge::new(f.base.clone());
+        let r = run(b.send(req("PUT", "/api/files/x", &[("Content-Type", "application/octet-stream")], Some(&sent)))).unwrap();
+        assert_eq!(r.status, 200);
+        assert_eq!(B64.decode(&r.body).unwrap(), back);
+        assert_eq!(body_of(&f.seen.lock().unwrap()[0]), sent);
+        assert!(r.headers.contains(&("location".into(), "/api/next".into())));
+        assert!(r.headers.contains(&("content-disposition".into(), "attachment; filename=\"a.bin\"".into())));
+        assert!(!r.headers.iter().any(|(k, _)| k == "set-cookie"));
+    }
+
+    #[test]
+    fn a_body_that_is_not_base64_is_refused() {
+        let b = Bridge::new(parse_base("http://127.0.0.1:9").unwrap());
+        let r = run(b.send(ApiRequest { method: "POST".into(), url: "/api/x".into(), headers: vec![], body: Some("not base64!".into()) }));
+        assert_eq!(r.unwrap_err(), BridgeError::BadBody.to_string());
+    }
+
+    #[test]
+    fn the_native_token_replaces_the_pages_bearer() {
+        const PLANTED: &str = "planted-token-7f3a";
+        let f = fake(vec![
+            (200, format!(r#"{{"token":"{PLANTED}","user":{{"id":"u"}}}}"#).into_bytes()),
+            (200, b"{}".to_vec()),
+            (200, b"{}".to_vec()),
+            (204, vec![]),
+            (200, b"{}".to_vec()),
+        ]);
+        let origin = f.base.origin().ascii_serialization();
+        let b = Bridge::new(f.base.clone());
+        let abs = |p: &str| format!("{origin}{p}");
+
+        // 1. sign in: the page sends no bearer, none is added; the answer's token is kept natively
+        let r = run(b.send(req("POST", &abs("/api/auth/token"), &[("Content-Type", "application/json")], Some(b"{}")))).unwrap();
+        assert_eq!(r.status, 200);
+        // 2. a sync call with the page's own (stale or forged) bearer: the stored one goes instead
+        run(b.send(req("GET", &abs("/api/sync/pull?limit=500"), &[("Authorization", "Bearer page-supplied")], None))).unwrap();
+        // 3. a call without a bearer gets none
+        run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap();
+        // 4. signing out clears the store
+        run(b.send(req("DELETE", &abs("/api/auth/session"), &[("Authorization", "Bearer page-supplied")], None))).unwrap();
+        // 5. after that, a bearer request carries nothing
+        run(b.send(req("GET", &abs("/api/version"), &[("Authorization", "Bearer page-supplied")], None))).unwrap();
+
+        let seen = f.seen.lock().unwrap();
+        assert_eq!(header_of(&seen[0], "authorization"), None);
+        assert_eq!(header_of(&seen[1], "authorization").as_deref(), Some(format!("Bearer {PLANTED}").as_str()));
+        assert_eq!(header_of(&seen[2], "authorization"), None);
+        assert_eq!(header_of(&seen[3], "authorization").as_deref(), Some(format!("Bearer {PLANTED}").as_str()));
+        assert_eq!(header_of(&seen[4], "authorization"), None);
+        for raw in seen.iter() {
+            assert!(!String::from_utf8_lossy(raw).contains("page-supplied"), "the page's Authorization reached the server");
+        }
+        assert_eq!(b.tokens.get(), None);
+    }
+
+    #[test]
+    fn the_token_is_not_in_errors_or_response_headers() {
+        const PLANTED: &str = "planted-token-91c2";
+        let f = fake(vec![(200, format!(r#"{{"token":"{PLANTED}"}}"#).into_bytes()), (200, b"{}".to_vec())]);
+        let b = Bridge::new(f.base.clone());
+        run(b.send(req("POST", "/api/auth/token/refresh", &[], Some(b"{}")))).unwrap();
+        assert_eq!(b.tokens.get().as_deref(), Some(PLANTED));
+        let r = run(b.send(req("GET", "/api/x", &[("Authorization", "Bearer p")], None))).unwrap();
+        assert!(!format!("{:?}", r.headers).contains(PLANTED));
+        let e = run(b.send(req("GET", "https://evil.test/api/x", &[("Authorization", "Bearer p")], None))).unwrap_err();
+        assert!(!e.contains(PLANTED));
+    }
+
+    #[test]
+    fn a_failed_token_call_keeps_the_old_token() {
+        assert_eq!(token_from_answer(br#"{"token":"a"}"#).as_deref(), Some("a"));
+        assert_eq!(token_from_answer(br#"{"token":""}"#), None);
+        assert_eq!(token_from_answer(b"\xff"), None);
+        let f = fake(vec![(401, br#"{"token":"nope"}"#.to_vec())]);
+        let store = MemoryTokenStore::default();
+        store.set(Some("old".into()));
+        let b = Bridge::with_store(f.base.clone(), Box::new(store));
+        run(b.send(req("POST", "/api/auth/token", &[], Some(b"{}")))).unwrap();
+        assert_eq!(b.tokens.get().as_deref(), Some("old"));
     }
 }
