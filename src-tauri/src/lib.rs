@@ -27,7 +27,7 @@ pub fn starts_hidden<S: AsRef<str>>(args: impl IntoIterator<Item = S>) -> bool {
 /// prompt at a time and at most one every 2 seconds (nav::OpenGate); anything over that is dropped. The dialog is shown
 /// from Rust, so the window needs no dialog permission. Never blocks: this runs on the navigation callback.
 fn open_outside(app: &AppHandle, url: &url::Url) {
-    if !app.state::<nav::OpenGate>().begin(Instant::now()) {
+    if !app.state::<nav::OpenGate>().begin(url.host_str().unwrap_or(""), Instant::now()) {
         return;
     }
     let answer_app = app.clone();
@@ -38,7 +38,7 @@ fn open_outside(app: &AppHandle, url: &url::Url) {
         .kind(MessageDialogKind::Info)
         .buttons(MessageDialogButtons::OkCancelCustom("Open".to_string(), "Cancel".to_string()))
         .show(move |open| {
-            answer_app.state::<nav::OpenGate>().done();
+            answer_app.state::<nav::OpenGate>().done(open, Instant::now());
             if open {
                 let _ = answer_app.opener().open_url(target, None::<&str>);
             }

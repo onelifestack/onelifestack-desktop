@@ -71,45 +71,54 @@ pub fn decide_new_window(url: &Url) -> Nav {
     }
 }
 
-/// At most one "Open <host> in your browser?" every this long, so a page can't flood the person with prompts.
+/// After a prompt closes, no other for this long, so a page can't flood the person with prompts.
 pub const PROMPT_EVERY: Duration = Duration::from_secs(2);
 
-/// A prompt that never reported back (a dialog that failed to show) stops counting as showing after this long, so links
-/// don't go dead for the rest of the run.
-pub const PROMPT_STUCK: Duration = Duration::from_secs(60);
-
-/// Whether a new prompt may show: none showing now, and the last one began at least [`PROMPT_EVERY`] ago.
-pub fn may_prompt(last: Option<Instant>, showing: bool, now: Instant) -> bool {
-    let Some(l) = last else { return true };
-    let since = now.saturating_duration_since(l);
-    if showing {
-        since >= PROMPT_STUCK
-    } else {
-        since >= PROMPT_EVERY
-    }
-}
+/// After Cancel, the same host gets no prompt for this long (a page that keeps navigating there is ignored).
+pub const CANCEL_QUIET: Duration = Duration::from_secs(10);
 
 /// The words of the confirm: the host only (no path or query, which a page could fill with something misleading).
 pub fn prompt_text(url: &Url) -> String {
     format!("Open {} in your browser?", url.host_str().unwrap_or("this page"))
 }
 
-/// Opening the system browser needs the person: one confirm at a time, at most one every [`PROMPT_EVERY`].
 #[derive(Default)]
-pub struct OpenGate(Mutex<(Option<Instant>, bool)>);
+struct GateState {
+    /// the host whose prompt is showing now
+    showing: Option<String>,
+    /// when the last prompt closed
+    closed: Option<Instant>,
+    /// the last host the person said Cancel to, and when
+    cancelled: Option<(String, Instant)>,
+}
+
+/// Opening the system browser (or a file in its app) needs the person: never a second dialog while one shows; none
+/// within [`PROMPT_EVERY`] after one closes; none for a host within [`CANCEL_QUIET`] after Cancel on it.
+#[derive(Default)]
+pub struct OpenGate(Mutex<GateState>);
 
 impl OpenGate {
-    /// True when a prompt may show now (it then counts as showing until [`OpenGate::done`]).
-    pub fn begin(&self, now: Instant) -> bool {
+    /// True when a prompt about `host` may show now (it then counts as showing until [`OpenGate::done`]).
+    pub fn begin(&self, host: &str, now: Instant) -> bool {
+        let host = host.to_ascii_lowercase();
         let mut g = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        if !may_prompt(g.0, g.1, now) {
+        if g.showing.is_some() || g.closed.is_some_and(|c| now.saturating_duration_since(c) < PROMPT_EVERY) {
             return false;
         }
-        *g = (Some(now), true);
+        if g.cancelled.as_ref().is_some_and(|(h, at)| *h == host && now.saturating_duration_since(*at) < CANCEL_QUIET) {
+            return false;
+        }
+        g.showing = Some(host);
         true
     }
-    pub fn done(&self) {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).1 = false;
+    /// The prompt closed: `open` is the person's answer.
+    pub fn done(&self, open: bool, now: Instant) {
+        let mut g = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let host = g.showing.take();
+        g.closed = Some(now);
+        if !open {
+            g.cancelled = host.map(|h| (h, now));
+        }
     }
 }
 
@@ -175,23 +184,37 @@ mod tests {
     #[test]
     fn one_prompt_at_a_time_and_at_most_one_every_two_seconds() {
         let t0 = Instant::now();
-        assert!(may_prompt(None, false, t0));
-        assert!(!may_prompt(Some(t0), true, t0 + Duration::from_secs(5)), "one already showing");
-        assert!(!may_prompt(Some(t0), false, t0 + Duration::from_millis(1999)));
-        assert!(may_prompt(Some(t0), false, t0 + PROMPT_EVERY));
-        assert!(!may_prompt(Some(t0), true, t0 + Duration::from_secs(59)), "still showing");
-        assert!(may_prompt(Some(t0), true, t0 + PROMPT_STUCK), "a prompt that never answered stops blocking");
-
+        let s = |x: u64| t0 + Duration::from_millis(x);
         let g = OpenGate::default();
-        assert!(g.begin(t0));
-        assert!(!g.begin(t0 + Duration::from_secs(5)), "the first is still open");
-        g.done();
-        assert!(!g.begin(t0 + Duration::from_millis(500)), "answered, but too soon");
-        assert!(g.begin(t0 + Duration::from_secs(5)));
-        g.done();
+        assert!(g.begin("a.example", s(0)));
+        // follow-up 7: never a second dialog while one shows, however long it stays open
+        assert!(!g.begin("b.example", s(5_000)));
+        assert!(!g.begin("b.example", s(600_000)), "a prompt left open still blocks (no stuck fallback)");
+        // the 2 s count from when it closes, not when it opened
+        g.done(true, s(601_000));
+        assert!(!g.begin("b.example", s(602_999)), "closed 1.999 s ago");
+        assert!(g.begin("b.example", s(603_000)));
+        g.done(true, s(604_000));
         // a burst of opens gets one prompt
-        let shown = (0..50).filter(|i| g.begin(t0 + Duration::from_secs(10) + Duration::from_millis(*i * 10))).count();
+        let shown = (0..50).filter(|i| g.begin("c.example", s(610_000 + i * 10))).count();
         assert_eq!(shown, 1);
+    }
+
+    #[test]
+    fn after_a_cancel_the_same_host_is_left_alone_for_ten_seconds() {
+        let t0 = Instant::now();
+        let s = |x: u64| t0 + Duration::from_millis(x);
+        let g = OpenGate::default();
+        assert!(g.begin("pushy.example", s(0)));
+        g.done(false, s(1_000));
+        assert!(!g.begin("pushy.example", s(3_500)), "the same host again, 2.5 s after Cancel");
+        assert!(!g.begin("PUSHY.example", s(10_999)), "hosts compare without case");
+        assert!(g.begin("other.example", s(3_500)), "another host may ask once the 2 s are over");
+        g.done(false, s(4_000));
+        assert!(g.begin("pushy.example", s(11_000)), "10 s after its Cancel");
+        g.done(true, s(12_000));
+        // an Open doesn't hold the host back
+        assert!(g.begin("pushy.example", s(14_000)));
     }
 
     #[test]
