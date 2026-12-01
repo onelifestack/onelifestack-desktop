@@ -5,6 +5,8 @@
 //! Phase 2: the bearer token is kept in Windows Credential Manager (tokens.rs), and opening the system browser asks the
 //! person first.
 pub mod bridge;
+#[cfg(windows)]
+mod endsession;
 pub mod files;
 pub mod nav;
 pub mod tokens;
@@ -14,6 +16,7 @@ pub mod tracker_win;
 pub mod tracking;
 pub mod tray;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use tauri::webview::NewWindowResponse;
@@ -140,6 +143,11 @@ pub fn run() {
                     let _ = w.hide();
                 }
             });
+            // Windows signing out or shutting down: the open session goes to the page first (endsession.rs)
+            #[cfg(windows)]
+            if let Ok(h) = window.hwnd() {
+                endsession::watch(h.0 as _, app.handle().clone());
+            }
             tray::build(app.handle())?;
             // every 5 s from now on, window shown or not (the tray keeps it running); Quit ends it
             #[cfg(windows)]
@@ -148,15 +156,35 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("error while building OneLifeStack")
-        .run(|app, event| {
-            // Quit: the temporary copies go (a file still open in its app is left for the next start)
-            if let RunEvent::Exit = event {
+        .run(|app, event| match event {
+            // Quit: first the tracker's open session ends and the page gets a last take (it nudges, then waits for the
+            // ack, at most LAST_TAKE_WAIT, on another thread so the page's take is still answered); then the real exit
+            RunEvent::ExitRequested { api, .. } => {
+                if !LAST_TAKE.swap(true, Ordering::SeqCst) {
+                    api.prevent_exit();
+                    tracking::finish(app);
+                    let app = app.clone();
+                    std::thread::spawn(move || {
+                        let until = Instant::now() + tracking::LAST_TAKE_WAIT;
+                        while tracking::waiting(&app) && Instant::now() < until {
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                        app.exit(0);
+                    });
+                }
+            }
+            // the temporary copies go (a file still open in its app is left for the next start)
+            RunEvent::Exit => {
                 if let Some(f) = app.try_state::<files::OpenFiles>() {
                     files::clear(&f.root);
                 }
             }
+            _ => {}
         });
 }
+
+/// Set once Quit has given the page its last take; the exit after that goes through.
+static LAST_TAKE: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 mod tests {
@@ -207,6 +235,20 @@ mod tests {
             assert!(!src.contains(concat!(".en", "able()")), "start at login stays off");
         }
         assert!(include_str!("lib.rs").contains(concat!("LaunchAgent, ", "Some(vec![MINIMIZED])")), "autostart registers with --minimized");
+    }
+
+    #[test]
+    fn quit_and_a_windows_shutdown_give_the_page_a_last_take() {
+        // PR #8 follow-up 3: both ends close the open session (tracking::finish) and wait, bounded, for the page
+        let lib = include_str!("lib.rs");
+        let exit = lib.split("RunEvent::ExitRequested").nth(1).expect("ExitRequested is handled");
+        assert!(exit.contains("tracking::finish(app)") && exit.contains("tracking::LAST_TAKE_WAIT"));
+        let end = include_str!("endsession.rs");
+        for msg in ["WM_QUERYENDSESSION =>", "WM_ENDSESSION if wp != 0 =>"] {
+            assert!(end.contains(msg), "{msg}");
+        }
+        assert!(end.matches("crate::tracking::finish(app)").count() >= 2);
+        assert!(lib.contains("endsession::watch("));
     }
 
     #[test]

@@ -117,6 +117,30 @@ pub fn now_and_offset() -> (i64, i64) {
     }
 }
 
+/// How long Quit and a Windows shutdown wait for the page to take the last records.
+pub const LAST_TAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The page's nudge: records wait (it calls `tracker_take`).
+pub const NUDGE_JS: &str = "window.dispatchEvent(new Event('olsscreentime'))";
+
+/// Quit or Windows shutting down: the open session ends into the outbox, and the page is nudged to take it.
+pub fn finish(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    let (now, _) = now_and_offset();
+    if let Some(t) = app.try_state::<Tracking>() {
+        t.lock().quit(now, &zone);
+    }
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.eval(NUDGE_JS);
+    }
+}
+
+/// Whether records still wait for the page (taken and acked: no).
+pub fn waiting(app: &tauri::AppHandle) -> bool {
+    use tauri::Manager;
+    app.try_state::<Tracking>().is_some_and(|t| t.lock().outbox.waiting())
+}
+
 /// The page takes what waits (and acks the batch it stored last).
 #[tauri::command]
 pub fn tracker_take(state: tauri::State<'_, Tracking>, ack: Option<u64>) -> Batch {
@@ -194,7 +218,7 @@ pub fn run_loop(app: tauri::AppHandle) {
     use std::time::{Duration, Instant};
     use tauri::Manager;
 
-    use crate::tracker::{today_label, Os, Sample, POLL_MS};
+    use crate::tracker::{today_label, MinuteFlush, Os, Sample, POLL_MS};
 
     std::thread::Builder::new()
         .name("tracker".into())
@@ -204,6 +228,7 @@ pub fn run_loop(app: tauri::AppHandle) {
                 None => Box::new(crate::tracker_win::Windows::default()),
             };
             let mut nudged: Option<Instant> = None;
+            let mut flush = MinuteFlush::default();
             loop {
                 let now = os.now_ms();
                 let sample = Sample { at: now, app: os.foreground(), idle_ms: os.idle_ms() };
@@ -213,12 +238,16 @@ pub fn run_loop(app: tauri::AppHandle) {
                 let (label, paused, waiting) = {
                     let mut t = state.lock();
                     t.sample(&sample, &zone);
+                    // once a minute the open session's seconds go to the outbox: a crash loses at most a minute
+                    if flush.due(now) {
+                        t.settle(&zone);
+                    }
                     (today_label(t.today_ms(now, &zone)), t.is_paused(now), t.outbox.waiting())
                 };
                 crate::tray::show_state(&app, &label, paused);
                 if waiting && nudged.is_none_or(|n| n.elapsed() >= Duration::from_secs(60)) {
                     if let Some(w) = app.get_webview_window("main") {
-                        let _ = w.eval("window.dispatchEvent(new Event('olsscreentime'))");
+                        let _ = w.eval(NUDGE_JS);
                     }
                     nudged = Some(Instant::now());
                 }

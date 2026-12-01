@@ -235,6 +235,22 @@ struct Open {
     last_input: i64,
 }
 
+/// Once a minute: when the loop settles the open session (so a crash loses at most a minute of it).
+#[derive(Debug, Default)]
+pub struct MinuteFlush {
+    last: Option<i64>,
+}
+
+impl MinuteFlush {
+    pub fn due(&mut self, now: i64) -> bool {
+        if self.last.is_some_and(|l| now >= l && now - l < 60_000) {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+}
+
 /// A session seen by fewer samples than this is alt-tab noise and is dropped, whatever its length by the clock (one
 /// sample, then another app at the next, is 5 s "long").
 pub const MIN_SAMPLES: u32 = 2;
@@ -249,6 +265,8 @@ pub struct Tracker {
     pub outbox: Outbox,
     /// (local day, ms recorded that day)
     today: (i64, i64),
+    /// the app is quitting: nothing more is recorded
+    quit: bool,
 }
 
 impl Default for Tracker {
@@ -267,7 +285,15 @@ impl Tracker {
             seen: BTreeMap::new(),
             outbox: Outbox::default(),
             today: (i64::MIN, 0),
+            quit: false,
         }
+    }
+
+    /// Quit or Windows shutting down: the open session ends now (into the outbox, for the page's last take), and
+    /// nothing is recorded after this.
+    pub fn quit(&mut self, now: i64, offset: impl Offset) {
+        self.close(now, offset);
+        self.quit = true;
     }
 
     /// Counts [start, end) for `app`: its hours (split at every UTC hour) and today's total (split at local midnight).
@@ -349,6 +375,9 @@ impl Tracker {
 
     /// One reading. `offset`: local time minus UTC (ms), fixed or as this computer's time zone.
     pub fn sample(&mut self, s: &Sample, offset: impl Offset) {
+        if self.quit {
+            return;
+        }
         // the PC slept (or the clock jumped): what was open ends at its last input (no later than its last sample), and
         // this one starts afresh
         if let Some(prev) = self.last_at {
@@ -721,7 +750,7 @@ mod tests {
         let s = DAY0 + 9 * 60 * MIN + 10 * MIN; // 09:10Z
         run(&mut t, s, s + 20 * MIN + 5 * SEC, app("code.exe"), |_| 0);
         let first = t.take(None, IST);
-        assert_eq!(hours(&first), vec![("code.exe".into(), 9 * 60 * MIN + 0, 1200)]);
+        assert_eq!(hours(&first), vec![("code.exe".into(), 9 * 60 * MIN, 1200)]);
         assert_eq!(sessions(&first), vec![], "the session record waits for its end");
         // nothing new since: the next take is empty
         assert!(t.take(Some(first.id), IST).is_empty());
@@ -734,6 +763,43 @@ mod tests {
         let mut t = Tracker::new();
         t.sample(&Sample { at: s, app: app("blip.exe"), idle_ms: 0 }, IST);
         assert!(t.take(None, IST).is_empty());
+    }
+
+    #[test]
+    fn quitting_ends_the_open_session_into_the_outbox() {
+        // PR #8 follow-up 3: Quit or Windows shutting down with a session open: its seconds and its record are in the
+        // outbox for the page's last take
+        let mut t = Tracker::new();
+        let s = DAY0 + 9 * 60 * MIN;
+        run(&mut t, s, s + 3 * MIN, app("code.exe"), |_| 0);
+        t.quit(s + 3 * MIN, IST);
+        assert!(t.outbox.waiting());
+        let b = t.outbox.take(None);
+        assert_eq!(hours(&b), vec![("code.exe".into(), 9 * 60 * MIN, 175)]);
+        assert_eq!(sessions(&b), vec![("code.exe".into(), 9 * 60 * MIN, 9 * 60 * MIN + 3 * MIN - 5 * SEC)]);
+        // and nothing is recorded after it
+        run(&mut t, s + 3 * MIN, s + 4 * MIN, app("code.exe"), |_| 0);
+        assert!(t.take(Some(b.id), IST).is_empty());
+    }
+
+    #[test]
+    fn the_open_session_is_flushed_every_minute() {
+        // PR #8 follow-up 3: a crash loses at most a minute. The loop settles the open session once a minute: the
+        // outbox holds its seconds up to then, even with no take
+        let mut t = Tracker::new();
+        let s = DAY0 + 9 * 60 * MIN;
+        let mut flush = MinuteFlush::default();
+        let mut at = s;
+        while at < s + 10 * MIN + 30 * SEC {
+            t.sample(&Sample { at, app: app("code.exe"), idle_ms: 0 }, IST);
+            if flush.due(at) {
+                t.settle(IST);
+            }
+            at += 5 * SEC;
+        }
+        // the last flush was at 09:10:00 (input then): 600 s are in the outbox; the 25 s since are not, yet
+        let b = t.outbox.take(None);
+        assert_eq!(hours(&b), vec![("code.exe".into(), 9 * 60 * MIN, 600)]);
     }
 
     #[test]
