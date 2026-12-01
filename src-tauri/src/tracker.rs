@@ -4,9 +4,11 @@
 //!
 //! [`Tracker`] turns those samples into sessions and per-hour seconds, and is pure (tested with recorded samples):
 //! - a sample shows the app in front; the time from one sample to the next counts for the app of the first;
-//! - another app (or none, an ignored one, the lock screen) ends the session at that sample;
+//! - another app (or an ignored one) ends the session at that sample; no app at all (the lock screen, nothing in
+//!   front) ends it at the last input;
 //! - idle for [`IDLE_MS`] or more ends the session at the last input (sample time minus idle time);
-//! - a gap between samples over [`GAP_MS`] (the PC slept) or a clock that went back ends it at the last sample;
+//! - a gap between samples over [`GAP_MS`] (the PC slept) or a clock that went back ends it at the last input, no later
+//!   than the last sample;
 //! - its time splits at every UTC hour (`usage_hour` is per UTC hour) and at local midnight (today's total); the
 //!   session itself stays one record, written when it ends;
 //! - pausing ends the session at once and records nothing until the pause ends;
@@ -209,6 +211,8 @@ struct Open {
     last: i64,
     /// how many samples saw it in front
     samples: u32,
+    /// the last key or mouse input while it was in front (sample time minus idle time)
+    last_input: i64,
 }
 
 /// A session seen by fewer samples than this is alt-tab noise and is dropped, whatever its length by the clock (one
@@ -324,11 +328,12 @@ impl Tracker {
 
     /// One reading. `offset`: local time minus UTC at the sample, in ms.
     pub fn sample(&mut self, s: &Sample, offset: i64) {
-        // the PC slept (or the clock jumped): what was open ends at its last sample, and this one starts afresh
+        // the PC slept (or the clock jumped): what was open ends at its last input (no later than its last sample), and
+        // this one starts afresh
         if let Some(prev) = self.last_at {
             if s.at - prev > GAP_MS || s.at < prev {
-                let last = self.open.as_ref().map(|o| o.last).unwrap_or(prev);
-                self.close(last, offset);
+                let end = self.open.as_ref().map(|o| o.last.min(o.last_input)).unwrap_or(prev);
+                self.close(end, offset);
             }
         }
         self.last_at = Some(s.at);
@@ -354,6 +359,7 @@ impl Tracker {
                 // what lies before the last input is settled: record whole pieces up to it, so a long session shows
                 // up hour by hour (an idle stop can only cut it back to the last input)
                 let last_input = s.at - s.idle_ms as i64;
+                o.last_input = o.last_input.max(last_input);
                 let (app, from) = (o.app.clone(), o.recorded_to);
                 let mut upto = from;
                 while next_boundary(upto, offset) <= last_input {
@@ -365,13 +371,20 @@ impl Tracker {
                 }
             }
             _ => {
-                // another app, or none: what was open was in front until this sample, and ends now
+                // another app: what was open was in front until this sample, and ends now. No app at all (the lock
+                // screen, nothing in front): it ends at the last input instead (review focus 1)
+                let nothing_in_front = s.app.is_none();
+                let mut end = s.at;
                 if let Some(o) = &mut self.open {
                     o.last = o.last.max(s.at);
+                    if nothing_in_front {
+                        o.last_input = o.last_input.max(s.at - s.idle_ms as i64);
+                        end = o.last_input;
+                    }
                 }
-                self.close(s.at, offset);
+                self.close(end, offset);
                 if let Some(a) = front {
-                    self.open = Some(Open { app: a.clone(), start: s.at, recorded_to: s.at, last: s.at, samples: 1 });
+                    self.open = Some(Open { app: a.clone(), start: s.at, recorded_to: s.at, last: s.at, samples: 1, last_input: s.at - s.idle_ms as i64 });
                 }
             }
         }
@@ -444,7 +457,7 @@ mod tests {
         let s = DAY0 + 9 * 60 * MIN; // 09:00Z
         run(&mut t, s, s + 2 * MIN, app("code.exe"), busy);
         run(&mut t, s + 2 * MIN, s + 5 * MIN, app("chrome.exe"), busy);
-        t.sample(&Sample { at: s + 5 * MIN, app: None, idle_ms: 1_000 }, IST);
+        t.sample(&Sample { at: s + 5 * MIN, app: None, idle_ms: 0 }, IST);
         let b = t.take(None);
         assert_eq!(
             sessions(&b),
@@ -509,18 +522,40 @@ mod tests {
     }
 
     #[test]
-    fn sleep_ends_the_session_at_the_last_sample() {
+    fn sleep_ends_the_session_before_the_wake() {
         let mut t = Tracker::new();
         let s = DAY0 + 13 * 60 * MIN;
-        run(&mut t, s, s + 3 * MIN, app("teams.exe"), busy); // last sample 13:02:55
+        // last sample 13:02:55, which read 1 s idle: the last input was at 13:02:54
+        run(&mut t, s, s + 3 * MIN, app("teams.exe"), busy);
         // the PC slept; it wakes at 14:10 with the same app in front and input at once
         let wake = s + 70 * MIN;
         run(&mut t, wake, wake + MIN, app("teams.exe"), |_| 0);
         t.sample(&Sample { at: wake + MIN, app: None, idle_ms: 0 }, IST);
         let b = t.take(None);
-        assert_eq!(sessions(&b), vec![("teams.exe".into(), 13 * 60 * MIN, 13 * 60 * MIN + 3 * MIN - 5 * SEC), ("teams.exe".into(), wake - DAY0, wake - DAY0 + MIN)]);
+        assert_eq!(sessions(&b), vec![("teams.exe".into(), 13 * 60 * MIN, 13 * 60 * MIN + 3 * MIN - 6 * SEC), ("teams.exe".into(), wake - DAY0, wake - DAY0 + MIN)]);
         // nothing counted for the sleep
-        assert_eq!(hours(&b), vec![("teams.exe".into(), 13 * 60 * MIN, 175), ("teams.exe".into(), 14 * 60 * MIN, 60)]);
+        assert_eq!(hours(&b), vec![("teams.exe".into(), 13 * 60 * MIN, 174), ("teams.exe".into(), 14 * 60 * MIN, 60)]);
+    }
+
+    #[test]
+    fn sleep_and_lock_end_the_session_at_the_last_input() {
+        // PR #8 follow-up 6 (review focus 1): input stops at 13:02:00; samples go on with idle growing until 13:02:55;
+        // the PC sleeps. The session ends at 13:02:00, not at the last sample
+        let mut t = Tracker::new();
+        let s = DAY0 + 13 * 60 * MIN;
+        let last_input = s + 2 * MIN;
+        let idle = move |at: i64| if at <= last_input { 1_000 } else { (at - last_input) as u64 };
+        run(&mut t, s, s + 3 * MIN, app("teams.exe"), idle);
+        t.sample(&Sample { at: s + 70 * MIN, app: None, idle_ms: 0 }, IST);
+        let b = t.take(None);
+        assert_eq!(sessions(&b), vec![("teams.exe".into(), 13 * 60 * MIN, 13 * 60 * MIN + 2 * MIN)]);
+        assert_eq!(hours(&b), vec![("teams.exe".into(), 13 * 60 * MIN, 120)]);
+        // the lock screen (no app in front) at 14:01:05, input last at 14:00:30
+        let s = DAY0 + 14 * 60 * MIN;
+        let last_input = s + 30 * SEC;
+        run(&mut t, s, s + MIN + 5 * SEC, app("word.exe"), move |at| if at <= last_input { 0 } else { (at - last_input) as u64 });
+        t.sample(&Sample { at: s + MIN + 5 * SEC, app: None, idle_ms: 35_000 }, IST);
+        assert_eq!(sessions(&t.take(Some(b.id))), vec![("word.exe".into(), 14 * 60 * MIN, 14 * 60 * MIN + 30 * SEC)]);
     }
 
     #[test]
