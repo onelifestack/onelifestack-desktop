@@ -1,6 +1,6 @@
 // Tests of src-tauri/src/desktop.js (what the desktop adds to the page): the real script, run in a vm context with a
 // small fake DOM. `npm run test:js`.
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -38,6 +38,15 @@ class El {
   click() {
     this.onclick?.();
   }
+  remove() {
+    if (!this.parentElement) return;
+    this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+    this.parentElement = null;
+  }
+  contains(el) {
+    for (let e = el; e; e = e.parentElement) if (e === this) return true;
+    return false;
+  }
 }
 
 // the SPA's ReminderToast: <div><div><span/><p><b>title</b>message</p></div><div>buttons</div></div>
@@ -52,9 +61,10 @@ function page({ stored = {} } = {}) {
   const invoked = [];
   const events = new EventTarget();
   const ctx = {
-    console, setTimeout, clearTimeout, Promise, Date, Map, Event, EventTarget, Uint32Array, crypto: globalThis.crypto,
+    console, setTimeout, clearTimeout, setInterval, clearInterval, Promise, Date, Map, Event, EventTarget, Uint32Array,
+    crypto: globalThis.crypto,
     MouseEvent: class MouseEvent extends Event {},
-    document: { querySelectorAll: (t) => body.querySelectorAll(t) },
+    document: { querySelectorAll: (t) => body.querySelectorAll(t), contains: (el) => body.contains(el) },
     localStorage: { getItem: (k) => (storage.has(k) ? storage.get(k) : null), setItem: (k, v) => storage.set(k, String(v)) },
     // (copied out of the vm's realm, so deepEqual compares plain values)
     __TAURI_INTERNALS__: { invoke: async (cmd, args) => invoked.push(JSON.parse(JSON.stringify({ cmd, args }))) },
@@ -64,8 +74,14 @@ function page({ stored = {} } = {}) {
   ctx.window = ctx;
   vm.createContext(ctx);
   vm.runInContext(SCRIPT, ctx);
-  return { ctx, body, storage, invoked };
+  const page = { ctx, body, storage, invoked };
+  // the page closes: its timers stop (a test's leftover interval would keep node running)
+  page.close = () => ctx.__olsStop && ctx.__olsStop();
+  pages.push(page);
+  return page;
 }
+const pages = [];
+after(() => pages.forEach((p) => p.close()));
 
 test("the vault's idle lock is 'never' on a computer, unless a choice was made", () => {
   assert.equal(page().storage.get("ols.vault.lockAfter"), "never");
@@ -172,6 +188,47 @@ test("toast ids don't repeat across page loads, so an old toast can't press a ne
   // the old toast's Done (its id) reaches nothing on the new page
   assert.equal(second.ctx.__olsToastAction(old.id, "Done"), false);
   assert.deepEqual(pressed, []);
+});
+
+test("a stale toast never answers a new reminder, and a pop-up answered in the window takes its toast away", async () => {
+  // PR #10 follow-up 1: the toast presses only the very pop-up it was shown for
+  const p = page({ stored: { "ols.desktop.notifications": "granted" } });
+  const first = [];
+  const second = [];
+  const old = popup("Stretch", "Stand up.", ["Done", "Skip"], first);
+  p.body.add(old);
+  const n1 = new p.ctx.Notification("Stretch", { body: "Stand up." });
+  await sleep(100);
+  // answered in the window: the pop-up goes; its toast is taken away (screen and Action Center)
+  old.remove();
+  await sleep(1300);
+  assert.deepEqual(p.invoked.at(-1), { cmd: "reminder_toast", args: { toast: { id: n1.id, gone: true } } });
+  // the same reminder comes again (the same words), with a new pop-up and its own toast
+  p.body.add(popup("Stretch", "Stand up.", ["Done", "Skip"], second));
+  const n2 = new p.ctx.Notification("Stretch", { body: "Stand up." });
+  await sleep(100);
+  // the old toast's Done (still on screen somewhere) reaches nothing
+  assert.equal(p.ctx.__olsToastAction(n1.id, "Done"), false);
+  assert.deepEqual(second, []);
+  assert.equal(p.ctx.__olsToastAction(n2.id, "Skip"), true);
+  assert.deepEqual(second, ["Skip"]);
+  assert.deepEqual(first, []);
+});
+
+test("two reminders with the same words: each toast presses its own pop-up", async () => {
+  const p = page({ stored: { "ols.desktop.notifications": "granted" } });
+  const a = [];
+  const b = [];
+  p.body.add(popup("Water", "Have a glass.", ["Done"], a));
+  const na = new p.ctx.Notification("Water", { body: "Have a glass." });
+  await sleep(100);
+  p.body.add(popup("Water", "Have a glass.", ["Done"], b));
+  const nb = new p.ctx.Notification("Water", { body: "Have a glass." });
+  await sleep(100);
+  assert.equal(p.ctx.__olsToastAction(nb.id, "Done"), true);
+  assert.deepEqual([a, b], [[], ["Done"]]);
+  assert.equal(p.ctx.__olsToastAction(na.id, "Done"), true);
+  assert.deepEqual([a, b], [["Done"], ["Done"]]);
 });
 
 test("a notification with no reminder pop-up (Focus's timer) is a plain toast", async () => {
