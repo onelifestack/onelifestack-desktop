@@ -94,6 +94,12 @@ fn pause_or_resume(app: &AppHandle) {
     refresh(app);
 }
 
+/// Quit: the whole app ends (lib.rs gives the page its last take first), so the page's sync, presence and reminders
+/// stop with it, and the tracker's loop.
+pub fn quit(app: &AppHandle) {
+    app.exit(0);
+}
+
 /// The window, with the "Apps to ignore" panel open (bridge.js draws it).
 fn ignore_apps(app: &AppHandle) {
     crate::focus_main(app);
@@ -118,7 +124,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, e| match action(e.id().as_ref()) {
             Some(Action::Open) => crate::focus_main(app),
-            Some(Action::Quit) => app.exit(0),
+            Some(Action::Quit) => self::quit(app),
             Some(Action::PauseOrResume) => pause_or_resume(app),
             Some(Action::IgnoreApps) => ignore_apps(app),
             None => {}

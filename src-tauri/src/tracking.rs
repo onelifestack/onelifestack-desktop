@@ -401,13 +401,21 @@ impl crate::tracker::Os for Scripted {
     }
 }
 
+/// One reading of the OS. Which app is in front is asked only when the person allowed tracking (PR #8 follow-up 2); the
+/// idle time is read always (presence, `presence.rs`: nothing is recorded from it).
+pub fn read_os(os: &mut dyn crate::tracker::Os, allowed: bool) -> crate::tracker::Sample {
+    let at = os.now_ms();
+    let app = if allowed { os.foreground() } else { None };
+    crate::tracker::Sample { at, app, idle_ms: os.idle_ms() }
+}
+
 /// Every 5 s: a sample, the tray's line, and a nudge to the page when records wait (at most once a minute).
 #[cfg(windows)]
 pub fn run_loop(app: tauri::AppHandle) {
     use std::time::Duration;
     use tauri::Manager;
 
-    use crate::tracker::{today_label, MinuteFlush, Os, Sample, POLL_MS};
+    use crate::tracker::{today_label, MinuteFlush, Os, POLL_MS};
 
     std::thread::Builder::new()
         .name("tracker".into())
@@ -420,11 +428,12 @@ pub fn run_loop(app: tauri::AppHandle) {
             let mut flush = MinuteFlush::default();
             let mut input = crate::presence::InputFeed::default();
             loop {
-                let now = os.now_ms();
-                let sample = Sample { at: now, app: os.foreground(), idle_ms: os.idle_ms() };
+                let state = app.state::<Tracking>();
+                // nothing at all about the app in front until the person allowed it (PR #8 follow-up 2)
+                let sample = read_os(os.as_mut(), state.consent() == Consent::Allowed);
+                let now = sample.at;
                 // the time zone as a function: each piece counts with the offset in force then (DST)
                 let zone = |t: i64| os.local_offset_ms(t);
-                let state = app.state::<Tracking>();
                 // nothing at all until the person allowed it (PR #8 follow-up 2)
                 let recorded = state.record(&sample, &zone);
                 let (label, paused, waiting, takes) = {
@@ -542,6 +551,41 @@ mod tests {
         t.set_consent(false);
         assert_eq!(start().consent(), Consent::Declined);
         busy(&start(), 3_000_000);
+    }
+
+    #[test]
+    fn without_consent_the_app_in_front_is_never_asked_for() {
+        // follow-up 2 at the loop's level: the OS side isn't asked which app is in front until tracking is allowed;
+        // the idle time (presence) still is
+        use crate::tracker::{App, Os};
+        #[derive(Default)]
+        struct Counting {
+            fronts: u32,
+            idles: std::cell::Cell<u32>,
+        }
+        impl Os for Counting {
+            fn now_ms(&self) -> i64 {
+                1_000
+            }
+            fn foreground(&mut self) -> Option<App> {
+                self.fronts += 1;
+                Some(App::new("a.exe", "A"))
+            }
+            fn idle_ms(&self) -> u64 {
+                self.idles.set(self.idles.get() + 1);
+                0
+            }
+            fn local_offset_ms(&self, _: i64) -> i64 {
+                0
+            }
+        }
+        let mut os = Counting::default();
+        let s = read_os(&mut os, false);
+        assert_eq!((os.fronts, s.app.is_none()), (0, true), "asked which app is in front without consent");
+        assert_eq!(os.idles.get(), 1);
+        let s = read_os(&mut os, true);
+        assert_eq!((os.fronts, s.app.map(|a| a.id)), (1, Some("a.exe".to_string())));
+        assert!(include_str!("tracking.rs").contains("read_os(os.as_mut(), state.consent() == Consent::Allowed)"), "the loop reads through it");
     }
 
     #[test]

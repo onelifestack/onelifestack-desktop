@@ -33,6 +33,11 @@ pub const DESKTOP_JS: &str = include_str!("desktop.js");
 /// The flag start at login launches with: the app starts hidden in the tray.
 pub const MINIMIZED: &str = "--minimized";
 
+/// Debug builds only: a second launch with `--lab-quit` quits the running copy the way the tray's Quit does.
+pub fn lab_quit<S: AsRef<str>>(args: &[S]) -> bool {
+    cfg!(debug_assertions) && args.iter().skip(1).any(|a| a.as_ref() == "--lab-quit")
+}
+
 pub fn starts_hidden<S: AsRef<str>>(args: impl IntoIterator<Item = S>) -> bool {
     args.into_iter().skip(1).any(|a| a.as_ref() == MINIMIZED)
 }
@@ -97,8 +102,15 @@ pub fn focus_main(app: &AppHandle) {
 pub fn run() {
     let base = bridge::resolve_base(bridge::base_override().as_deref());
     tauri::Builder::default()
-        // one running copy: a second launch brings this one forward (has to be the first plugin)
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| focus_main(app)))
+        // one running copy: a second launch brings this one forward (has to be the first plugin); in debug builds a second
+        // launch with --lab-quit is the tray's Quit (the window check's lab part: nobody can click the tray)
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if lab_quit(&args) {
+                tray::quit(app);
+            } else {
+                focus_main(app)
+            }
+        }))
         // registered only: nothing turns it on until onboarding asks (phase 2); the window has no permission for it
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec![MINIMIZED])))
         // used from Rust only (the navigation guard below); the window has no opener permission
@@ -261,6 +273,16 @@ mod tests {
             assert!(!src.contains(concat!(".en", "able()")), "start at login stays off");
         }
         assert!(include_str!("lib.rs").contains(concat!("LaunchAgent, ", "Some(vec![MINIMIZED])")), "autostart registers with --minimized");
+    }
+
+    #[test]
+    fn the_labs_quit_is_the_trays_quit_and_only_in_debug_builds() {
+        assert_eq!(super::lab_quit(&["app.exe", "--lab-quit"]), cfg!(debug_assertions));
+        assert!(!super::lab_quit(&["app.exe"]));
+        assert!(!super::lab_quit(&["--lab-quit"]), "argv[0] is the program");
+        let lib = include_str!("lib.rs");
+        assert!(lib.contains("if lab_quit(&args) {\n                tray::quit(app);"));
+        assert!(include_str!("tray.rs").contains("Some(Action::Quit) => self::quit(app),"));
     }
 
     #[test]
