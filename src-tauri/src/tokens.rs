@@ -1,0 +1,340 @@
+//! Where the bridge keeps bearer tokens. Two slots, one per purpose:
+//! - the **device** token (sync's sign-in, `POST /api/auth/token`, and its refreshes): kept in Windows Credential
+//!   Manager (generic credential, DPAPI-protected for this Windows user) under `com.onelifestack.desktop/<server origin>`,
+//!   so it survives Quit and restart. Never a plain file.
+//! - the **pairing** token (`GET /api/pair/{id}` mints one once): in memory only, and it becomes the device token only
+//!   when the pairing completes (the bridge decides that, `bridge.rs`). A pairing never overwrites a sync token.
+//!
+//! Elsewhere than Windows the device slot is in memory (Windows is the only target for now).
+use std::sync::Mutex;
+
+use url::Url;
+
+/// The service part of the Credential Manager target name: the app's identifier.
+pub const TARGET_PREFIX: &str = "com.onelifestack.desktop/";
+/// What the page gets instead of a token that is not a JWT (and a JWT's signature is replaced with).
+pub const HELD: &str = "held-by-the-app";
+/// The pairing slot's stand-in for a token that is not a JWT: unlike the device's, so the bridge can tell them apart.
+pub const HELD_PAIRING: &str = "held-by-the-app-for-pairing";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slot {
+    Device,
+    Pairing,
+}
+
+pub trait TokenStore: Send + Sync {
+    fn get(&self) -> Option<String>;
+    fn set(&self, token: Option<String>);
+}
+
+/// A slot that lasts until Quit (the pairing slot; tests).
+#[derive(Default)]
+pub struct MemoryTokenStore(Mutex<Option<String>>);
+impl TokenStore for MemoryTokenStore {
+    fn get(&self) -> Option<String> {
+        self.0.lock().ok().and_then(|t| t.clone())
+    }
+    fn set(&self, token: Option<String>) {
+        if let Ok(mut t) = self.0.lock() {
+            *t = token;
+        }
+    }
+}
+
+/// The Credential Manager target for a server: `com.onelifestack.desktop/https://host:port`.
+pub fn target_name(base: &Url) -> String {
+    format!("{TARGET_PREFIX}{}", base.origin().ascii_serialization())
+}
+
+/// What the page holds instead of a token. A JWT keeps its header and claims (not secret; the pinned SPA reads the `sid`
+/// claim) and loses its signature, so the page holds nothing the server would accept. Anything else is replaced whole,
+/// with a stand-in that says which slot it stands for.
+pub fn page_token(token: &str, slot: Slot) -> String {
+    let parts: Vec<&str> = token.split('.').collect();
+    if parts.len() == 3 && parts.iter().all(|p| !p.is_empty()) {
+        format!("{}.{}.{HELD}", parts[0], parts[1])
+    } else if slot == Slot::Pairing {
+        HELD_PAIRING.to_string()
+    } else {
+        HELD.to_string()
+    }
+}
+
+/// A secret store keyed by target name (Credential Manager on Windows; a fake in tests).
+pub trait Vault: Send + Sync {
+    fn read(&self, target: &str) -> Result<Option<String>, String>;
+    fn write(&self, target: &str, secret: &str) -> Result<(), String>;
+    /// Deleting what isn't there is fine.
+    fn delete(&self, target: &str) -> Result<(), String>;
+}
+
+/// The device slot: loaded from the vault once at start, written through on every change. A vault failure is logged and
+/// the token is still kept for this run (sync works until Quit, as before).
+pub struct PersistentTokenStore<V: Vault> {
+    vault: V,
+    target: String,
+    cache: Mutex<Option<String>>,
+}
+
+impl<V: Vault> PersistentTokenStore<V> {
+    pub fn load(vault: V, target: String) -> Self {
+        let token = vault.read(&target).unwrap_or_else(|e| {
+            eprintln!("token store: reading {target}: {e}");
+            None
+        });
+        Self { vault, target, cache: Mutex::new(token) }
+    }
+}
+
+impl<V: Vault> TokenStore for PersistentTokenStore<V> {
+    fn get(&self) -> Option<String> {
+        self.cache.lock().map(|t| t.clone()).unwrap_or_else(|p| p.into_inner().clone())
+    }
+    fn set(&self, token: Option<String>) {
+        // the lock is held across the write, so the vault ends up with the last value set
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let r = match &token {
+            Some(t) => self.vault.write(&self.target, t),
+            None => self.vault.delete(&self.target),
+        };
+        if let Err(e) = r {
+            eprintln!("token store: {} {}: {e}", if token.is_some() { "writing" } else { "deleting" }, self.target);
+        }
+        *cache = token;
+    }
+}
+
+/// Windows Credential Manager: one generic credential per target, persisted for this user on this computer.
+#[cfg(windows)]
+pub struct CredentialManager;
+
+#[cfg(windows)]
+mod wincred {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_NOT_FOUND, FILETIME};
+    use windows_sys::Win32::Security::Credentials::{
+        CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
+    };
+
+    /// CRED_MAX_CREDENTIAL_BLOB_SIZE (5 * 512 bytes)
+    const MAX_BLOB: usize = 2560;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn last_error(what: &str) -> String {
+        // SAFETY: reads this thread's last-error value; no pointers involved.
+        let code = unsafe { GetLastError() };
+        format!("{what} failed (Windows error {code})")
+    }
+
+    pub fn write(target: &str, secret: &str) -> Result<(), String> {
+        let blob = secret.as_bytes();
+        if blob.len() > MAX_BLOB {
+            return Err(format!("token too long for Credential Manager ({} bytes)", blob.len()));
+        }
+        let mut name = wide(target);
+        let mut user = wide("OneLifeStack");
+        let cred = CREDENTIALW {
+            Flags: 0,
+            Type: CRED_TYPE_GENERIC,
+            TargetName: name.as_mut_ptr(),
+            Comment: std::ptr::null_mut(),
+            LastWritten: FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 },
+            CredentialBlobSize: blob.len() as u32,
+            CredentialBlob: blob.as_ptr() as *mut u8,
+            Persist: CRED_PERSIST_LOCAL_MACHINE,
+            AttributeCount: 0,
+            Attributes: std::ptr::null_mut(),
+            TargetAlias: std::ptr::null_mut(),
+            UserName: user.as_mut_ptr(),
+        };
+        // SAFETY: every pointer in `cred` points into `name`, `user` or `blob`, which outlive the call; CredWriteW only
+        // reads them.
+        let ok = unsafe { CredWriteW(&cred, 0) };
+        if ok == 0 {
+            Err(last_error("CredWriteW"))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn read(target: &str) -> Result<Option<String>, String> {
+        let name = wide(target);
+        let mut found: *mut CREDENTIALW = std::ptr::null_mut();
+        // SAFETY: `name` is a NUL-terminated UTF-16 string that outlives the call; `found` receives a buffer that
+        // Windows allocates and that is freed below with CredFree.
+        let ok = unsafe { CredReadW(name.as_ptr(), CRED_TYPE_GENERIC, 0, &mut found) };
+        if ok == 0 {
+            // SAFETY: as in last_error
+            let code = unsafe { GetLastError() };
+            return if code == ERROR_NOT_FOUND { Ok(None) } else { Err(format!("CredReadW failed (Windows error {code})")) };
+        }
+        // SAFETY: CredReadW succeeded, so `found` points to a valid CREDENTIALW whose blob is CredentialBlobSize bytes
+        // (or null when that is 0). The bytes are copied before the buffer is freed, once.
+        let bytes = unsafe {
+            let c = &*found;
+            let b = if c.CredentialBlob.is_null() || c.CredentialBlobSize == 0 {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec()
+            };
+            CredFree(found as *const _);
+            b
+        };
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        String::from_utf8(bytes).map(Some).map_err(|_| "the stored token is not text".to_string())
+    }
+
+    pub fn delete(target: &str) -> Result<(), String> {
+        let name = wide(target);
+        // SAFETY: `name` is a NUL-terminated UTF-16 string that outlives the call.
+        let ok = unsafe { CredDeleteW(name.as_ptr(), CRED_TYPE_GENERIC, 0) };
+        if ok == 0 {
+            // SAFETY: as in last_error
+            let code = unsafe { GetLastError() };
+            if code != ERROR_NOT_FOUND {
+                return Err(format!("CredDeleteW failed (Windows error {code})"));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Vault for CredentialManager {
+    fn read(&self, target: &str) -> Result<Option<String>, String> {
+        wincred::read(target)
+    }
+    fn write(&self, target: &str, secret: &str) -> Result<(), String> {
+        wincred::write(target, secret)
+    }
+    fn delete(&self, target: &str) -> Result<(), String> {
+        wincred::delete(target)
+    }
+}
+
+/// The device slot for this server: Credential Manager on Windows, memory elsewhere.
+pub fn device_store(base: &Url) -> Box<dyn TokenStore> {
+    #[cfg(windows)]
+    {
+        Box::new(PersistentTokenStore::load(CredentialManager, target_name(base)))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = base;
+        Box::new(MemoryTokenStore::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    /// A vault in memory that counts its calls; shared so a second store can "start again" on the same contents.
+    #[derive(Clone, Default)]
+    struct FakeVault(Arc<Mutex<HashMap<String, String>>>);
+    impl Vault for FakeVault {
+        fn read(&self, target: &str) -> Result<Option<String>, String> {
+            Ok(self.0.lock().unwrap().get(target).cloned())
+        }
+        fn write(&self, target: &str, secret: &str) -> Result<(), String> {
+            self.0.lock().unwrap().insert(target.into(), secret.into());
+            Ok(())
+        }
+        fn delete(&self, target: &str) -> Result<(), String> {
+            self.0.lock().unwrap().remove(target);
+            Ok(())
+        }
+    }
+
+    struct BrokenVault;
+    impl Vault for BrokenVault {
+        fn read(&self, _: &str) -> Result<Option<String>, String> {
+            Err("locked".into())
+        }
+        fn write(&self, _: &str, _: &str) -> Result<(), String> {
+            Err("locked".into())
+        }
+        fn delete(&self, _: &str) -> Result<(), String> {
+            Err("locked".into())
+        }
+    }
+
+    #[test]
+    fn target_name_is_the_app_and_the_server_origin() {
+        let u = Url::parse("https://homelab.tail38d2ad.ts.net:8445/").unwrap();
+        assert_eq!(target_name(&u), "com.onelifestack.desktop/https://homelab.tail38d2ad.ts.net:8445");
+        assert_eq!(target_name(&Url::parse("http://127.0.0.1:8080").unwrap()), "com.onelifestack.desktop/http://127.0.0.1:8080");
+    }
+
+    #[test]
+    fn stored_tokens_load_again_after_a_restart() {
+        let v = FakeVault::default();
+        let s = PersistentTokenStore::load(v.clone(), "t/1".into());
+        assert_eq!(s.get(), None);
+        s.set(Some("device-secret".into()));
+        assert_eq!(v.0.lock().unwrap().get("t/1").map(String::as_str), Some("device-secret"));
+        drop(s);
+        // Quit, start: a new store on the same vault has it
+        let again = PersistentTokenStore::load(v.clone(), "t/1".into());
+        assert_eq!(again.get().as_deref(), Some("device-secret"));
+    }
+
+    #[test]
+    fn forgetting_deletes_the_credential() {
+        let v = FakeVault::default();
+        let s = PersistentTokenStore::load(v.clone(), "t/2".into());
+        s.set(Some("x".into()));
+        s.set(None);
+        assert!(v.0.lock().unwrap().is_empty());
+        assert_eq!(PersistentTokenStore::load(v, "t/2".into()).get(), None);
+    }
+
+    #[test]
+    fn each_server_has_its_own_credential() {
+        let v = FakeVault::default();
+        PersistentTokenStore::load(v.clone(), "a".into()).set(Some("for-a".into()));
+        assert_eq!(PersistentTokenStore::load(v, "b".into()).get(), None);
+    }
+
+    #[test]
+    fn a_vault_that_fails_still_keeps_the_token_for_this_run() {
+        let s = PersistentTokenStore::load(BrokenVault, "t".into());
+        assert_eq!(s.get(), None);
+        s.set(Some("k".into()));
+        assert_eq!(s.get().as_deref(), Some("k"));
+        s.set(None);
+        assert_eq!(s.get(), None);
+    }
+
+    #[test]
+    fn stand_ins_say_which_slot() {
+        assert_eq!(page_token("opaque", Slot::Device), HELD);
+        assert_eq!(page_token("opaque", Slot::Pairing), HELD_PAIRING);
+        assert_eq!(page_token("a.b.c", Slot::Pairing), "a.b.held-by-the-app");
+        assert_eq!(page_token("a.b", Slot::Device), HELD);
+    }
+
+    /// The real Credential Manager, under a test-only target (never the app's own name), cleaned up after.
+    #[cfg(windows)]
+    #[test]
+    fn credential_manager_stores_loads_and_deletes() {
+        let target = format!("com.onelifestack.desktop.test/{}-{}", std::process::id(), line!());
+        assert!(!target.starts_with(TARGET_PREFIX), "tests never touch the app's own credentials");
+        let _ = wincred::delete(&target);
+        assert_eq!(wincred::read(&target), Ok(None));
+        let s = PersistentTokenStore::load(CredentialManager, target.clone());
+        s.set(Some("planted-device-token-5c1e".into()));
+        assert_eq!(wincred::read(&target).unwrap().as_deref(), Some("planted-device-token-5c1e"));
+        assert_eq!(PersistentTokenStore::load(CredentialManager, target.clone()).get().as_deref(), Some("planted-device-token-5c1e"));
+        s.set(None);
+        assert_eq!(wincred::read(&target), Ok(None));
+        assert_eq!(wincred::delete(&target), Ok(()), "deleting what isn't there is fine");
+    }
+}

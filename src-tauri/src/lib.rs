@@ -1,0 +1,184 @@
+//! OneLifeStack for desktop, phase 1: one window with the pinned screen-time SPA (dist/, scripts/fetch-spa), its `/api`
+//! calls bridged to the server (bridge.rs), the window kept to the app's own pages (nav.rs), a tray with Open and Quit,
+//! one running copy, and start at login registered (hidden in the tray, `--minimized`) but left off until onboarding
+//! (phase 2) asks.
+//! Phase 2: the bearer token is kept in Windows Credential Manager (tokens.rs), and opening the system browser asks the
+//! person first.
+pub mod bridge;
+pub mod nav;
+pub mod tokens;
+pub mod tray;
+
+use std::time::Instant;
+
+use tauri::webview::NewWindowResponse;
+use tauri::{AppHandle, Manager, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_opener::OpenerExt;
+
+/// The flag start at login launches with: the app starts hidden in the tray.
+pub const MINIMIZED: &str = "--minimized";
+
+pub fn starts_hidden<S: AsRef<str>>(args: impl IntoIterator<Item = S>) -> bool {
+    args.into_iter().skip(1).any(|a| a.as_ref() == MINIMIZED)
+}
+
+/// A public page the window won't show: the person is asked first ("Open <host> in your browser?" Open / Cancel), one
+/// prompt at a time and at most one every 2 seconds (nav::OpenGate); anything over that is dropped. The dialog is shown
+/// from Rust, so the window needs no dialog permission. Never blocks: this runs on the navigation callback.
+fn open_outside(app: &AppHandle, url: &url::Url) {
+    if !app.state::<nav::OpenGate>().begin(Instant::now()) {
+        return;
+    }
+    let answer_app = app.clone();
+    let target = url.to_string();
+    app.dialog()
+        .message(nav::prompt_text(url))
+        .title("OneLifeStack")
+        .kind(MessageDialogKind::Info)
+        .buttons(MessageDialogButtons::OkCancelCustom("Open".to_string(), "Cancel".to_string()))
+        .show(move |open| {
+            answer_app.state::<nav::OpenGate>().done();
+            if open {
+                let _ = answer_app.opener().open_url(target, None::<&str>);
+            }
+        });
+}
+
+/// Shows the main window, restores it if it was minimized and gives it focus.
+pub fn focus_main(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        if w.is_minimized().unwrap_or(false) {
+            let _ = w.unminimize();
+        }
+        let _ = w.set_focus();
+    }
+}
+
+pub fn run() {
+    let base = bridge::resolve_base(bridge::base_override().as_deref());
+    tauri::Builder::default()
+        // one running copy: a second launch brings this one forward (has to be the first plugin)
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| focus_main(app)))
+        // registered only: nothing turns it on until onboarding asks (phase 2); the window has no permission for it
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec![MINIMIZED])))
+        // used from Rust only (the navigation guard below); the window has no opener permission
+        .plugin(tauri_plugin_opener::init())
+        // the "Open in your browser?" confirm, shown from Rust; the window has no dialog permission
+        .plugin(tauri_plugin_dialog::init())
+        .manage(nav::OpenGate::default())
+        // the device token from Credential Manager (com.onelifestack.desktop/<server origin>), so sync works after a restart
+        .manage(bridge::Bridge::with_store(base.clone(), tokens::device_store(&base)))
+        .invoke_handler(tauri::generate_handler![bridge::api_fetch])
+        .setup(|app| {
+            // the window is declared in tauri.conf.json with "create": false, so the bridge runs before the SPA
+            let conf = app.config().app.windows.iter().find(|w| w.label == "main").expect("main window in tauri.conf.json").clone();
+            let script = bridge::bridge_script(app.state::<bridge::Bridge>().base());
+            let nav_app = app.handle().clone();
+            let popup_app = app.handle().clone();
+            let window = WebviewWindowBuilder::from_config(app.handle(), &conf)?
+                .initialization_script(&script)
+                .visible(!starts_hidden(std::env::args()))
+                // the window shows the app and nothing else: web links open in the system browser
+                .on_navigation(move |url| match nav::decide(url) {
+                    nav::Nav::Allow => true,
+                    nav::Nav::External => {
+                        open_outside(&nav_app, url);
+                        false
+                    }
+                    nav::Nav::Block => false,
+                })
+                // no popups: target=_blank and window.open go to the system browser too
+                .on_new_window(move |url, _features| {
+                    if nav::decide_new_window(&url) == nav::Nav::External {
+                        open_outside(&popup_app, &url);
+                    }
+                    NewWindowResponse::Deny
+                })
+                .build()?;
+            // closing the window keeps OneLifeStack in the tray; Quit there ends it
+            let w = window.clone();
+            window.on_window_event(move |e| {
+                if let WindowEvent::CloseRequested { api, .. } = e {
+                    api.prevent_close();
+                    let _ = w.hide();
+                }
+            });
+            tray::build(app.handle())?;
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running OneLifeStack");
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    fn conf() -> Value {
+        serde_json::from_str(include_str!("../tauri.conf.json")).unwrap()
+    }
+
+    #[test]
+    fn identity() {
+        let c = conf();
+        assert_eq!(c["identifier"], "com.onelifestack.desktop");
+        assert_eq!(c["productName"], "OneLifeStack");
+    }
+
+    #[test]
+    fn main_window_is_built_in_setup_with_the_brand_background() {
+        let w = &conf()["app"]["windows"][0];
+        assert_eq!(w["label"], "main");
+        assert_eq!(w["create"], false, "setup() builds it, with the /api bridge");
+        assert_eq!(w["dragDropEnabled"], false);
+        assert_eq!(w["backgroundColor"], "#f2f7f1");
+    }
+
+    #[test]
+    fn the_window_may_call_api_fetch_and_nothing_else() {
+        let cap: Value = serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        assert_eq!(cap["windows"], serde_json::json!(["main"]));
+        assert_eq!(cap["permissions"], serde_json::json!(["allow-api-fetch"]));
+        let build = include_str!("../build.rs");
+        assert!(build.contains(r#".commands(&["api_fetch"])"#), "the app manifest declares api_fetch only");
+    }
+
+    #[test]
+    fn start_at_login_starts_hidden_in_the_tray() {
+        assert!(super::starts_hidden(["app.exe", "--minimized"]));
+        assert!(!super::starts_hidden(["app.exe"]));
+        assert!(!super::starts_hidden(["--minimized"]), "argv[0] is the program, not a flag");
+        // the needles are built with concat! so they never match this test's own text
+        for src in [include_str!("lib.rs"), include_str!("tray.rs"), include_str!("bridge.rs"), include_str!("nav.rs")] {
+            assert!(!src.contains(concat!(".en", "able()")), "start at login stays off");
+        }
+        assert!(include_str!("lib.rs").contains(concat!("LaunchAgent, ", "Some(vec![MINIMIZED])")), "autostart registers with --minimized");
+    }
+
+    #[test]
+    fn content_policy_keeps_the_page_to_itself() {
+        let csp = conf()["app"]["security"]["csp"].as_str().unwrap().to_string();
+        assert!(csp.contains("default-src 'self'"));
+        assert!(csp.contains("connect-src 'self' ipc: http://ipc.localhost"));
+        // sql.js (the device vault) is WebAssembly: 'wasm-unsafe-eval' lets it compile; plain 'unsafe-eval' stays out
+        assert!(csp.contains("script-src 'self' 'wasm-unsafe-eval';"));
+        assert!(!csp.contains("'unsafe-eval'"));
+        assert!(!csp.contains("homelab"), "the server is reached through the bridge, never by the page");
+    }
+
+    #[test]
+    fn installer_is_per_user_nsis() {
+        let b = &conf()["bundle"];
+        assert_eq!(b["targets"], serde_json::json!(["nsis"]));
+        assert_eq!(b["windows"]["nsis"]["installMode"], "currentUser");
+    }
+
+    #[test]
+    fn spa_pin_is_one_full_commit() {
+        let pin = include_str!("../../SPA_COMMIT").trim();
+        assert_eq!(pin.len(), 40);
+        assert!(pin.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    }
+}

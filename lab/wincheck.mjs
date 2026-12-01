@@ -1,0 +1,320 @@
+// Window check on Windows (desktop-pipeline docs/WINDOWS-CHECK.md, run on the Predator itself): starts the built app with
+// a scratch webview profile (never the owner's), drives it over the DevTools protocol and checks the phase 1 journey:
+//   1. the window shows the SPA's Welcome screen, reached through the /api bridge (GET /api/auth/me answers 401 from the server)
+//   2. a second launch exits and leaves one copy running
+//   3. after a restart, Welcome again
+// and on each start: WebAssembly compiles under the CSP (sql.js), a non-UTF-8 body goes through the bridge, an absolute
+// server URL goes through the bridge, and any other origin is refused.
+// The account journey (sign up, vault set-up, recovery words) is lab/accountcheck.mjs.
+// Pictures are the page's own (Page.captureScreenshot): never the screen. They land in lab/shots/.
+//
+// --lab <exe>: also the token's restart check against a local fake server (this script starts it on 127.0.0.1). It
+// needs a build that reads OLS_API_BASE, which only debug builds do (a release build always talks to its own server):
+// `cargo build -p onelifestack-desktop --features custom-protocol` (debug, with the SPA embedded) gives target/debug/onelifestack-desktop.exe.
+// Signs in (POST /api/auth/token), checks the token is in Credential Manager (cmdkey) and an echo of it comes back
+// redacted, quits, starts again, and GET /api/auth/me with the page's stand-in answers 200 (the fake server only
+// accepts the real token). Then stop syncing deletes the credential. The fake server's credential
+// (com.onelifestack.desktop/http://127.0.0.1:<port>) is deleted at the end whatever happens; the owner's real one
+// (the homelab origin) is never touched: nothing here signs out against it.
+// Usage: node lab/wincheck.mjs [path\to\OneLifeStack.exe] [--lab path\to\debug.exe]
+//        (default target/release/onelifestack-desktop.exe)
+import { spawn, execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { createServer } from "node:http";
+import { mkdirSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { join, resolve } from "node:path";
+
+const root = resolve(import.meta.dirname, "..");
+const args = process.argv.slice(2);
+const labAt = args.indexOf("--lab");
+const labExe = labAt >= 0 ? resolve(args[labAt + 1] ?? "") : null;
+const positional = args.filter((a, i) => !a.startsWith("--") && (labAt < 0 || i !== labAt + 1));
+const exe = resolve(positional[0] ?? join(root, "target/release/onelifestack-desktop.exe"));
+const port = 9333;
+const scratch = join(root, ".desk/wincheck");
+const shots = join(root, "lab/shots");
+const WELCOME = "Your time, across your devices.";
+const results = [];
+const consoleLines = [];
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function record(name, ok, detail = "") {
+  results.push({ name, ok, detail });
+  const d = detail.length > 240 ? `${detail.slice(0, 240)}...` : detail;
+  console.log(`${ok ? "PASS" : "FAIL"} ${name}${d ? ` - ${d}` : ""}`);
+}
+
+function launch(path = exe, extra = {}) {
+  const env = {
+    ...process.env,
+    ...extra,
+    WEBVIEW2_USER_DATA_FOLDER: join(scratch, "webview"),
+    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`,
+  };
+  return spawn(path, [], { env, stdio: "ignore" });
+}
+
+async function pageTarget(timeoutMs = 60000) {
+  const end = Date.now() + timeoutMs;
+  while (Date.now() < end) {
+    try {
+      const list = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+      const t = list.find((x) => x.type === "page" && /^https?:\/\/tauri\.localhost/.test(x.url));
+      if (t) return t;
+    } catch {}
+    await sleep(500);
+  }
+  throw new Error("no page on the debugging port");
+}
+
+async function connect(wsUrl) {
+  const ws = new WebSocket(wsUrl);
+  await new Promise((ok, bad) => { ws.onopen = ok; ws.onerror = bad; });
+  let id = 0;
+  const waiting = new Map();
+  ws.onmessage = (m) => {
+    const msg = JSON.parse(m.data);
+    if (msg.id && waiting.has(msg.id)) { waiting.get(msg.id)(msg); waiting.delete(msg.id); }
+    else if (msg.method === "Runtime.consoleAPICalled") consoleLines.push(`${msg.params.type}: ${msg.params.args.map((a) => a.value ?? a.description).join(" ")}`);
+    else if (msg.method === "Log.entryAdded") consoleLines.push(`${msg.params.entry.level}: ${msg.params.entry.text}`);
+  };
+  const send = (method, params = {}) => new Promise((ok) => { const i = ++id; waiting.set(i, ok); ws.send(JSON.stringify({ id: i, method, params })); });
+  await send("Runtime.enable");
+  await send("Log.enable");
+  return { send, close: () => ws.close() };
+}
+
+async function evaluate(cdp, expression) {
+  const r = await cdp.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+  return r.result?.result?.value;
+}
+
+async function waitWelcome(cdp, timeoutMs = 60000) {
+  const end = Date.now() + timeoutMs;
+  while (Date.now() < end) {
+    const s = await evaluate(cdp, "JSON.stringify({ path: location.pathname, text: document.body ? document.body.innerText : '' })");
+    const v = s ? JSON.parse(s) : null;
+    if (v && v.path === "/welcome" && v.text.includes(WELCOME)) return v;
+    await sleep(500);
+  }
+  const s = await evaluate(cdp, "JSON.stringify({ path: location.pathname, text: document.body ? document.body.innerText.slice(0, 300) : '' })");
+  throw new Error(`no Welcome screen; page: ${s}`);
+}
+
+async function shot(cdp, name) {
+  const r = await cdp.send("Page.captureScreenshot", { format: "png" });
+  const f = join(shots, name);
+  writeFileSync(f, Buffer.from(r.result.data, "base64"));
+  return f;
+}
+
+function stop(child) {
+  return new Promise((ok) => {
+    if (child.exitCode !== null) return ok();
+    child.once("exit", ok);
+    spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore" });
+  });
+}
+
+async function run(label, child) {
+  const t = await pageTarget();
+  const cdp = await connect(t.webSocketDebuggerUrl);
+  try {
+    const v = await waitWelcome(cdp);
+    record(`${label}: Welcome screen`, true, v.path);
+    const me = await evaluate(cdp, "fetch('/api/auth/me').then(r => r.status, e => 'rejected: ' + e)");
+    record(`${label}: /api reaches the server (GET /api/auth/me)`, me === 401, String(me));
+    // a state-changing call the way the SPA makes one (csrf first, then POST): the bridge adds the XSRF header from its
+    // cookie jar, so the server must not refuse it with 403. Logging out with no session changes nothing.
+    const post = await evaluate(cdp, "fetch('/api/auth/csrf').then(() => fetch('/api/auth/logout', { method: 'POST', headers: { Accept: 'application/json' } })).then(r => r.status, e => 'rejected: ' + e)");
+    record(`${label}: POST through the bridge passes CSRF (POST /api/auth/logout)`, typeof post === "number" && post !== 403 && post < 500, String(post));
+    // the device vault is sql.js (WebAssembly): the CSP must let the page compile wasm ('wasm-unsafe-eval')
+    const wasm = await evaluate(cdp, "WebAssembly.compile(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])).then(() => 'compiled', e => 'refused: ' + e.message)");
+    record(`${label}: WebAssembly compiles (the sql.js vault)`, wasm === "compiled", String(wasm));
+    // binary bodies through the bridge: a non-UTF-8 body goes out and the answer comes back as bytes (a 4xx is fine)
+    const bin = await evaluate(cdp, "fetch('/api/auth/me', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: new Uint8Array([255, 0, 128]) }).then(r => r.arrayBuffer().then(b => r.status + ' ' + b.byteLength + 'B'), e => 'rejected: ' + e)");
+    record(`${label}: binary body through the bridge`, typeof bin === "string" && !bin.startsWith("rejected"), String(bin));
+    // a sync-style call: absolute server URL with the page's own bearer; the bridge strips it (no token stored yet: 401)
+    const server = await evaluate(cdp, "fetch('https://homelab.tail38d2ad.ts.net:8445/api/auth/me', { headers: { Authorization: 'Bearer page-supplied' } }).then(r => r.status, e => 'rejected: ' + e)");
+    record(`${label}: absolute server URL goes through the bridge`, server === 401, String(server));
+    const other = await evaluate(cdp, "fetch('https://example.com/api/x').then(r => 'answered ' + r.status, e => 'refused')");
+    record(`${label}: any other origin is refused (CSP)`, other === "refused", String(other));
+    // the navigation guard, with addresses it blocks (so nothing opens on the desktop): the window stays on the app and
+    // window.open makes no window
+    await evaluate(cdp, "location.href = 'http://127.0.0.1:9/away'; 'sent'");
+    await sleep(2000);
+    const stayed = await evaluate(cdp, "location.origin + location.pathname");
+    record(`${label}: navigation away is refused (stays on the app)`, /^https?:\/\/tauri\.localhost\/welcome$/.test(String(stayed)), String(stayed));
+    const popup = await evaluate(cdp, "String(window.open('http://127.0.0.1:9/popup'))");
+    await sleep(1000);
+    const pages = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).filter((x) => x.type === "page").length;
+    record(`${label}: window.open makes no window`, popup === "null" && pages === 1, `open() -> ${popup}, ${pages} page(s)`);
+    // a blob: page in a frame (the SPA's file previews) still loads: the guard is for the window, not its frames
+    const frame = await evaluate(cdp, `new Promise((ok) => {
+      const f = document.createElement("iframe");
+      f.src = URL.createObjectURL(new Blob(["<p>frame ok</p>"], { type: "text/html" }));
+      f.onload = () => { const t = f.contentDocument && f.contentDocument.body ? f.contentDocument.body.innerText : "(no access)"; f.remove(); ok(t); };
+      setTimeout(() => ok("timeout"), 5000);
+      document.body.appendChild(f);
+    })`);
+    record(`${label}: a blob: frame loads`, frame === "frame ok", String(frame));
+    // window.open of a blob: (a vault file, "Open in a new tab") shows in the app's own viewer, not nowhere. An HTML
+    // file gets a sandboxed frame: it loads, but it can't reach this page (no contentDocument from here either).
+    const viewer = await evaluate(cdp, `new Promise((ok) => {
+      const u = URL.createObjectURL(new Blob(["<p>viewer ok</p><script>parent.document.title='escaped'<\\/script>"], { type: "text/html" }));
+      const back = window.open(u, "_blank", "noopener");
+      const v = document.getElementById("ols-file-viewer");
+      const f = v && v.querySelector("iframe");
+      if (!f) return ok("no viewer (open returned " + back + ")");
+      const done = () => {
+        const sealed = f.getAttribute("sandbox") === "" && f.contentDocument === null && document.title !== "escaped";
+        v.querySelector("button").click();
+        ok((sealed ? "sandboxed" : "not sandboxed") + (document.getElementById("ols-file-viewer") ? " (still open)" : ""));
+      };
+      f.onload = done;
+      setTimeout(() => ok("timeout"), 5000);
+    })`);
+    record(`${label}: window.open(blob:) shows the in-app viewer (sandboxed), Close closes it`, viewer === "sandboxed", String(viewer));
+    // HEAD on the pairing poll would mint a token with no body to take it from: the bridge answers 405 itself
+    const head = await evaluate(cdp, "fetch('/api/pair/wincheck', { method: 'HEAD' }).then(r => r.status, e => 'rejected: ' + e)");
+    record(`${label}: HEAD on the pairing poll is refused (405)`, head === 405, String(head));
+    const title = await evaluate(cdp, "document.title");
+    record(`${label}: page title`, typeof title === "string" && title.length > 0, title);
+    record(`${label}: picture`, true, await shot(cdp, `${label}-welcome.png`));
+  } finally {
+    cdp.close();
+  }
+  return child;
+}
+
+if (!existsSync(exe)) { console.error(`no app at ${exe}: build it first`); process.exit(2); }
+rmSync(scratch, { recursive: true, force: true });
+mkdirSync(scratch, { recursive: true });
+mkdirSync(shots, { recursive: true });
+
+let first;
+try {
+  first = launch();
+  await run("start", first);
+
+  // a second launch hands over to the running copy and exits
+  const second = launch();
+  const exited = await Promise.race([new Promise((ok) => second.once("exit", () => ok(true))), sleep(15000).then(() => false)]);
+  record("second launch exits (one copy)", exited);
+  if (!exited) await stop(second);
+  record("first copy still running", first.exitCode === null);
+
+  await stop(first);
+  await sleep(2000); // let msedgewebview2 let go of the profile
+  first = launch();
+  await run("restart", first);
+} catch (e) {
+  record("journey", false, e.message);
+} finally {
+  if (first) await stop(first);
+  await sleep(2000);
+  rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 1000 });
+}
+
+// ---- the token across a restart, against a local fake server (--lab) ----
+function fakeServer() {
+  const b64u = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
+  const sig = randomBytes(24).toString("base64url");
+  const jwt = `${b64u({ alg: "HS256" })}.${b64u({ sid: "wincheck" })}.${sig}`;
+  const seen = [];
+  const server = createServer((req, res) => {
+    const auth = req.headers.authorization ?? "";
+    seen.push(`${req.method} ${req.url} ${auth === `Bearer ${jwt}` ? "real-token" : auth ? "other-bearer" : "no-bearer"}`);
+    req.resume();
+    req.on("end", () => {
+      const json = (status, o) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(o === undefined ? undefined : JSON.stringify(o)); };
+      const path = req.url.split("?")[0];
+      if (req.method === "POST" && path === "/api/auth/token") return json(200, { token: jwt, expiresAt: "2099-01-01T00:00:00Z", user: { id: "u" } });
+      if (req.method === "GET" && path === "/api/auth/me") return auth === `Bearer ${jwt}` ? json(200, { id: "u", email: "wincheck@example.invalid" }) : json(401, { code: "unauthorized" });
+      // echoes what it was sent: the bridge must not let the token through
+      if (path === "/api/other") return json(200, { youSent: auth, signatureAlone: auth.split(".")[2] ?? "" });
+      if (req.method === "DELETE" && path === "/api/auth/session") return json(204);
+      return json(404, { code: "not_found" });
+    });
+  });
+  return new Promise((ok) => server.listen(0, "127.0.0.1", () => ok({ server, origin: `http://127.0.0.1:${server.address().port}`, jwt, sig, seen })));
+}
+
+// Credential Manager through cmdkey: whether a generic credential with this target exists (never its secret)
+function credentialThere(target) {
+  try {
+    // the header line names the target even when nothing is stored ("* NONE *"); an entry has "Target: ...target=<name>"
+    return execFileSync("cmdkey", [`/list:${target}`], { encoding: "utf8" }).includes(`target=${target}`);
+  } catch {
+    return false;
+  }
+}
+function deleteCredential(target) {
+  try {
+    execFileSync("cmdkey", [`/delete:${target}`], { stdio: "ignore" });
+  } catch {}
+}
+
+async function labPage() {
+  const cdp = await connect((await pageTarget()).webSocketDebuggerUrl);
+  // the SPA starts up on its own; give it a moment so its own calls don't race the checks
+  await sleep(3000);
+  return cdp;
+}
+
+if (labExe) {
+  if (!existsSync(labExe)) {
+    record("lab build", false, `no app at ${labExe}: cargo build -p onelifestack-desktop --features custom-protocol`);
+  } else {
+    const fake = await fakeServer();
+    const target = `com.onelifestack.desktop/${fake.origin}`;
+    const env = { OLS_API_BASE: fake.origin };
+    deleteCredential(target);
+    let app;
+    try {
+      rmSync(scratch, { recursive: true, force: true });
+      mkdirSync(scratch, { recursive: true });
+      app = launch(labExe, env);
+      let cdp = await labPage();
+      const signIn = await evaluate(cdp, "fetch('/api/auth/token', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).then(r => r.text())");
+      const standIn = (() => { try { return JSON.parse(signIn).token; } catch { return null; } })();
+      record("lab: sign in gives the page a stand-in, not the token", typeof standIn === "string" && !signIn.includes(fake.sig), standIn ?? String(signIn));
+      record("lab: the token is in Credential Manager", credentialThere(target), target);
+      const bearer = JSON.stringify(`Bearer ${standIn}`);
+      const me = await evaluate(cdp, `fetch('/api/auth/me', { headers: { Authorization: ${bearer} } }).then(r => r.status)`);
+      record("lab: /api/auth/me with the stand-in (200)", me === 200, String(me));
+      const echo = await evaluate(cdp, `fetch('/api/other', { headers: { Authorization: ${bearer} } }).then(r => r.text())`);
+      record("lab: an answer that echoes the token is redacted", typeof echo === "string" && !echo.includes(fake.sig) && echo.includes("held-by-the-app"), String(echo));
+      cdp.close();
+
+      // Quit and start again: the token comes back from Credential Manager
+      await stop(app);
+      await sleep(2000);
+      app = launch(labExe, env);
+      cdp = await labPage();
+      const after = await evaluate(cdp, `fetch('/api/auth/me', { headers: { Authorization: ${bearer} } }).then(r => r.status)`);
+      record("lab: after a restart, /api/auth/me through the bridge (200)", after === 200, String(after));
+      record("lab: after a restart, the server saw the real token", fake.seen.filter((l) => l.startsWith("GET /api/auth/me ")).at(-1)?.endsWith("real-token") === true, fake.seen.slice(-3).join(" | "));
+
+      // stop syncing: the credential is deleted
+      const out = await evaluate(cdp, `fetch('/api/auth/session', { method: 'DELETE', headers: { Authorization: ${bearer} } }).then(r => r.status)`);
+      record("lab: stop syncing deletes the credential", out === 204 && !credentialThere(target), `${out}, credential ${credentialThere(target) ? "still there" : "gone"}`);
+      cdp.close();
+    } catch (e) {
+      record("lab journey", false, e.message);
+    } finally {
+      if (app) await stop(app);
+      deleteCredential(target);
+      fake.server.close();
+      await sleep(2000);
+      rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 1000 });
+    }
+  }
+}
+
+// the refusal of https://example.com is the check above doing its job, not a problem
+const problems = consoleLines.filter((l) => (/^(error|warning)/i.test(l) || /Content Security Policy/i.test(l)) && !l.includes("https://example.com/api/x"));
+if (problems.length) console.log(`console (${problems.length}):\n  ${problems.slice(0, 20).join("\n  ")}`);
+const failed = results.filter((r) => !r.ok).length;
+console.log(`${failed ? "FAIL" : "PASS"} window check: ${results.length - failed}/${results.length}`);
+process.exit(failed ? 1 : 0);
