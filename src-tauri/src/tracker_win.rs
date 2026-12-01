@@ -58,16 +58,17 @@ fn version_strings(path: &str) -> (Option<String>, Option<String>) {
         let ok = unsafe { VerQueryValueW(buf.as_ptr().cast(), k.as_ptr(), &mut out, &mut len) };
         (ok != 0 && !out.is_null() && len > 0).then_some((out as *const u8, len))
     };
-    let lang = query("\\VarFileInfo\\Translation").map(|(ptr, _)| {
-        // SAFETY: the translation entry is at least two u16 values (language, code page) inside `buf`.
-        let (l, c) = unsafe { (*(ptr as *const u16), *(ptr as *const u16).add(1)) };
+    let lang = query("\\VarFileInfo\\Translation").filter(|(_, len)| *len >= 4).map(|(ptr, _)| {
+        // SAFETY: the entry is at least 4 bytes (checked) inside `buf`: two u16 values (language, code page), read
+        // unaligned because `buf` is a byte buffer.
+        let (l, c) = unsafe { ((ptr as *const u16).read_unaligned(), (ptr as *const u16).add(1).read_unaligned()) };
         format!("{l:04x}{c:04x}")
     });
     let read = |name: &str| -> Option<String> {
         for code in lang.iter().map(String::as_str).chain(["040904b0", "040904e4"]) {
             if let Some((ptr, len)) = query(&format!("\\StringFileInfo\\{code}\\{name}")) {
-                // SAFETY: a string value is `len` UTF-16 units inside `buf` (with its NUL).
-                let units = unsafe { std::slice::from_raw_parts(ptr as *const u16, len as usize) };
+                // SAFETY: a string value is `len` UTF-16 units inside `buf` (with its NUL); read one by one, unaligned.
+                let units: Vec<u16> = (0..len as usize).map(|i| unsafe { (ptr as *const u16).add(i).read_unaligned() }).collect();
                 let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
                 let s = String::from_utf16_lossy(&units[..end]);
                 if !s.trim().is_empty() {
