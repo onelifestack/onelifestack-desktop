@@ -599,13 +599,22 @@ mod tests {
     #[test]
     fn batch_ids_never_repeat_across_runs() {
         // review: ids that start at 1 every run could match an ack the page kept from the run before
-        let a = Outbox::starting_at(DAY0);
-        let b = Outbox::starting_at(DAY0 + 1);
-        let mut a = a;
-        a.add(Session { app_id: "x".into(), start: DAY0, end: DAY0 + 10_000 });
-        let first = a.take(None);
-        assert!(first.id > DAY0 as u64, "ids start from the clock");
-        assert!(b.next_id > DAY0 as u64);
+        // a run hands out a few batches; a later run (started later on the clock) never hands out one of their ids
+        let mut earlier = Outbox::starting_at(DAY0);
+        let mut ids = Vec::new();
+        for i in 0..3 {
+            earlier.add(Session { app_id: "x".into(), start: DAY0 + i * 10_000, end: DAY0 + i * 10_000 + 5_000 });
+            let b = earlier.take(ids.last().copied());
+            ids.push(b.id);
+        }
+        let mut later = Outbox::starting_at(DAY0 + 60_000);
+        later.add(Session { app_id: "x".into(), start: DAY0 + 60_000, end: DAY0 + 65_000 });
+        let first = later.take(None);
+        assert!(!ids.contains(&first.id), "{} repeats {ids:?}", first.id);
+        // and with the old ids (1, 2, 3 each run) it would have
+        let mut old = Outbox::default();
+        old.add(Session { app_id: "x".into(), start: DAY0, end: DAY0 + 5_000 });
+        assert_eq!(old.take(None).id, 1);
     }
 
     #[test]

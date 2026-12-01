@@ -582,8 +582,9 @@ impl Bridge {
         if started.is_some_and(|s| self.pairing_ends.load(Ordering::SeqCst) != s) {
             let promoted = sent.is_some_and(|s| self.device.get().as_deref() == Some(s));
             if promoted && self.sign_outs.load(Ordering::SeqCst) == sign_outs {
-                self.device.set(Some(token));
-                return true;
+                self.device.set(Some(token.clone()));
+                // Credential Manager may refuse it: then not kept, and its session gets ended
+                return self.device.get() == Some(token);
             }
             return false;
         }
@@ -682,7 +683,7 @@ impl Bridge {
                 }
                 // not kept (a sign-out came first, or Credential Manager refused it): nobody holds the token now, so its
                 // session ends, and the page's trade fails as a spent token's would
-                if self.pairing.get().as_deref() != Some(t.as_str()) {
+                if self.pairing.get().is_none() {
                     self.end_late_session(&t).await;
                     return Ok(ApiResponse { status: 401, headers: vec![], body: String::new() });
                 }
@@ -733,7 +734,13 @@ impl Bridge {
             Err(_) => true,
         };
         if signing_out_on_token && logged_out {
+            let held = self.device.get();
             self.forget(Slot::Device);
+            // a token stored meanwhile (a refresh that came back during the logout) is not the one logged out: its
+            // session is ended too, or nobody would hold it
+            if let Some(h) = held.filter(|h| Some(h) != sent.as_ref()) {
+                self.end_session_later(h);
+            }
         }
         if signing_out_account && logged_out {
             let t = self.device.get();
@@ -1665,6 +1672,29 @@ mod tests {
         assert!(lines[0].starts_with("POST /api/auth/logout "), "{lines:?}");
         assert_eq!(lines[1], "CREDENTIAL DELETED", "{lines:?}");
         assert_eq!(disk.get(), None);
+    }
+
+    #[test]
+    fn a_token_stored_during_a_token_logout_has_its_session_ended() {
+        // re-review: the logout on this computer's token (T1) is in flight; a refresh that started earlier comes back
+        // and stores T2; the logout then succeeds. T2 goes too, and its session is ended (nobody holds it).
+        let (f, open) = gated_fake(vec![("POST /api/auth/logout", 204, vec![]), ("DELETE /api/auth/session", 204, vec![])], "POST /api/auth/logout");
+        let store = MemoryTokenStore::default();
+        store.set(Some("device-secret-T1".into()));
+        let b = Bridge::with_store(f.base.clone(), Box::new(store));
+        std::thread::scope(|s| {
+            let out = s.spawn(|| run(b.send(req("POST", "/api/auth/logout", &[], None))));
+            wait_for(&f, 1);
+            assert!(b.keep_device_token("device-secret-T2".into(), b.sign_outs.load(Ordering::SeqCst)));
+            open.send(()).unwrap();
+            assert_eq!(out.join().unwrap().unwrap().status, 204);
+        });
+        assert_eq!(b.device.get(), None);
+        wait_for(&f, 2);
+        let seen = f.seen.lock().unwrap();
+        assert_eq!(header_of(&seen[0], "authorization").as_deref(), Some("Bearer device-secret-T1"));
+        assert!(request_line(&seen[1]).starts_with("DELETE /api/auth/session "), "{}", request_line(&seen[1]));
+        assert_eq!(header_of(&seen[1], "authorization").as_deref(), Some("Bearer device-secret-T2"));
     }
 
     /// A device slot whose vault refuses every write (it stays empty).

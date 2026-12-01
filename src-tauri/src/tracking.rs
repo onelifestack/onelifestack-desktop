@@ -134,6 +134,46 @@ pub fn tracker_settings(state: tauri::State<'_, Tracking>, ignored: Option<Vec<S
     Ok(state.view(now))
 }
 
+/// Debug builds only (the window check's lab part, like `OLS_API_BASE`): `OLS_TRACKER_SCRIPT=a.exe,b.exe` plays those
+/// apps in front, two samples each in turn, with input at every sample, so a headless run records real sessions.
+/// A release build never reads it.
+pub struct Scripted {
+    apps: Vec<String>,
+    n: usize,
+}
+
+impl Scripted {
+    pub fn from_env() -> Option<Self> {
+        #[cfg(debug_assertions)]
+        {
+            let s = std::env::var("OLS_TRACKER_SCRIPT").ok()?;
+            let apps: Vec<String> = s.split(',').map(|a| a.trim().to_ascii_lowercase()).filter(|a| !a.is_empty()).collect();
+            (!apps.is_empty()).then_some(Self { apps, n: 0 })
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            None
+        }
+    }
+}
+
+impl crate::tracker::Os for Scripted {
+    fn now_ms(&self) -> i64 {
+        now_and_offset().0
+    }
+    fn foreground(&mut self) -> Option<crate::tracker::App> {
+        let id = &self.apps[(self.n / 2) % self.apps.len()];
+        self.n += 1;
+        Some(crate::tracker::App::new(id, &format!("{} (scripted)", id.trim_end_matches(".exe"))))
+    }
+    fn idle_ms(&self) -> u64 {
+        0
+    }
+    fn local_offset_ms(&self, _at: i64) -> i64 {
+        now_and_offset().1
+    }
+}
+
 /// Every 5 s: a sample, the tray's line, and a nudge to the page when records wait (at most once a minute).
 #[cfg(windows)]
 pub fn run_loop(app: tauri::AppHandle) {
@@ -145,7 +185,10 @@ pub fn run_loop(app: tauri::AppHandle) {
     std::thread::Builder::new()
         .name("tracker".into())
         .spawn(move || {
-            let mut os = crate::tracker_win::Windows::default();
+            let mut os: Box<dyn Os> = match Scripted::from_env() {
+                Some(s) => Box::new(s),
+                None => Box::new(crate::tracker_win::Windows::default()),
+            };
             let mut nudged: Option<Instant> = None;
             loop {
                 let now = os.now_ms();
@@ -212,6 +255,23 @@ mod tests {
         let list = IgnoredApps::new(Box::new(FakeVault::default()), ignored_target());
         let many: Vec<String> = (0..200).map(|i| format!("some-long-program-name-{i}.exe")).collect();
         assert!(list.save(&many).is_err());
+    }
+
+    #[test]
+    fn the_scripted_source_plays_each_app_for_two_samples_and_only_in_debug_builds() {
+        use crate::tracker::Os;
+        std::env::set_var("OLS_TRACKER_SCRIPT", "Lab-One.exe, lab-two.exe");
+        let s = Scripted::from_env();
+        std::env::remove_var("OLS_TRACKER_SCRIPT");
+        if !cfg!(debug_assertions) {
+            assert!(s.is_none());
+            return;
+        }
+        let mut s = s.unwrap();
+        let ids: Vec<String> = (0..6).map(|_| s.foreground().unwrap().id).collect();
+        assert_eq!(ids, ["lab-one.exe", "lab-one.exe", "lab-two.exe", "lab-two.exe", "lab-one.exe", "lab-one.exe"]);
+        assert_eq!(s.idle_ms(), 0);
+        assert!(include_str!("tracking.rs").contains("#[cfg(not(debug_assertions))]"), "release builds never read it");
     }
 
     #[test]

@@ -335,7 +335,9 @@ if (labExe) {
   } else {
     const fake = await fakeServer();
     const target = `com.onelifestack.desktop/${fake.origin}`;
-    const env = { OLS_API_BASE: fake.origin };
+    // the debug build plays these two apps in front (two 5 s samples each, with input), so the tracker records real
+    // sessions in a headless run (OLS_TRACKER_SCRIPT, debug builds only)
+    const env = { OLS_API_BASE: fake.origin, OLS_TRACKER_SCRIPT: "lab-one.exe,lab-two.exe" };
     deleteCredential(target);
     let app;
     try {
@@ -367,23 +369,34 @@ if (labExe) {
       const out = await evaluate(cdp, `fetch('/api/auth/session', { method: 'DELETE', headers: { Authorization: ${bearer} } }).then(r => r.status)`);
       record("lab: stop syncing deletes the credential", out === 204 && !credentialThere(target), `${out}, credential ${credentialThere(target) ? "still there" : "gone"}`);
 
-      // the tracker's delivery (phase 3): the page pulls what was recorded (tracker_take). The window is put in front
-      // first; with no keyboard or mouse input in the last 2 minutes nothing is recorded, which the check says rather
-      // than fails on (it is the idle rule working). Names are exe file names, never titles.
-      await evaluate(cdp, "window.focus(); 'ok'");
-      await sleep(16000);
+      // the tracker's delivery (phase 3): the page pulls what was recorded (tracker_take). Scripted apps: lab-one for
+      // two samples, lab-two for two, ...; after 25 s both have a closed session (a session is recorded when it ends
+      // or its hour turns)
+      await sleep(25000);
       const took = await evaluate(cdp, `window.__TAURI_INTERNALS__.invoke('tracker_take', {}).then((b) => JSON.stringify(b), (e) => 'refused: ' + e)`);
       let batch = null;
       try { batch = JSON.parse(took); } catch {}
-      const shaped = batch && Number.isInteger(batch.id) && Array.isArray(batch.hours) && Array.isArray(batch.sessions) && Array.isArray(batch.apps)
-        && batch.hours.every((h) => typeof h.appId === "string" && Number.isInteger(h.hourStart) && h.hourStart % 3600000 === 0 && Number.isInteger(h.seconds))
-        && batch.sessions.every((s) => s.end > s.start) && batch.apps.every((a) => /\.exe$|^unknown$/.test(a.appId));
-      record("lab: tracker_take hands the page a batch in the contract's shape", !!shaped,
-        batch ? `${batch.hours.length} hour(s), ${batch.sessions.length} session(s), apps: ${batch.apps.map((a) => a.appId).join(", ") || "none yet (no recent input, or under 5 s)"}` : String(took));
-      const acked = await evaluate(cdp, `window.__TAURI_INTERNALS__.invoke('tracker_take', { ack: ${batch ? batch.id : 0} }).then((b) => b.sessions.length, (e) => 'refused: ' + e)`);
-      record("lab: an acked batch doesn't come again", typeof acked === "number", String(acked));
+      const ids = batch ? batch.apps.map((a) => a.appId).sort().join(",") : "";
+      const shaped = batch && Number.isInteger(batch.id) && batch.hours.length >= 1 && batch.sessions.length >= 2 && ids === "lab-one.exe,lab-two.exe"
+        && batch.hours.every((h) => ["lab-one.exe", "lab-two.exe"].includes(h.appId) && Number.isInteger(h.hourStart) && h.hourStart % 3600000 === 0 && Number.isInteger(h.seconds) && h.seconds > 0)
+        && batch.sessions.every((s) => s.end - s.start >= 5000 && Object.keys(s).sort().join() === "appId,end,start");
+      record("lab: tracker_take delivers recorded hours, sessions and apps in the contract's shape", !!shaped,
+        batch ? `${batch.hours.map((h) => `${h.appId} ${h.seconds}s`).join(", ")}; ${batch.sessions.length} session(s); apps ${ids}` : String(took));
+      const again = await evaluate(cdp, `window.__TAURI_INTERNALS__.invoke('tracker_take', {}).then((b) => b.id, (e) => 'refused: ' + e)`);
+      record("lab: an unacked batch comes again with the same id", batch && again === batch.id, `${again} vs ${batch && batch.id}`);
+      const next = await evaluate(cdp, `window.__TAURI_INTERNALS__.invoke('tracker_take', { ack: ${batch ? batch.id : 0} }).then((b) => JSON.stringify({ id: b.id, s: b.sessions.map((x) => x.start) }), (e) => 'refused: ' + e)`);
+      const nextB = (() => { try { return JSON.parse(next); } catch { return null; } })();
+      record("lab: once acked, the next batch is new", !!nextB && nextB.id !== batch?.id && !nextB.s.some((s) => batch?.sessions.some((x) => x.start === s)), String(next));
       const settings = await evaluate(cdp, "window.__TAURI_INTERNALS__.invoke('tracker_settings', {}).then((v) => JSON.stringify(v), (e) => 'refused: ' + e)");
-      record("lab: tracker_settings answers with the notice and the apps seen", typeof settings === "string" && settings.includes("never records window titles"), String(settings).slice(0, 200));
+      record("lab: tracker_settings answers with the notice and the apps seen", typeof settings === "string" && settings.includes("never records window titles") && settings.includes("lab-two.exe"), String(settings).slice(0, 200));
+      // the "Apps to ignore" panel the tray opens (drawn by bridge.js): looked at, then closed without saving (Save would
+      // write the ignore list, which is one per Windows user, not per server)
+      await evaluate(cdp, "window.dispatchEvent(new Event('ols-ignore-apps')); 'ok'");
+      await sleep(1500);
+      const panel = await evaluate(cdp, "(document.getElementById('ols-ignore-apps') || {}).innerText || 'no panel'");
+      record("lab: the Apps to ignore panel shows the notice and the apps seen", typeof panel === "string" && panel.includes("never records window titles") && panel.includes("lab-one.exe"), String(panel).slice(0, 160));
+      record("lab: picture of the Apps to ignore panel", true, await shot(cdp, "lab-ignore-apps.png"));
+      await evaluate(cdp, "[...document.querySelectorAll('#ols-ignore-apps button')].find((b) => b.textContent === 'Close')?.click(); 'ok'");
 
       // QR pairing the way the pinned SPA's PairPage.join makes its calls (follow-up 2): the poll hands over a token,
       // tradeTokenForSession sends its stand-in, then account calls go without a bearer (the "cookie session"). The
