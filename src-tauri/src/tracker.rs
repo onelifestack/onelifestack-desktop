@@ -918,13 +918,20 @@ mod tests {
     #[test]
     fn the_tracker_never_reads_window_titles_screens_or_keys() {
         // the needles are built with concat! so they never match this test's own text
-        // (PR #8 follow-up 11: the run-time loop too, and a title asked for by message through SendMessage)
-        for (file, src) in [
-            ("tracker.rs", include_str!("tracker.rs")),
-            ("tracker_win.rs", include_str!("tracker_win.rs")),
-            ("tracking.rs", include_str!("tracking.rs")),
-            ("lib.rs", include_str!("lib.rs")),
-        ] {
+        // (PR #8 follow-up 11: the run-time loop too, and a title asked for by message through SendMessage; PR #10
+        // follow-up 7: every file in src/, so a new one is covered the day it is added)
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let files: Vec<(String, String)> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.is_file())
+            .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read_to_string(&p).unwrap()))
+            .collect();
+        let names: Vec<&str> = files.iter().map(|(f, _)| f.as_str()).collect();
+        for f in ["tracker.rs", "tracker_win.rs", "tracking.rs", "lib.rs", "endsession.rs", "presence.rs", "bridge.js", "desktop.js"] {
+            assert!(names.contains(&f), "{f} not scanned");
+        }
+        for (file, src) in &files {
             for needle in [
                 concat!("GetWindow", "Text"),
                 concat!("GetWindow", "TextLength"),
