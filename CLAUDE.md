@@ -15,8 +15,8 @@ Worked with the `desktop-pipeline` skill, but in the OneLifeStack look: this app
   `OLS_API_BASE` in debug builds only). Only `/api/` paths, only that origin; never widen `connect-src`. Cookies stay in
   the native jar, the XSRF header and the bearer token (`TokenStore`, in memory until phase 2's Credential Manager)
   are added natively; a page-supplied `Authorization` is always dropped. Bodies are base64 both ways.
-- `src-tauri/src/nav.rs`: the window loads only the app's origin; other http(s) pages and new windows open in the
-  system browser (opener plugin, from Rust); other schemes go nowhere.
+- `src-tauri/src/nav.rs`: the window loads only the app's origin; public http(s) pages and new windows open in the
+  system browser (opener plugin, from Rust); this computer, the local network and other schemes go nowhere.
 - Capabilities: the window gets `allow-api-fetch` only (app manifest in `build.rs`); no `core:default`.
 - `src-tauri/src/tray.rs`: Open, Quit. Closing the window hides it to the tray.
 - `tauri-plugin-autostart` is registered with `--minimized` (start hidden in the tray) and never enabled; the window
@@ -27,7 +27,8 @@ Worked with the `desktop-pipeline` skill, but in the OneLifeStack look: this app
 ## Checks
 - `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings` (needs `dist/`: fetch-spa first).
 - Window check on Windows: `lab/wincheck.mjs` (see the file) against a built exe, with one restart;
-  `lab/accountcheck.mjs` signs up a throwaway account and goes past the recovery words (needs a server open to sign-ups).
+  `lab/accountcheck.mjs` signs up a throwaway account and goes past the recovery words (needs a server open to sign-ups;
+  it refuses a server with no owner yet unless `--may-own`).
 - `desk gate --no-build` from desktop-pipeline: the kit, app.json/tokens, commit-email and typecheck/vitest checks don't
   apply (no kit, no own React code, OneLifeStack identity); the rest do (drag and drop, per-user NSIS, one copy, pinned
   actions, read-only token, STATUS/CLAUDE length, no tracked secrets). Its "unsafe-eval" and `core:default` rules do

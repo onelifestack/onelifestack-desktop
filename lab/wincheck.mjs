@@ -132,6 +132,15 @@ async function run(label, child) {
     await sleep(1000);
     const pages = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).filter((x) => x.type === "page").length;
     record(`${label}: window.open makes no window`, popup === "null" && pages === 1, `open() -> ${popup}, ${pages} page(s)`);
+    // a blob: page in a frame (the SPA's file previews) still loads: the guard is for the window, not its frames
+    const frame = await evaluate(cdp, `new Promise((ok) => {
+      const f = document.createElement("iframe");
+      f.src = URL.createObjectURL(new Blob(["<p>frame ok</p>"], { type: "text/html" }));
+      f.onload = () => { const t = f.contentDocument && f.contentDocument.body ? f.contentDocument.body.innerText : "(no access)"; f.remove(); ok(t); };
+      setTimeout(() => ok("timeout"), 5000);
+      document.body.appendChild(f);
+    })`);
+    record(`${label}: a blob: frame loads`, frame === "frame ok", String(frame));
     const title = await evaluate(cdp, "document.title");
     record(`${label}: page title`, typeof title === "string" && title.length > 0, title);
     record(`${label}: picture`, true, await shot(cdp, `${label}-welcome.png`));

@@ -28,7 +28,8 @@ const BRIDGE_JS: &str = include_str!("bridge.js");
 const ORIGIN_SLOT: &str = "__OLS_SERVER_ORIGIN__";
 
 /// Request headers the page may set; everything else (Cookie, Authorization, Host, Origin...) is dropped.
-const PASS_REQUEST: &[&str] = &["accept", "content-type", "x-xsrf-token"];
+/// `X-Pair-Secret` is the page's own one-time pairing secret (the new device's poll needs it).
+const PASS_REQUEST: &[&str] = &["accept", "content-type", "x-xsrf-token", "x-pair-secret"];
 /// Response headers the page sees. Set-Cookie never does.
 const PASS_RESPONSE: &[&str] = &["content-type", "cache-control", "retry-after", "location", "content-disposition"];
 const METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
@@ -715,7 +716,8 @@ mod tests {
     fn pairing_mints_a_token_the_page_never_holds() {
         let f = fake(vec![(200, br#"{"status":"done","sealedRoot":"r","token":"paired-secret"}"#.to_vec()), (204, vec![])]);
         let b = Bridge::new(f.base.clone());
-        let r = run(b.send(req("GET", "/api/pair/p1", &[], None))).unwrap();
+        let r = run(b.send(req("GET", "/api/pair/p1", &[("X-Pair-Secret", "s3")], None))).unwrap();
+        assert_eq!(header_of(&f.seen.lock().unwrap()[0], "x-pair-secret").as_deref(), Some("s3"), "the poll needs its secret");
         let v: serde_json::Value = serde_json::from_slice(&B64.decode(&r.body).unwrap()).unwrap();
         assert_eq!(v["token"], "held-by-the-app");
         assert_eq!(v["sealedRoot"], "r");

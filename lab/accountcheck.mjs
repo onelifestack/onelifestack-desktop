@@ -1,7 +1,8 @@
 // Account check on Windows (review fix 1, the wasm CSP): starts the built app with a scratch webview profile, creates a
 // throwaway account on the configured server in the real window and goes through the device vault's set-up (sql.js,
 // WebAssembly) past the recovery-words check. Pictures of each step land in lab/shots/ (the page's own, never the screen).
-// Usage: node lab/accountcheck.mjs [path\to\OneLifeStack.exe]   (default target/release/onelifestack-desktop.exe)
+// Usage: node lab/accountcheck.mjs [path\to\OneLifeStack.exe] [--may-own]   (default target/release/onelifestack-desktop.exe)
+// It stops at a server that has no owner yet, unless --may-own says the throwaway account may become the owner.
 // The account is desktop-check+<time>@example.com with a fresh random password that is never printed or kept.
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -9,7 +10,7 @@ import { mkdirSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
-const exe = resolve(process.argv[2] ?? join(root, "target/release/onelifestack-desktop.exe"));
+const exe = resolve(process.argv.slice(2).find((a) => !a.startsWith("--")) ?? join(root, "target/release/onelifestack-desktop.exe"));
 const port = 9334;
 const scratch = join(root, ".desk/accountcheck");
 const shots = join(root, "lab/shots");
@@ -137,6 +138,11 @@ try {
   record("Welcome", true, (await page(cdp)).path);
   await click(cdp, "Create account");
   await waitText(cdp, "Password");
+  // a server with no owner yet would make this throwaway account its owner (it happened to the homelab snapshot on
+  // 2026-12-01): stop unless the person running this says so
+  if ((await page(cdp)).text.includes("You'll be the owner of this server") && !process.argv.includes("--may-own")) {
+    throw new Error("this server has no owner yet: the throwaway account would become its owner (pass --may-own to allow)");
+  }
   record("register form", true, `${(await page(cdp)).path} ${await shot(cdp, "account-1-register.png")}`);
   await fill(cdp, "Your name", "Desktop Check");
   await fill(cdp, "Email address", email);

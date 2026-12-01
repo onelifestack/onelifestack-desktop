@@ -3,7 +3,9 @@
 - The homelab snapshot (https://homelab.tail38d2ad.ts.net:8445) had no owner. The account check's sign-up screen said
   "You'll be the owner of this server", so the throwaway `desktop-check+1796096677454@example.com` is now its owner,
   with a random password nobody kept. Sign-up there is now invite-only. Resetting the snapshot's database (or the
-  owner's password) is needed before anyone else can own it.
+  owner's password) is needed before anyone else can own it. The server can reserve owner setup with
+  `OLS_OWNER_EMAIL` (onelifestack-app docs/API.md). `lab/accountcheck.mjs` now stops at an ownerless server unless
+  `--may-own` is passed.
 ## Resume here
 Phase 1 (shell and the SPA) plus the review fixes (issue #3) on `feat/issue-3`, which carries `feat/shell` and replaces
 PR #2. Next: phase 2, sign in and device (plan 5).
@@ -23,7 +25,8 @@ PR #2. Next: phase 2, sign in and device (plan 5).
 ## Checked (on the Predator, 2026-12-01, this branch, final build)
 - `cargo test --workspace`: 42 passed, 0 failed, 0 skipped.
 - `cargo clippy --workspace --all-targets -- -D warnings`: clean (clippy is installed now).
-- `lab/wincheck.mjs` on the release exe: 24/24. Per start: Welcome; `/api/auth/me` 401 through the bridge; csrf +
+- `lab/wincheck.mjs` on the release exe: 26/26 (also: a `blob:` page in an iframe loads, so file previews survive
+  the guard). Per start: Welcome; `/api/auth/me` 401 through the bridge; csrf +
   POST 204; WebAssembly compiles; a non-UTF-8 POST body goes through the bridge; an absolute
   `https://homelab...:8445/api/auth/me` with a page bearer goes through the bridge (401: the page's bearer is dropped,
   no token stored); `https://example.com` refused by the CSP; `location.href = http://127.0.0.1:9/` refused (stays
@@ -37,7 +40,8 @@ PR #2. Next: phase 2, sign in and device (plan 5).
   sign-out forgets the token even when the server can't be reached. Not opening the browser for loopback, private or
   100.64/10 (Tailscale) hosts goes beyond the issue's "every other http(s) URL". A second review found no way left
   for the page to get the token; its hardening was taken too (token answers fail closed, no `//` paths, HEAD on the
-  pairing poll counts, a sign-out during a refresh wins). The local-host check goes by name, not by DNS: a convenience,
+  pairing poll counts, a sign-out during a refresh wins); the second review read through 2442622, the commits after
+  it were not reviewed again. The local-host check goes by name, not by DNS: a convenience,
   not a boundary. Left: no user-gesture
   or rate limit on opening public pages in the browser (WebView2 gives no gesture flag here); abort does not cancel
   the native request; no body size cap.
@@ -62,6 +66,8 @@ PR #2. Next: phase 2, sign in and device (plan 5).
 ## Known limits
 - The token store is in memory: after Quit the stored token is gone, the SPA's copy is dropped by the bridge, so sync
   answers 401 ("signed out") until a sign-in again. Phase 2: Credential Manager.
+- Pairing ("Sign in with another device"): the bridge passes `X-Pair-Secret` and keeps the minted token, but the
+  flow was not run end to end.
 - The bridge patches `fetch` only (not XHR, EventSource, beacons or `/api` links); 30 s timeout.
 - The pinned SPA does not read `VITE_OLS_SHELL` yet; the scripts set it anyway.
 ## Waiting on the owner
