@@ -9,7 +9,8 @@
 //! - a gap between samples over [`GAP_MS`] (the PC slept) or a clock that went back ends it at the last sample;
 //! - sessions split at every UTC hour (`usage_hour` is per UTC hour) and at local midnight (the day it counts for);
 //! - pausing ends the session at once and records nothing until the pause ends;
-//! - a session shorter than [`MIN_SESSION_MS`] in all is dropped (alt-tab noise).
+//! - a session seen by fewer than [`MIN_SAMPLES`] samples, or shorter than [`MIN_SESSION_MS`] in all, is dropped
+//!   (alt-tab noise).
 //!
 //! What it records waits in memory ([`Outbox`]) until the page takes it ([`Tracker::take`]); nothing about usage is
 //! written to a file here. Hour seconds are handed over as amounts to add to what the page's store already holds for
@@ -193,7 +194,13 @@ struct Open {
     recorded_to: i64,
     /// the last sample that saw it in front
     last: i64,
+    /// how many samples saw it in front
+    samples: u32,
 }
+
+/// A session seen by fewer samples than this is alt-tab noise and is dropped, whatever its length by the clock (one
+/// sample, then another app at the next, is 5 s "long").
+pub const MIN_SAMPLES: u32 = 2;
 
 pub struct Tracker {
     open: Option<Open>,
@@ -248,8 +255,8 @@ impl Tracker {
     fn close(&mut self, end: i64, offset: i64) {
         let Some(o) = self.open.take() else { return };
         let end = end.clamp(o.start, o.last);
-        // nothing recorded yet and too short in all: alt-tab noise
-        if o.recorded_to == o.start && end - o.start < MIN_SESSION_MS {
+        // nothing recorded yet and seen by one sample only, or too short in all: alt-tab noise
+        if o.recorded_to == o.start && (o.samples < MIN_SAMPLES || end - o.start < MIN_SESSION_MS) {
             return;
         }
         if end > o.recorded_to {
@@ -324,6 +331,7 @@ impl Tracker {
         match (&mut self.open, front) {
             (Some(o), Some(a)) if o.app.id == a.id => {
                 o.last = s.at;
+                o.samples += 1;
                 // what lies before the last input is settled: record whole pieces up to it, so a long session shows
                 // up hour by hour (an idle stop can only cut it back to the last input)
                 let last_input = s.at - s.idle_ms as i64;
@@ -344,7 +352,7 @@ impl Tracker {
                 }
                 self.close(s.at, offset);
                 if let Some(a) = front {
-                    self.open = Some(Open { app: a.clone(), start: s.at, recorded_to: s.at, last: s.at });
+                    self.open = Some(Open { app: a.clone(), start: s.at, recorded_to: s.at, last: s.at, samples: 1 });
                 }
             }
         }
@@ -542,8 +550,9 @@ mod tests {
 
     #[test]
     fn fast_switching_makes_no_noise_sessions() {
-        // alt-tab every second: each 5 s sample sees whatever is in front; nothing shorter than 5 s is kept, and the
-        // seconds add up to the time sampled
+        // PR #8 follow-up 4 (review focus 2): alt-tab every second, so each 5 s sample sees another app. Every one of
+        // those sessions is seen by a single sample (5 s long by the clock, so a length rule alone keeps them all):
+        // none is kept, and no time is counted for them
         let mut t = Tracker::new();
         let s = DAY0 + 8 * 60 * MIN;
         for i in 0..60 {
@@ -552,8 +561,17 @@ mod tests {
         }
         t.sample(&Sample { at: s + 300 * SEC, app: None, idle_ms: 0 }, IST);
         let b = t.take(None);
-        assert!(b.sessions.iter().all(|x| x.end - x.start >= MIN_SESSION_MS));
-        assert_eq!(b.hours.iter().map(|h| h.seconds).sum::<u64>(), 300);
+        assert_eq!(sessions(&b), vec![], "single-sample sessions were kept");
+        assert_eq!(hours(&b), vec![]);
+        // an app seen by two samples in a row is a session (10 s here: in front at both, gone at the third)
+        let mut t = Tracker::new();
+        t.sample(&Sample { at: s, app: app("a.exe"), idle_ms: 0 }, IST);
+        t.sample(&Sample { at: s + 5 * SEC, app: app("a.exe"), idle_ms: 0 }, IST);
+        t.sample(&Sample { at: s + 10 * SEC, app: app("b.exe"), idle_ms: 0 }, IST);
+        t.sample(&Sample { at: s + 15 * SEC, app: None, idle_ms: 0 }, IST);
+        let b = t.take(None);
+        assert_eq!(sessions(&b), vec![("a.exe".into(), 8 * 60 * MIN, 8 * 60 * MIN + 10 * SEC)]);
+        assert_eq!(hours(&b), vec![("a.exe".into(), 8 * 60 * MIN, 10)]);
         // a blip shorter than 5 s (switched away within one sample, then idle) is dropped
         let mut t = Tracker::new();
         t.sample(&Sample { at: s, app: app("blip.exe"), idle_ms: 0 }, IST);
