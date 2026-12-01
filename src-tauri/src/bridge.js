@@ -67,9 +67,23 @@
 
   // Files from the vault open as blob: URLs (window.open(url, "_blank") or a target=_blank link). The window makes no
   // new windows and the system browser can't read this page's blobs, so they show in the app's own viewer: a frame
-  // over the page with a Close button. Nothing is written to disk. The frame is the same kind the SPA's own previews
-  // use (frame-src blob:), under the page's CSP.
+  // over the page with a Close button. Nothing is written to disk. The frame is sandboxed (no scripts, an origin of its
+  // own), so an HTML or SVG file can't reach this page or the bridge. Only a PDF gets an unsandboxed frame, because the
+  // PDF viewer won't run in a sandbox and a PDF can't script the page that holds it; the type is the Blob's own,
+  // remembered when the page made the URL.
   const VIEWER = "ols-file-viewer";
+  const blobTypes = new Map();
+  const realCreate = URL.createObjectURL.bind(URL);
+  const realRevoke = URL.revokeObjectURL.bind(URL);
+  URL.createObjectURL = function createObjectURL(obj) {
+    const u = realCreate(obj);
+    if (obj instanceof Blob) blobTypes.set(u, obj.type);
+    return u;
+  };
+  URL.revokeObjectURL = function revokeObjectURL(u) {
+    blobTypes.delete(String(u));
+    return realRevoke(u);
+  };
   function isBlob(u) {
     try {
       return new URL(String(u), location.href).protocol === "blob:";
@@ -97,6 +111,7 @@
       background: "#2f6b4a", color: "#fff", border: "0", borderRadius: "999px", padding: "6px 16px", font: "inherit", cursor: "pointer",
     });
     const frame = document.createElement("iframe");
+    if (blobTypes.get(href) !== "application/pdf") frame.setAttribute("sandbox", "");
     frame.src = href;
     frame.title = "File";
     Object.assign(frame.style, { flex: "1", border: "0", width: "100%", background: "#fff" });

@@ -74,9 +74,19 @@ pub fn decide_new_window(url: &Url) -> Nav {
 /// At most one "Open <host> in your browser?" every this long, so a page can't flood the person with prompts.
 pub const PROMPT_EVERY: Duration = Duration::from_secs(2);
 
+/// A prompt that never reported back (a dialog that failed to show) stops counting as showing after this long, so links
+/// don't go dead for the rest of the run.
+pub const PROMPT_STUCK: Duration = Duration::from_secs(60);
+
 /// Whether a new prompt may show: none showing now, and the last one began at least [`PROMPT_EVERY`] ago.
 pub fn may_prompt(last: Option<Instant>, showing: bool, now: Instant) -> bool {
-    !showing && last.is_none_or(|l| now.saturating_duration_since(l) >= PROMPT_EVERY)
+    let Some(l) = last else { return true };
+    let since = now.saturating_duration_since(l);
+    if showing {
+        since >= PROMPT_STUCK
+    } else {
+        since >= PROMPT_EVERY
+    }
 }
 
 /// The words of the confirm: the host only (no path or query, which a page could fill with something misleading).
@@ -166,10 +176,11 @@ mod tests {
     fn one_prompt_at_a_time_and_at_most_one_every_two_seconds() {
         let t0 = Instant::now();
         assert!(may_prompt(None, false, t0));
-        assert!(!may_prompt(None, true, t0), "one already showing");
+        assert!(!may_prompt(Some(t0), true, t0 + Duration::from_secs(5)), "one already showing");
         assert!(!may_prompt(Some(t0), false, t0 + Duration::from_millis(1999)));
         assert!(may_prompt(Some(t0), false, t0 + PROMPT_EVERY));
-        assert!(!may_prompt(Some(t0), true, t0 + Duration::from_secs(60)), "still showing");
+        assert!(!may_prompt(Some(t0), true, t0 + Duration::from_secs(59)), "still showing");
+        assert!(may_prompt(Some(t0), true, t0 + PROMPT_STUCK), "a prompt that never answered stops blocking");
 
         let g = OpenGate::default();
         assert!(g.begin(t0));

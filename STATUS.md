@@ -29,13 +29,22 @@ supersedes it). Next: run the checks below, then the onboarding screens (waiting
   token and ends that session (best-effort `DELETE /api/auth/session`, no cookies; tested). 4. `credentials: "omit"`
   goes to the native side and uses a client with no cookie jar (no XSRF from the jar either; tested). 5. `blob:` opens
   (`window.open`, `target=_blank` links): **the app's own viewer**, a frame over the page with Close (and Esc). Chosen
-  over a temp file because a temp file would put decrypted vault files on disk in plain form. 6. HEAD on
+  over a temp file because a temp file would put decrypted vault files on disk in plain form. The frame is sandboxed
+  (an HTML/SVG file can't reach the page or the bridge); only a Blob typed `application/pdf` gets an unsandboxed frame
+  (the PDF viewer won't run sandboxed). 6. HEAD on
   `/api/pair/{id}` is answered 405 by the bridge without reaching the server (the old test that HEAD carries a token
   changed with the requirement).
 - **Device kind `desktop`:** the pinned SPA sends `kind: "web"` everywhere; the bridge rewrites exactly `"web"` to
   `"desktop"` in `POST /api/devices` and `POST /api/pair` bodies (kind is not part of the 6-digit check). The SPA's own
   local copy (`runtime.ts`) still says web.
 - `Date` now passes to the page (the SPA's re-bind reads the server's clock from it).
+- **Independent review** (diff 3c132e4..4e4595a, by reading; it could not compile either): no compile error found.
+  Taken: a stale pairing stand-in no longer falls back to the sync token (the pairing page's clean-up could have
+  signed sync out); a pairing never replaces a sync token already present; the viewer frame is sandboxed; a 401 is not
+  a sign-out (it no longer throws away a refresh on its way); a pairing refresh racing its sign-out isn't kept; a
+  confirm that never answers stops blocking after 60 s. Left: redaction matches exact bytes (a JSON- or
+  percent-escaped opaque token would pass; JWTs have nothing to escape); a 401 forgets the token without ending its
+  session; the dialog has no parent window; `OkCancelCustom` needs a recent tauri-plugin-dialog 2.x.
 ## Not done (and why)
 - **Onboarding for a device added by QR** (name, then start at login + notifications): needs screens in the SPA and the
   canvas's wording, neither of which is in this repo or onelifestack-app's docs. Start at login stays off.

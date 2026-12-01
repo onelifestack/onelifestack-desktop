@@ -135,12 +135,15 @@ fn page_bearer(h: &[(String, String)]) -> Option<String> {
     })
 }
 
-/// Which slot a page bearer asks for: the pairing slot only for exactly its stand-in; anything else (the device's
-/// stand-in, one from before a restart, or a made-up value) gets the device token, as in phase 1.
-pub fn bearer_slot(page: &str, pairing: Option<&str>) -> Slot {
+/// Which slot a page bearer asks for: the pairing slot only for exactly its stand-in; the stand-in of a pairing token
+/// that ended without becoming the device's (spent, signed out, refused) gets nothing, so the pairing page's clean-up
+/// can never end the sync session; anything else (the device's stand-in, one from before a restart, a made-up value)
+/// gets the device token, as in phase 1.
+pub fn bearer_slot(page: &str, pairing: Option<&str>, retired: &[String]) -> Option<Slot> {
     match pairing {
-        Some(p) if page == page_token(p, Slot::Pairing) => Slot::Pairing,
-        _ => Slot::Device,
+        Some(p) if page == page_token(p, Slot::Pairing) => Some(Slot::Pairing),
+        _ if retired.iter().any(|r| r == page) => None,
+        _ => Some(Slot::Device),
     }
 }
 
@@ -402,6 +405,10 @@ pub struct Bridge {
     device: Box<dyn TokenStore>,
     /// pairing's token, until the pairing completes
     pairing: MemoryTokenStore,
+    /// stand-ins of pairing tokens that ended without becoming the device's: they get no token at all
+    retired: Mutex<Vec<String>>,
+    /// bumped whenever the pairing slot ends; a refresh of the pairing token stores only if none happened since
+    pairing_ends: AtomicU64,
     /// every token this run has held (with its stand-in), so no answer can carry one to the page
     seen: Mutex<Vec<(String, String)>>,
     /// bumped by every sign-out of the device slot; a token call stores its token only if none happened since it started
@@ -424,6 +431,8 @@ impl Bridge {
             bare: http_client(None),
             device,
             pairing: MemoryTokenStore::default(),
+            retired: Mutex::new(Vec::new()),
+            pairing_ends: AtomicU64::new(0),
             seen: Mutex::new(seen),
             sign_outs: AtomicU64::new(0),
             signed_out: Mutex::new(()),
@@ -468,8 +477,49 @@ impl Bridge {
                 self.sign_outs.fetch_add(1, Ordering::SeqCst);
                 self.device.set(None);
             }
-            Slot::Pairing => self.pairing.set(None),
+            Slot::Pairing => self.retire_pairing(None),
         }
+    }
+
+    /// Ends the pairing slot without making it the device's (spent, signed out, refused). With `only`, just when that
+    /// is still the token held.
+    fn retire_pairing(&self, only: Option<&str>) {
+        let _g = self.signed_out.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(t) = self.pairing.get() else { return };
+        if only.is_some_and(|o| o != t) {
+            return;
+        }
+        self.pairing_ends.fetch_add(1, Ordering::SeqCst);
+        self.pairing.set(None);
+        let stand_in = page_token(&t, Slot::Pairing);
+        let mut retired = self.retired.lock().unwrap_or_else(|p| p.into_inner());
+        if !retired.contains(&stand_in) {
+            retired.push(stand_in);
+        }
+    }
+
+    /// The server refused `token` (401): signed out elsewhere, unlinked or expired. Forget it if it is still the one
+    /// held. Not a sign-out: a refresh already on its way still stores its new token.
+    fn refused(&self, slot: Slot, token: &str) {
+        match slot {
+            Slot::Device => {
+                let _g = self.signed_out.lock().unwrap_or_else(|p| p.into_inner());
+                if self.device.get().as_deref() == Some(token) {
+                    self.device.set(None);
+                }
+            }
+            Slot::Pairing => self.retire_pairing(Some(token)),
+        }
+    }
+
+    /// Stores a pairing token unless the pairing slot ended after `started` (a refresh racing a sign-out).
+    fn keep_pairing_token(&self, token: String, started: Option<u64>) -> bool {
+        let _g = self.signed_out.lock().unwrap_or_else(|p| p.into_inner());
+        if started.is_some_and(|s| self.pairing_ends.load(Ordering::SeqCst) != s) {
+            return false;
+        }
+        self.pairing.set(Some(token));
+        true
     }
 
     /// Stores a device token unless a sign-out started after `started`; false when it did.
@@ -514,7 +564,11 @@ impl Bridge {
         }
         // the sign-out count before the token: a sign-out between the two then always counts as "after this started"
         let started = self.sign_outs.load(Ordering::SeqCst);
-        let slot = page_bearer(&req.headers).map(|b| bearer_slot(&b, self.pairing.get().as_deref()));
+        let pairing_started = self.pairing_ends.load(Ordering::SeqCst);
+        let slot = page_bearer(&req.headers).and_then(|b| {
+            let retired = self.retired.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            bearer_slot(&b, self.pairing.get().as_deref(), &retired)
+        });
         let sent = slot.and_then(|s| self.store(s).get());
         if let Some(t) = &sent {
             headers.push(("authorization".into(), format!("Bearer {t}")));
@@ -548,24 +602,28 @@ impl Bridge {
                 bytes = page_body;
                 if let Some(t) = token {
                     self.remember(&t, into);
-                    match into {
-                        Slot::Pairing => self.pairing.set(Some(t)),
-                        // a sign-out that started after this call wins over the token it brings back
-                        Slot::Device => {
-                            if !self.keep_device_token(t.clone(), started) {
-                                self.end_late_session(&t).await;
-                            }
-                        }
+                    // a sign-out that started after this call wins over the token it brings back, and the session
+                    // that token stands for is ended
+                    let kept = match into {
+                        // a new pairing (the poll) always counts; a refresh of a pairing token only if its slot lives
+                        Slot::Pairing => self.keep_pairing_token(t.clone(), (call == TokenCall::Refresh).then_some(pairing_started)),
+                        Slot::Device => self.keep_device_token(t.clone(), started),
+                    };
+                    if !kept {
+                        self.end_late_session(&t).await;
                     }
                 }
             }
             if slot == Some(Slot::Pairing) {
                 if spends_token(&method, &path) {
                     // traded for a cookie session: the pairing token is used up
-                    self.pairing.set(None);
-                } else if *method == reqwest::Method::POST && canonical_path(&path) == DEVICES_PATH {
+                    if let Some(t) = &sent {
+                        self.retire_pairing(Some(t));
+                    }
+                } else if *method == reqwest::Method::POST && canonical_path(&path) == DEVICES_PATH && self.device.get().is_none() {
                     // this computer registered as a device on the pairing's sign-in: the pairing is complete and its
-                    // token is now the device's
+                    // token is now the device's. Never over a sync token that is already here: then it stays the
+                    // pairing slot's (its stand-in still finds it).
                     if let Some(t) = sent.clone().filter(|t| self.pairing.get().as_ref() == Some(t)) {
                         self.pairing.set(None);
                         if !self.keep_device_token(t.clone(), started) {
@@ -577,9 +635,7 @@ impl Bridge {
         } else if status == reqwest::StatusCode::UNAUTHORIZED {
             // the token was refused: signed out elsewhere, unlinked or expired. Forget it (unless a newer one came meanwhile).
             if let (Some(s), Some(t)) = (slot, &sent) {
-                if self.store(s).get().as_ref() == Some(t) {
-                    self.forget(s);
-                }
+                self.refused(s, t);
             }
         }
         let (bytes, headers) = redact_values(&bytes, headers, &self.secrets());
@@ -954,9 +1010,11 @@ mod tests {
         assert_eq!(token_call(&M::POST, "/api/auth/token"), Some(TokenCall::SignIn));
         assert_eq!(token_call(&M::POST, "/api/auth/token/refresh"), Some(TokenCall::Refresh));
         assert_eq!(token_call(&M::GET, "/api/pair/x"), Some(TokenCall::PairPoll));
-        assert_eq!(bearer_slot("held-by-the-app-for-pairing", Some("opaque")), Slot::Pairing);
-        assert_eq!(bearer_slot("held-by-the-app", Some("opaque")), Slot::Device);
-        assert_eq!(bearer_slot("held-by-the-app-for-pairing", None), Slot::Device, "no pairing: the device token");
+        assert_eq!(bearer_slot("held-by-the-app-for-pairing", Some("opaque"), &[]), Some(Slot::Pairing));
+        assert_eq!(bearer_slot("held-by-the-app", Some("opaque"), &[]), Some(Slot::Device));
+        assert_eq!(bearer_slot("anything", None, &[]), Some(Slot::Device), "no pairing: the device token");
+        let retired = vec!["a.b.held-by-the-app".to_string()];
+        assert_eq!(bearer_slot("a.b.held-by-the-app", None, &retired), None, "an ended pairing's stand-in gets nothing");
     }
 
     #[test]
@@ -1072,6 +1130,60 @@ mod tests {
         // from now on the page's old stand-in finds the device token
         run(b.send(req("GET", "/api/sync/pull", &[("Authorization", "Bearer held-by-the-app-for-pairing")], None))).unwrap();
         assert_eq!(header_of(&f.seen.lock().unwrap()[2], "authorization").as_deref(), Some("Bearer pairing-secret-77aa"));
+    }
+
+    #[test]
+    fn an_ended_pairings_clean_up_never_signs_sync_out() {
+        // review A: sync has token D; a pairing's trade is refused (401); the pairing page then calls endTokenSession
+        // with the pairing stand-in. That must carry no token at all, and D stays.
+        const PJWT: &str = "eyJhbGciOiJIUzI1NiJ9.eyJzaWQiOiJwYWlyIn0.c2lnbmF0dXJlLXBhaXJpbmctNWU2Zg";
+        let f = fake(vec![
+            (200, br#"{"token":"device-secret-1a2b"}"#.to_vec()),
+            (200, format!(r#"{{"status":"done","sealedRoot":"r","token":"{PJWT}"}}"#).into_bytes()),
+            (401, b"{}".to_vec()),
+            (204, vec![]),
+        ]);
+        let b = Bridge::new(f.base.clone());
+        run(b.send(req("POST", "/api/auth/token", &[], Some(b"{}")))).unwrap();
+        run(b.send(req("GET", "/api/pair/p1", &[("X-Pair-Secret", "s")], None))).unwrap();
+        let stand_in = page_token(PJWT, Slot::Pairing);
+        let bearer = format!("Bearer {stand_in}");
+        run(b.send(req("POST", "/api/auth/token/session", &[("Authorization", bearer.as_str())], None))).unwrap();
+        assert_eq!(b.pairing.get(), None);
+        run(b.send(omitting(req("POST", "/api/auth/logout", &[("Authorization", bearer.as_str())], None)))).unwrap();
+        let seen = f.seen.lock().unwrap();
+        assert_eq!(header_of(&seen[2], "authorization").as_deref(), Some(format!("Bearer {PJWT}").as_str()));
+        assert_eq!(header_of(&seen[3], "authorization"), None, "a stale pairing stand-in got a token");
+        assert_eq!(b.device.get().as_deref(), Some("device-secret-1a2b"));
+    }
+
+    #[test]
+    fn a_pairing_never_replaces_a_sync_token_that_is_already_here() {
+        // review B: with sync's token present, registering on the pairing's sign-in leaves both where they are
+        let f = fake(vec![
+            (200, br#"{"token":"device-secret-3c4d"}"#.to_vec()),
+            (200, br#"{"status":"done","sealedRoot":"r","token":"pairing-secret-5e6f"}"#.to_vec()),
+            (201, b"{}".to_vec()),
+        ]);
+        let b = Bridge::new(f.base.clone());
+        run(b.send(req("POST", "/api/auth/token", &[], Some(b"{}")))).unwrap();
+        run(b.send(req("GET", "/api/pair/p1", &[("X-Pair-Secret", "s")], None))).unwrap();
+        run(b.send(req("POST", "/api/devices", &[("Authorization", "Bearer held-by-the-app-for-pairing")], Some(br#"{"kind":"web"}"#)))).unwrap();
+        assert_eq!(b.device.get().as_deref(), Some("device-secret-3c4d"));
+        assert_eq!(b.pairing.get().as_deref(), Some("pairing-secret-5e6f"));
+    }
+
+    #[test]
+    fn a_401_is_not_a_sign_out() {
+        // review F: a 401 for the old token must not make a refresh on its way throw its new token away
+        let f = fake(vec![(401, b"{}".to_vec())]);
+        let disk = Shared::default();
+        disk.set(Some("rotated-device-token".into()));
+        let b = Bridge::with_store(f.base.clone(), Box::new(disk.clone()));
+        run(b.send(req("GET", "/api/sync/pull", &[("Authorization", "Bearer held-by-the-app")], None))).unwrap();
+        assert_eq!(disk.get(), None);
+        assert_eq!(b.sign_outs.load(Ordering::SeqCst), 0);
+        assert!(b.keep_device_token("new-device-token".into(), 0), "a refresh that started before the 401 still stores");
     }
 
     #[test]

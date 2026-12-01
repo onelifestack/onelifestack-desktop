@@ -158,18 +158,23 @@ async function run(label, child) {
       document.body.appendChild(f);
     })`);
     record(`${label}: a blob: frame loads`, frame === "frame ok", String(frame));
-    // window.open of a blob: (a vault file, "Open in a new tab") shows in the app's own viewer, not nowhere
+    // window.open of a blob: (a vault file, "Open in a new tab") shows in the app's own viewer, not nowhere. An HTML
+    // file gets a sandboxed frame: it loads, but it can't reach this page (no contentDocument from here either).
     const viewer = await evaluate(cdp, `new Promise((ok) => {
-      const u = URL.createObjectURL(new Blob(["<p>viewer ok</p>"], { type: "text/html" }));
+      const u = URL.createObjectURL(new Blob(["<p>viewer ok</p><script>parent.document.title='escaped'<\\/script>"], { type: "text/html" }));
       const back = window.open(u, "_blank", "noopener");
       const v = document.getElementById("ols-file-viewer");
       const f = v && v.querySelector("iframe");
       if (!f) return ok("no viewer (open returned " + back + ")");
-      const read = () => { const t = f.contentDocument && f.contentDocument.body ? f.contentDocument.body.innerText : ""; return t; };
-      const done = () => { const t = read(); v.querySelector("button").click(); ok(t + (document.getElementById("ols-file-viewer") ? " (still open)" : "")); };
-      if (read()) done(); else { f.onload = done; setTimeout(() => ok("timeout"), 5000); }
+      const done = () => {
+        const sealed = f.getAttribute("sandbox") === "" && f.contentDocument === null && document.title !== "escaped";
+        v.querySelector("button").click();
+        ok((sealed ? "sandboxed" : "not sandboxed") + (document.getElementById("ols-file-viewer") ? " (still open)" : ""));
+      };
+      f.onload = done;
+      setTimeout(() => ok("timeout"), 5000);
     })`);
-    record(`${label}: window.open(blob:) shows the in-app viewer, Close closes it`, viewer === "viewer ok", String(viewer));
+    record(`${label}: window.open(blob:) shows the in-app viewer (sandboxed), Close closes it`, viewer === "sandboxed", String(viewer));
     // HEAD on the pairing poll would mint a token with no body to take it from: the bridge answers 405 itself
     const head = await evaluate(cdp, "fetch('/api/pair/wincheck', { method: 'HEAD' }).then(r => r.status, e => 'rejected: ' + e)");
     record(`${label}: HEAD on the pairing poll is refused (405)`, head === 405, String(head));
