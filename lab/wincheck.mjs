@@ -292,6 +292,8 @@ function fakeServer() {
         if (live) tokens.get(bearer).device = true;
         return json(201, { id: "wincheck-device", kind: "desktop" });
       }
+      // the SPA's vault gate lists the account's devices once signed in
+      if (req.method === "GET" && path === "/api/devices") return live || browser ? json(200, []) : json(401, { code: "unauthorized" });
       if (req.method === "GET" && path === "/api/auth/me") return live || browser ? json(200, { id: "u", email: "wincheck@example.invalid" }) : json(401, { code: "unauthorized" });
       // echoes what it was sent: the bridge must not let the token through
       if (path === "/api/other") return json(200, { youSent: auth, signatureAlone: auth.split(".")[2] ?? "" });
@@ -305,8 +307,11 @@ function fakeServer() {
 // Credential Manager through cmdkey: whether a generic credential with this target exists (never its secret)
 function credentialThere(target) {
   try {
-    // the header line names the target even when nothing is stored ("* NONE *"); an entry has "Target: ...target=<name>"
-    return execFileSync("cmdkey", [`/list:${target}`], { encoding: "utf8" }).includes(`target=${target}`);
+    // the whole list (names only, never secrets; it stays in this process): `/list:<filter>` didn't match a generic
+    // credential's name here (it showed as missing while the restart check proved it was stored). An entry reads
+    // "Target: LegacyGeneric:target=<name>"; the line must end with the name, so a longer one doesn't count.
+    const out = execFileSync("cmdkey", ["/list"], { encoding: "utf8" });
+    return out.split(/\r?\n/).some((l) => l.trim().endsWith(`target=${target}`));
   } catch {
     return false;
   }
