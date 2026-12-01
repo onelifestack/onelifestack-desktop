@@ -120,19 +120,20 @@ test("presence: the SPA's own activity goes idle 2 minutes after this computer's
   assert.equal(activity.state().lastInputAt, last);
 });
 
-test("notifications are allowed only once the person allowed them in the SPA, and that is kept", async () => {
+test("the shell has its own permission: a reminder's toast fires though notifications were never allowed in the SPA", async () => {
+  // PR #10 follow-up 7: the SPA's ReminderHost only notifies when Notification.permission is "granted"; on a computer
+  // Windows' own notification settings (Settings > System > Notifications) decide, so the page is told "granted"
   const p = page();
-  assert.equal(p.ctx.Notification.permission, "default");
-  new p.ctx.Notification("Before", { body: "asked" });
-  await sleep(50);
-  assert.equal(p.invoked.length, 0, "a toast before the person allowed notifications");
-  assert.equal(await p.ctx.Notification.requestPermission(), "granted");
   assert.equal(p.ctx.Notification.permission, "granted");
-  assert.equal(page({ stored: Object.fromEntries(p.storage) }).ctx.Notification.permission, "granted", "kept for the next start");
+  assert.equal(await p.ctx.Notification.requestPermission(), "granted");
+  p.body.add(popup("Stretch", "Stand up.", ["Done", "Skip"], []));
+  new p.ctx.Notification("Stretch", { body: "Stand up." });
+  await sleep(100);
+  assert.equal(p.invoked.length, 1, "no toast with notifications never allowed in the SPA");
 });
 
 test("a reminder's toast has the page pop-up's buttons, and its presses press them", async () => {
-  const p = page({ stored: { "ols.desktop.notifications": "granted" } });
+  const p = page();
   const pressed = [];
   // ReminderHost: notify first, the pop-up renders just after
   const n = new p.ctx.Notification("Time for a break", { body: "You've been on screens for 50 min.", tag: "2026-12-01@screen:1" });
@@ -151,7 +152,7 @@ test("a reminder's toast has the page pop-up's buttons, and its presses press th
 
 test("Snooze 10 min and Skip reach the pop-up too, and a reminder with no Done has none on its toast", async () => {
   for (const label of ["Snooze 10 min", "Skip"]) {
-    const p = page({ stored: { "ols.desktop.notifications": "granted" } });
+    const p = page();
     const pressed = [];
     p.body.add(popup("Stretch", "Stand up for a minute.", ["Snooze 10 min", "Skip"], pressed));
     const n = new p.ctx.Notification("Stretch", { body: "Stand up for a minute." });
@@ -163,7 +164,7 @@ test("Snooze 10 min and Skip reach the pop-up too, and a reminder with no Done h
 });
 
 test("a click on the toast itself is the notification's click; an unknown toast is nothing", async () => {
-  const p = page({ stored: { "ols.desktop.notifications": "granted" } });
+  const p = page();
   p.body.add(popup("Stretch", "Stand up.", ["Skip"], []));
   const n = new p.ctx.Notification("Stretch", { body: "Stand up." });
   let clicked = 0;
@@ -176,11 +177,11 @@ test("a click on the toast itself is the notification's click; an unknown toast 
 
 test("toast ids don't repeat across page loads, so an old toast can't press a new reminder", async () => {
   const pressed = [];
-  const first = page({ stored: { "ols.desktop.notifications": "granted" } });
+  const first = page();
   first.body.add(popup("Stretch", "Stand up.", ["Done", "Skip"], []));
   const old = new first.ctx.Notification("Stretch", { body: "Stand up." });
   // the page loads again (a reload): a new reminder, its pop-up
-  const second = page({ stored: { "ols.desktop.notifications": "granted" } });
+  const second = page();
   second.body.add(popup("Water", "Have a glass.", ["Done", "Skip"], pressed));
   const now = new second.ctx.Notification("Water", { body: "Have a glass." });
   assert.notEqual(old.id, now.id);
@@ -192,7 +193,7 @@ test("toast ids don't repeat across page loads, so an old toast can't press a ne
 
 test("a stale toast never answers a new reminder, and a pop-up answered in the window takes its toast away", async () => {
   // PR #10 follow-up 1: the toast presses only the very pop-up it was shown for
-  const p = page({ stored: { "ols.desktop.notifications": "granted" } });
+  const p = page();
   const first = [];
   const second = [];
   const old = popup("Stretch", "Stand up.", ["Done", "Skip"], first);
@@ -217,7 +218,7 @@ test("a stale toast never answers a new reminder, and a pop-up answered in the w
 
 test("a press the page couldn't record shows the toast again; one it recorded doesn't", async () => {
   // PR #10 follow-up 2: the SPA's act() failed (offline): its pop-up stays, so ~1 s after the press the toast is back
-  const p = page({ stored: { "ols.desktop.notifications": "granted" } });
+  const p = page();
   const pressed = [];
   p.body.add(popup("Stretch", "Stand up.", ["Done", "Skip"], pressed));
   const n = new p.ctx.Notification("Stretch", { body: "Stand up." });
@@ -238,7 +239,7 @@ test("a press the page couldn't record shows the toast again; one it recorded do
 });
 
 test("two reminders with the same words: each toast presses its own pop-up", async () => {
-  const p = page({ stored: { "ols.desktop.notifications": "granted" } });
+  const p = page();
   const a = [];
   const b = [];
   p.body.add(popup("Water", "Have a glass.", ["Done"], a));
@@ -254,7 +255,7 @@ test("two reminders with the same words: each toast presses its own pop-up", asy
 });
 
 test("a notification with no reminder pop-up (Focus's timer) is a plain toast", async () => {
-  const p = page({ stored: { "ols.desktop.notifications": "granted" } });
+  const p = page();
   new p.ctx.Notification("Focus is over", { body: "Take five.", tag: "ols-focus" });
   await sleep(2300);
   assert.deepEqual(p.invoked[0].args.toast.buttons, []);

@@ -9,10 +9,12 @@
 // - The vault's idle lock. On a computer it defaults to "never" here (only when no choice was made: Settings keeps
 //   working), because a locked vault stops sync, presence and reminders until someone unlocks it, and the window lives
 //   on in the tray for hours. Windows' own lock screen still guards the computer.
-// - Notifications. `Notification` is replaced: its permission is the person's answer to the SPA's own question
-//   (onboarding, Settings: requestPermission), kept in this page's storage; a notification becomes a Windows toast
-//   (toast.rs). For a reminder, the toast has the buttons of the page's own pop-up, and a press on the toast presses that
-//   same button (window.__olsToastAction), so the SPA records it and syncs it as it would a click in the window.
+// - Notifications. `Notification` is replaced: its permission is the shell's own (always "granted" to the page; Windows'
+//   notification settings for OneLifeStack decide); a notification becomes a Windows toast (toast.rs) with generic
+//   words. For a reminder, the toast has the buttons of the page's own pop-up, and a press on the toast presses that
+//   same button on that very pop-up (window.__olsToastAction), so the SPA records it and syncs it as it would a click
+//   in the window; a press it couldn't record shows the toast again, and a pop-up answered in the window takes its
+//   toast away.
 (() => {
   const invoke = (cmd, args) => {
     const i = window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke;
@@ -33,15 +35,11 @@
   };
 
   // ---- notifications ----
-  const PERMISSION = "ols.desktop.notifications";
   const LABELS = ["Done", "Snooze 10 min", "Skip"];
-  const readPermission = () => {
-    try {
-      return localStorage.getItem(PERMISSION) === "granted" ? "granted" : "default";
-    } catch {
-      return "default";
-    }
-  };
+  // the shell has its own permission (PR #10 follow-up 7): Windows' notification settings for OneLifeStack decide, not
+  // the page's question, so a reminder still reaches the person with the window hidden even if notifications were
+  // never allowed in the SPA (its ReminderHost notifies only when this says "granted")
+  const readPermission = () => "granted";
   const text = (el) => String(el.textContent || "").replace(/\s+/g, " ").trim();
 
   const reminderButtons = (el) => [...el.querySelectorAll("button")].filter((x) => LABELS.includes(text(x)));
@@ -101,13 +99,8 @@
     static get permission() {
       return readPermission();
     }
-    // the SPA asks only when the person pressed its own "Allow notifications": that answer is the person's
+    // the SPA's own "Allow notifications": already allowed here (Windows' settings turn them off)
     static requestPermission(callback) {
-      try {
-        localStorage.setItem(PERMISSION, "granted");
-      } catch {
-        // not kept: asked again next time
-      }
       if (typeof callback === "function") callback("granted");
       return Promise.resolve("granted");
     }
@@ -119,7 +112,6 @@
       this.onclick = null;
       this.onclose = null;
       this.id = ++next;
-      if (readPermission() !== "granted") return;
       const entry = { n: this, el: null };
       shown.set(this.id, entry);
       waitPopup(this)
