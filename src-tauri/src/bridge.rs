@@ -681,10 +681,14 @@ impl Bridge {
 
     /// The jar holds the account's session cookie (`ols_session`) for this server.
     fn has_session_cookie(&self, url: &Url) -> bool {
-        self.jar
-            .cookies(url)
-            .and_then(|h| h.to_str().ok().map(|s| s.split(';').any(|c| c.trim_start().starts_with("ols_session="))))
-            .unwrap_or(false)
+        self.session_cookie(url).is_some()
+    }
+
+    /// The value of the account's session cookie in the jar for this server, if any.
+    fn session_cookie(&self, url: &Url) -> Option<String> {
+        let header = self.jar.cookies(url)?;
+        let s = header.to_str().ok()?;
+        s.split(';').find_map(|c| c.trim_start().strip_prefix("ols_session=").map(str::to_string))
     }
 
     /// A token that arrived after its slot was signed out still stands for a live session on the server: end it (best
@@ -781,7 +785,9 @@ impl Bridge {
             && canonical_path(&path) == LOGOUT_PATH
             && self.has_session_cookie(&url);
         // this computer's sign-in on the call: its token, or (cookies sent) the account's session cookie
-        let ours = (sent.is_some() && slot == Some(Slot::Device)) || (sent.is_none() && !omit && self.has_session_cookie(&url));
+        // the session cookie that goes on this call (PR #10 follow-up 6: its 401 speaks for that one only)
+        let cookie_sent = if sent.is_none() && !omit { self.session_cookie(&url) } else { None };
+        let ours = (sent.is_some() && slot == Some(Slot::Device)) || cookie_sent.is_some();
         let client = if omit { &self.bare } else { &self.client };
         let mut rb = client.request(method.clone(), url);
         for (k, v) in headers {
@@ -875,8 +881,9 @@ impl Bridge {
             };
             // sync refused this computer's sign-in: unlinked, or signed out elsewhere (phase 4, review focus 5). Not when
             // the sign-in it carried was already gone or replaced (a refresh), or a sign-out started meanwhile (the
-            // 401 is that sign-out's doing): its token was still the one held, or its session cookie still in the jar
-            let still_ours = if sent.is_some() { forgot } else { self.has_session_cookie(&self.base) };
+            // 401 is that sign-out's doing): its token was still the one held, or the very session cookie it carried still
+            // the jar's (a sign-in meanwhile put a fresh one there: that session is not the refused one)
+            let still_ours = if sent.is_some() { forgot } else { cookie_sent.is_some() && self.session_cookie(&self.base) == cookie_sent };
             let quiet = self.sign_outs.load(Ordering::SeqCst) == started && self.endings.load(Ordering::SeqCst) == endings_before;
             if ours && still_ours && quiet && is_sync_call(&path) {
                 if let Some(f) = self.revoked.get() {
@@ -2234,6 +2241,26 @@ mod tests {
             });
             assert_eq!(hits.load(Ordering::SeqCst), 0, "a sign-out wiped (cookie: {cookie})");
         }
+    }
+
+    #[test]
+    fn a_late_401_for_a_cookie_already_replaced_wipes_nothing() {
+        // PR #10 follow-up 6: a sync call goes out on session cookie C1; the person signs in again meanwhile (the jar now
+        // holds C2); C1's 401 comes back. It is C1's answer, not C2's: the fresh session stays and nothing is wiped
+        let (f, open) = gated_fake(race_routes(), "GET /api/relay/batches");
+        let b = Bridge::new(f.base.clone());
+        b.jar.add_cookie_str("ols_session=old-C1; Path=/", &f.base);
+        let hits = counting(&b);
+        std::thread::scope(|s| {
+            let out = s.spawn(|| run(b.send(req("GET", "/api/relay/batches", &[], None))));
+            wait_for(&f, 1);
+            b.jar.add_cookie_str("ols_session=fresh-C2; Path=/", &f.base);
+            open.send(()).unwrap();
+            assert_eq!(out.join().unwrap().unwrap().status, 401);
+        });
+        assert_eq!(header_of(&f.seen.lock().unwrap()[0], "cookie").as_deref(), Some("ols_session=old-C1"));
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "a 401 for the old cookie ended the fresh session");
+        assert_eq!(b.session_cookie(&f.base).as_deref(), Some("fresh-C2"));
     }
 
     #[test]
