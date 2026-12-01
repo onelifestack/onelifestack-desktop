@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-tracker-take"
+description = "Enables the tracker_take command without any pre-configured scope."
+commands.allow = ["tracker_take"]
+
+[[permission]]
+identifier = "deny-tracker-take"
+description = "Denies the tracker_take command without any pre-configured scope."
+commands.deny = ["tracker_take"]

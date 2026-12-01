@@ -1,0 +1,218 @@
+//! The tracker at run time: the 5 s loop, the "Apps to ignore" setting, and the two commands the page uses.
+//!
+//! **Delivery to the page.** The pinned SPA has no way yet to take usage from a native side (nothing in it listens for a
+//! Tauri event, and its store writes `usage_hour`/`session` only from sync). So the narrowest thing is offered, and
+//! nothing more: the page *pulls*. While records wait, the window gets a DOM event `olsscreentime` (at most once a
+//! minute); the page calls `tracker_take { ack }` with the id of the batch it stored last, and gets the next batch
+//! (`{id, hours: [{appId, hourStart, seconds}], sessions: [{appId, start, end}], apps: [{appId, name}]}`): it adds
+//! `seconds` to its `usage_hour` row for (its deviceId, appId, hourStart), saves each session (id
+//! `<deviceId>|<appId>|<start>`) and an `app_meta` for a new app (category from its built-in map), then acks. A batch
+//! not acked comes again. Nothing is written to a file: what waits is in memory (bounded) and goes at Quit.
+//!
+//! **Apps to ignore** (exe file names) are kept in Credential Manager like the token (DPAPI, this Windows user;
+//! `com.onelifestack.desktop/settings/ignored-apps`), applied before anything is recorded. The page reads and sets them
+//! with `tracker_settings`; until the SPA's Settings has a place for it, the tray's "Apps to ignore…" shows a small panel
+//! (`bridge.js`).
+use std::sync::Mutex;
+
+use serde::Serialize;
+
+use crate::tokens::{Vault, TARGET_PREFIX};
+use crate::tracker::{AppName, Batch, Tracker, NOTICE};
+
+/// The Credential Manager target of the ignore list.
+pub fn ignored_target() -> String {
+    format!("{TARGET_PREFIX}settings/ignored-apps")
+}
+/// Credential Manager holds at most 2560 bytes per credential: the list must fit.
+pub const MAX_IGNORED_BYTES: usize = 2560;
+
+/// The ignore list, kept in a vault (Credential Manager in the app).
+pub struct IgnoredApps {
+    vault: Box<dyn Vault>,
+    target: String,
+}
+
+impl IgnoredApps {
+    pub fn new(vault: Box<dyn Vault>, target: String) -> Self {
+        Self { vault, target }
+    }
+    pub fn load(&self) -> Vec<String> {
+        match self.vault.read(&self.target) {
+            Ok(Some(s)) => serde_json::from_str(&s).unwrap_or_default(),
+            Ok(None) => Vec::new(),
+            Err(e) => {
+                eprintln!("settings: reading {}: {e}", self.target);
+                Vec::new()
+            }
+        }
+    }
+    /// Stores the list (exe names, lower case, sorted, no duplicates); an empty list deletes the credential.
+    pub fn save(&self, ids: &[String]) -> Result<Vec<String>, String> {
+        let mut v: Vec<String> = ids.iter().map(|i| i.trim().to_ascii_lowercase()).filter(|i| !i.is_empty() && i.len() <= 260).collect();
+        v.sort();
+        v.dedup();
+        if v.is_empty() {
+            self.vault.delete(&self.target)?;
+            return Ok(v);
+        }
+        let json = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+        if json.len() > MAX_IGNORED_BYTES {
+            return Err("That's more apps than can be kept: remove a few first.".into());
+        }
+        self.vault.write(&self.target, &json)?;
+        Ok(v)
+    }
+}
+
+pub struct Tracking {
+    pub tracker: Mutex<Tracker>,
+    pub ignored: IgnoredApps,
+}
+
+impl Tracking {
+    /// Loads the ignore list into a new tracker.
+    pub fn start(ignored: IgnoredApps, now: i64, offset: i64) -> Self {
+        let mut t = Tracker::new();
+        t.set_ignored(&ignored.load(), now, offset);
+        Self { tracker: Mutex::new(t), ignored }
+    }
+    pub fn lock(&self) -> std::sync::MutexGuard<'_, Tracker> {
+        self.tracker.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    pub fn view(&self, now: i64) -> TrackerView {
+        let t = self.lock();
+        TrackerView { ignored: t.ignored(), seen: t.seen(), paused_until: t.paused_until().filter(|u| *u > now), notice: NOTICE }
+    }
+}
+
+/// What the "Apps to ignore" panel shows.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackerView {
+    pub ignored: Vec<String>,
+    /// apps seen in front this run
+    pub seen: Vec<AppName>,
+    pub paused_until: Option<i64>,
+    pub notice: &'static str,
+}
+
+/// The clock and time zone the commands use (the loop's own OS side reads the window and idle time).
+pub fn now_and_offset() -> (i64, i64) {
+    #[cfg(windows)]
+    {
+        use crate::tracker::Os;
+        let w = crate::tracker_win::Windows::default();
+        let now = w.now_ms();
+        (now, w.local_offset_ms(now))
+    }
+    #[cfg(not(windows))]
+    {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+        (now, 0)
+    }
+}
+
+/// The page takes what waits (and acks the batch it stored last).
+#[tauri::command]
+pub fn tracker_take(state: tauri::State<'_, Tracking>, ack: Option<u64>) -> Batch {
+    state.lock().take(ack)
+}
+
+/// The "Apps to ignore" list: read it, or (with `ignored`) replace it.
+#[tauri::command]
+pub fn tracker_settings(state: tauri::State<'_, Tracking>, ignored: Option<Vec<String>>) -> Result<TrackerView, String> {
+    let (now, offset) = now_and_offset();
+    if let Some(list) = ignored {
+        let kept = state.ignored.save(&list)?;
+        state.lock().set_ignored(&kept, now, offset);
+    }
+    Ok(state.view(now))
+}
+
+/// Every 5 s: a sample, the tray's line, and a nudge to the page when records wait (at most once a minute).
+#[cfg(windows)]
+pub fn run_loop(app: tauri::AppHandle) {
+    use std::time::{Duration, Instant};
+    use tauri::Manager;
+
+    use crate::tracker::{today_label, Os, Sample, POLL_MS};
+
+    std::thread::Builder::new()
+        .name("tracker".into())
+        .spawn(move || {
+            let mut os = crate::tracker_win::Windows::default();
+            let mut nudged: Option<Instant> = None;
+            loop {
+                let now = os.now_ms();
+                let offset = os.local_offset_ms(now);
+                let sample = Sample { at: now, app: os.foreground(), idle_ms: os.idle_ms() };
+                let state = app.state::<Tracking>();
+                let (label, paused, waiting) = {
+                    let mut t = state.lock();
+                    t.sample(&sample, offset);
+                    (today_label(t.today_ms(now, offset)), t.is_paused(now), t.outbox.waiting())
+                };
+                crate::tray::show_state(&app, &label, paused);
+                if waiting && nudged.is_none_or(|n| n.elapsed() >= Duration::from_secs(60)) {
+                    if let Some(w) = app.get_webview_window("main") {
+                        let _ = w.eval("window.dispatchEvent(new Event('olsscreentime'))");
+                    }
+                    nudged = Some(Instant::now());
+                }
+                std::thread::sleep(Duration::from_millis(POLL_MS));
+            }
+        })
+        .expect("tracker thread");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    #[derive(Clone, Default)]
+    struct FakeVault(Arc<Mutex<HashMap<String, String>>>);
+    impl Vault for FakeVault {
+        fn read(&self, t: &str) -> Result<Option<String>, String> {
+            Ok(self.0.lock().unwrap().get(t).cloned())
+        }
+        fn write(&self, t: &str, s: &str) -> Result<(), String> {
+            self.0.lock().unwrap().insert(t.into(), s.into());
+            Ok(())
+        }
+        fn delete(&self, t: &str) -> Result<(), String> {
+            self.0.lock().unwrap().remove(t);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_ignore_list_is_kept_in_the_vault_and_applied_at_start() {
+        let v = FakeVault::default();
+        let list = IgnoredApps::new(Box::new(v.clone()), ignored_target());
+        assert_eq!(list.save(&[" Steam.exe ".into(), "steam.exe".into(), "".into(), "zoom.exe".into()]).unwrap(), vec!["steam.exe", "zoom.exe"]);
+        assert_eq!(v.0.lock().unwrap().get("com.onelifestack.desktop/settings/ignored-apps").map(String::as_str), Some(r#"["steam.exe","zoom.exe"]"#));
+        // a restart: the tracker starts with it
+        let t = Tracking::start(IgnoredApps::new(Box::new(v.clone()), ignored_target()), 0, 0);
+        assert_eq!(t.lock().ignored(), vec!["steam.exe", "zoom.exe"]);
+        assert_eq!(t.view(0).notice, NOTICE);
+        // emptied: the credential goes
+        list.save(&[]).unwrap();
+        assert!(v.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_list_too_long_for_credential_manager_is_refused() {
+        let list = IgnoredApps::new(Box::new(FakeVault::default()), ignored_target());
+        let many: Vec<String> = (0..200).map(|i| format!("some-long-program-name-{i}.exe")).collect();
+        assert!(list.save(&many).is_err());
+    }
+
+    #[test]
+    fn the_notice_says_what_is_recorded_and_what_never_is() {
+        assert!(NOTICE.contains("file name") && NOTICE.contains("product name"));
+        assert!(NOTICE.contains("never records window titles, what is on your screen or what you type"));
+    }
+}

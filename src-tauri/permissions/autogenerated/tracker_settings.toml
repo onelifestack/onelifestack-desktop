@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-tracker-settings"
+description = "Enables the tracker_settings command without any pre-configured scope."
+commands.allow = ["tracker_settings"]
+
+[[permission]]
+identifier = "deny-tracker-settings"
+description = "Denies the tracker_settings command without any pre-configured scope."
+commands.deny = ["tracker_settings"]

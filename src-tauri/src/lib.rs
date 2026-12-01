@@ -11,6 +11,7 @@ pub mod tokens;
 pub mod tracker;
 #[cfg(windows)]
 pub mod tracker_win;
+pub mod tracking;
 pub mod tray;
 
 use std::time::Instant;
@@ -49,6 +50,30 @@ fn open_outside(app: &AppHandle, url: &url::Url) {
         });
 }
 
+/// Where settings are kept: Credential Manager on Windows (DPAPI, this user); nowhere elsewhere (Windows only for now).
+fn settings_vault() -> Box<dyn tokens::Vault> {
+    #[cfg(windows)]
+    {
+        Box::new(tokens::CredentialManager)
+    }
+    #[cfg(not(windows))]
+    {
+        struct Nowhere;
+        impl tokens::Vault for Nowhere {
+            fn read(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write(&self, _: &str, _: &str) -> Result<(), String> {
+                Err("no settings store on this platform".into())
+            }
+            fn delete(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        Box::new(Nowhere)
+    }
+}
+
 /// Shows the main window, restores it if it was minimized and gives it focus.
 pub fn focus_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
@@ -74,11 +99,14 @@ pub fn run() {
         .manage(nav::OpenGate::default())
         // the device token from Credential Manager (com.onelifestack.desktop/<server origin>), so sync works after a restart
         .manage(bridge::Bridge::with_store(base.clone(), tokens::device_store(&base)))
-        .invoke_handler(tauri::generate_handler![bridge::api_fetch, files::open_file])
+        .invoke_handler(tauri::generate_handler![bridge::api_fetch, files::open_file, tracking::tracker_take, tracking::tracker_settings])
         .setup(|app| {
             // temporary copies of vault files opened in their own app: this run's folder (the last run's is deleted)
             let local = app.path().app_local_data_dir()?;
             app.manage(files::OpenFiles::start(&local));
+            // the tracker, with the apps to ignore from Credential Manager
+            let (now, offset) = tracking::now_and_offset();
+            app.manage(tracking::Tracking::start(tracking::IgnoredApps::new(settings_vault(), tracking::ignored_target()), now, offset));
             // the window is declared in tauri.conf.json with "create": false, so the bridge runs before the SPA
             let conf = app.config().app.windows.iter().find(|w| w.label == "main").expect("main window in tauri.conf.json").clone();
             let script = bridge::bridge_script(app.state::<bridge::Bridge>().base());
@@ -113,6 +141,9 @@ pub fn run() {
                 }
             });
             tray::build(app.handle())?;
+            // every 5 s from now on, window shown or not (the tray keeps it running); Quit ends it
+            #[cfg(windows)]
+            tracking::run_loop(app.handle().clone());
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -155,9 +186,12 @@ mod tests {
     fn the_window_may_call_the_apps_own_commands_and_nothing_else() {
         let cap: Value = serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
         assert_eq!(cap["windows"], serde_json::json!(["main"]));
-        assert_eq!(cap["permissions"], serde_json::json!(["allow-api-fetch", "allow-open-file"]));
+        assert_eq!(cap["permissions"], serde_json::json!(["allow-api-fetch", "allow-open-file", "allow-tracker-take", "allow-tracker-settings"]));
         let build = include_str!("../build.rs");
-        assert!(build.contains(r#".commands(&["api_fetch", "open_file"])"#), "the app manifest declares exactly these");
+        assert!(
+            build.contains(r#".commands(&["api_fetch", "open_file", "tracker_take", "tracker_settings"])"#),
+            "the app manifest declares exactly these"
+        );
         for p in cap["permissions"].as_array().unwrap() {
             assert!(!p.as_str().unwrap().contains(':'), "a core or plugin permission: {p}");
         }

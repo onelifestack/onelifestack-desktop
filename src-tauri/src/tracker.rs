@@ -105,15 +105,17 @@ impl Batch {
     }
 }
 
+/// (app, UTC hour) -> ms
+type HourMs = BTreeMap<(String, i64), i64>;
+
 /// Recorded, not yet in the page's store.
 #[derive(Debug, Default)]
 pub struct Outbox {
-    /// (app, UTC hour) -> ms
-    hours: BTreeMap<(String, i64), i64>,
+    hours: HourMs,
     sessions: Vec<Session>,
     apps: BTreeMap<String, String>,
-    /// handed out, waiting for the page's ack
-    in_flight: Option<(Batch, BTreeMap<(String, i64), i64>)>,
+    /// handed out (with the ms it took from `hours`), waiting for the page's ack
+    in_flight: Option<(Batch, HourMs)>,
     next_id: u64,
 }
 
@@ -296,7 +298,7 @@ impl Tracker {
     /// Apps seen in front this run, by name.
     pub fn seen(&self) -> Vec<AppName> {
         let mut v: Vec<AppName> = self.seen.iter().map(|(app_id, name)| AppName { app_id: app_id.clone(), name: name.clone() }).collect();
-        v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        v.sort_by_key(|a| a.name.to_lowercase());
         v
     }
 
