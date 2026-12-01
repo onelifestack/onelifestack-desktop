@@ -162,7 +162,11 @@ impl Tracking {
         }
         for target in [ignored_target(), paused_target(), consent_target()] {
             if let Err(e) = self.settings.delete(&target) {
-                eprintln!("settings: deleting {target}: {e}");
+                // an empty value reads as none (not asked, nothing ignored, no pause), as tokens.rs's tombstone does
+                eprintln!("settings: deleting {target}: {e}; writing it empty");
+                if let Err(e) = self.settings.write(&target, "") {
+                    eprintln!("settings: emptying {target} failed too: {e}");
+                }
             }
         }
     }
@@ -549,6 +553,35 @@ mod tests {
         let lib = include_str!("lib.rs");
         let setup = lib.split(".setup(").nth(1).unwrap();
         assert!(setup.contains("tracking::ask_consent_at_start("));
+    }
+
+    #[test]
+    fn a_reset_whose_deletes_fail_still_asks_again_after_a_restart() {
+        // review: the answer must not come back as "on" after a revoke because Credential Manager refused the delete
+        #[derive(Clone, Default)]
+        struct NoDelete(FakeVault);
+        impl Vault for NoDelete {
+            fn read(&self, t: &str) -> Result<Option<String>, String> {
+                self.0.read(t)
+            }
+            fn write(&self, t: &str, s: &str) -> Result<(), String> {
+                self.0.write(t, s)
+            }
+            fn delete(&self, _: &str) -> Result<(), String> {
+                Err("Windows error 5".into())
+            }
+        }
+        let v = NoDelete::default();
+        let start = || Tracking::start(IgnoredApps::new(Box::new(v.clone()), ignored_target()), Box::new(v.clone()), 0, 0);
+        let t = start();
+        t.set_consent(true);
+        t.ignored.save(&["steam.exe".into()]).unwrap();
+        t.pause_until(0, 9_000_000, 0);
+        t.reset(1_000, false);
+        let again = start();
+        assert_eq!(again.consent(), Consent::NotAsked);
+        assert!(again.lock().ignored().is_empty());
+        assert!(!again.lock().is_paused(2_000));
     }
 
     #[test]

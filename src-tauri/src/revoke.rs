@@ -39,19 +39,74 @@ pub fn revoke(app: &AppHandle) {
         let done = || WIPING.store(false, Ordering::SeqCst);
         let Some(w) = app.get_webview_window("main") else { return done() };
         let Ok(start) = w.url() else { return done() };
-        // off the page first: its timers and saves stop with it, so nothing is written back after the clear
-        let _ = w.navigate("about:blank".parse().expect("about:blank"));
-        std::thread::sleep(Duration::from_millis(800));
-        if let Err(e) = w.clear_all_browsing_data() {
-            eprintln!("revoked: clearing the page's data failed: {e}");
-        }
         let mut home = start;
         home.set_path("/");
         home.set_query(None);
         home.set_fragment(None);
-        let _ = w.navigate(home);
-        done();
+        // off the page first: its timers and saves stop with it, so nothing is written back after the clear
+        let _ = w.navigate("about:blank".parse().expect("about:blank"));
+        std::thread::sleep(Duration::from_millis(800));
+        // the start page only once WebView2 says the clear is done (it runs on after the call returns): it must not
+        // open the old vault, and the clear must not take what the new page writes
+        let back = w.clone();
+        let then = move || {
+            let _ = back.navigate(home);
+            done();
+        };
+        if !may_clear_profile(crate::bridge::base_override().is_some(), std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_some()) {
+            eprintln!("revoked: a debug build on another server with the app's own profile: its data is not cleared");
+            return then();
+        }
+        if let Err(e) = clear_page_data(&w, Box::new(then)) {
+            eprintln!("revoked: clearing the page's data failed: {e}");
+            WIPING.store(false, Ordering::SeqCst);
+        }
     });
+}
+
+/// Whether the wipe may clear the WebView's data: always for the app's own server; for a debug build pointed at another
+/// one (the lab) only in a profile of its own (`WEBVIEW2_USER_DATA_FOLDER`), never the profile the real app uses.
+pub fn may_clear_profile(other_server: bool, own_profile: bool) -> bool {
+    !other_server || own_profile
+}
+
+/// Clears all of the WebView's data (IndexedDB, storage, cookies, cache), then `then` (from WebView2's completion).
+#[cfg(windows)]
+fn clear_page_data(w: &tauri::WebviewWindow, then: Box<dyn FnOnce() + Send>) -> Result<(), String> {
+    use webview2_com::ClearBrowsingDataCompletedHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2Profile2, ICoreWebView2_13};
+    use windows_core::Interface;
+    // run once: from the completion, or at once when the clear can't start
+    let then = std::sync::Arc::new(std::sync::Mutex::new(Some(then)));
+    let run = |t: &std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>| {
+        if let Some(f) = t.lock().ok().and_then(|mut g| g.take()) {
+            f();
+        }
+    };
+    let on_done = then.clone();
+    w.with_webview(move |pw| {
+        // SAFETY: WebView2 COM calls on the webview's own thread (with_webview runs there), on interfaces it handed out.
+        let started = unsafe {
+            pw.controller().CoreWebView2().and_then(|core| core.cast::<ICoreWebView2_13>()).and_then(|c| c.Profile()).and_then(|p| p.cast::<ICoreWebView2Profile2>()).and_then(|p| {
+                p.ClearBrowsingDataAll(&ClearBrowsingDataCompletedHandler::create(Box::new(move |_| {
+                    run(&on_done);
+                    Ok(())
+                })))
+            })
+        };
+        if let Err(e) = started {
+            eprintln!("revoked: clearing the page's data could not start: {e}; back to the start page all the same");
+            run(&then);
+        }
+    })
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(not(windows))]
+fn clear_page_data(w: &tauri::WebviewWindow, then: Box<dyn FnOnce() + Send>) -> Result<(), String> {
+    w.clear_all_browsing_data().map_err(|e| e.to_string())?;
+    then();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -142,13 +197,26 @@ mod tests {
     }
 
     #[test]
-    fn the_page_is_cleared_off_the_page_and_comes_back_at_the_start() {
+    fn a_debug_build_on_another_server_never_clears_the_real_apps_profile() {
+        // review: the app's own server: always; the lab (another server) only in a scratch profile of its own
+        assert!(may_clear_profile(false, false));
+        assert!(may_clear_profile(false, true));
+        assert!(may_clear_profile(true, true));
+        assert!(!may_clear_profile(true, false), "a debug exe started by hand on OLS_API_BASE would clear the owner's vault");
+    }
+
+    #[test]
+    fn the_start_page_comes_only_after_the_clear_is_done() {
+        // review: wry's clear returns before WebView2 is done; the start page is opened from the completion handler
         let src = include_str!("revoke.rs");
-        let body = src.split("pub fn revoke(").nth(1).unwrap().split("#[cfg(test)]").next().unwrap();
-        let blank = body.find("about:blank").unwrap();
-        let clear = body.find("clear_all_browsing_data").unwrap();
-        let home = body.find("navigate(home)").unwrap();
-        assert!(blank < clear && clear < home, "off the page, cleared, back at the start: in that order");
+        let body = src.split("pub fn revoke(").nth(1).unwrap().split("pub fn may_clear_profile").next().unwrap();
+        assert!(body.find("about:blank").unwrap() < body.find("clear_page_data(&w").unwrap(), "off the page before the clear");
+        assert_eq!(body.matches("navigate(home)").count(), 1);
+        let then = body.split("let then = move ||").nth(1).unwrap().split("};").next().unwrap();
+        assert!(then.contains("navigate(home)"), "the start page is the clear's `then`");
+        assert!(!body.contains("clear_all_browsing_data"), "wry's clear doesn't wait");
+        let clear = src.split("#[cfg(windows)]\nfn clear_page_data").nth(1).unwrap();
+        assert!(clear.contains("ClearBrowsingDataCompletedHandler::create") && clear.contains("run(&on_done)"));
         assert!(body.contains("base_override().is_some()"), "the lab keeps the user's settings");
     }
 }

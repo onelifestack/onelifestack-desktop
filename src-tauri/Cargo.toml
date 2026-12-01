@@ -37,5 +37,9 @@ windows-sys = { version = "0.61", features = [
 # reminders as Windows toasts with Done / Snooze 10 min / Skip (src/toast.rs); tauri-plugin-notification's desktop side
 # has no action buttons, so its Windows half is used directly, from Rust (the window has no plugin permission)
 tauri-winrt-notification = "0.8"
+# a revoked computer's page data (src/revoke.rs): WebView2's ClearBrowsingDataAll with its completion handler (wry's
+# own call doesn't wait for it); the versions wry uses
+webview2-com = "0.39"
+windows-core = "0.62"
 [features]
 custom-protocol = ["tauri/custom-protocol"]
