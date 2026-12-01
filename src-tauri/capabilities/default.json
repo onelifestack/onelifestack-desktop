@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "The main window may call the /api bridge (api_fetch) and nothing else: no core:default, no plugin commands. Window, tray, autostart, the opener and the dialog are driven from Rust.",
+  "description": "The main window may call the /api bridge (api_fetch) and hand a vault file to its own app (open_file, which asks first), and nothing else: no core:default, no plugin commands. Window, tray, autostart, the opener and the dialog are driven from Rust.",
   "windows": ["main"],
-  "permissions": ["allow-api-fetch"]
+  "permissions": ["allow-api-fetch", "allow-open-file"]
 }

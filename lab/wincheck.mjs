@@ -177,12 +177,42 @@ async function run(label, child) {
       setTimeout(() => ok("timeout"), 5000);
     })`);
     record(`${label}: window.open(blob:) shows the in-app viewer (sandboxed), Close closes it`, viewer === "sandboxed", String(viewer));
+    // a PDF gets the viewer, unsandboxed (the PDF viewer won't run sandboxed)
+    const pdf = await evaluate(cdp, `new Promise((ok) => {
+      window.open(URL.createObjectURL(new Blob(["%PDF-1.4\\n%%EOF"], { type: "application/pdf" })), "_blank");
+      const v = document.getElementById("ols-file-viewer");
+      const f = v && v.querySelector("iframe");
+      const r = !f ? "no viewer" : f.hasAttribute("sandbox") ? "sandboxed" : "unsandboxed";
+      if (v) v.querySelector("button").click();
+      ok(r);
+    })`);
+    record(`${label}: window.open(PDF blob) shows the viewer, unsandboxed`, pdf === "unsandboxed", String(pdf));
+    // a plain link to a blob (no target) goes to the viewer too (the window never navigates to a blob:)
+    const link = await evaluate(cdp, `new Promise((ok) => {
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob(["link ok"], { type: "text/plain" }));
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      const v = document.getElementById("ols-file-viewer");
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      ok((v ? "viewer" : "no viewer") + (document.getElementById("ols-file-viewer") ? ", Esc left it open" : ""));
+    })`);
+    record(`${label}: a plain blob: link shows the viewer, Esc closes it`, link === "viewer", String(link));
     // HEAD on the pairing poll would mint a token with no body to take it from: the bridge answers 405 itself
     const head = await evaluate(cdp, "fetch('/api/pair/wincheck', { method: 'HEAD' }).then(r => r.status, e => 'rejected: ' + e)");
     record(`${label}: HEAD on the pairing poll is refused (405)`, head === 405, String(head));
     const title = await evaluate(cdp, "document.title");
     record(`${label}: page title`, typeof title === "string" && title.length > 0, title);
     record(`${label}: picture`, true, await shot(cdp, `${label}-welcome.png`));
+    // last (it leaves a native "Open ... in <app>?" showing, which nothing here answers): a Word file is not shown in
+    // the viewer (WebView2 would show an empty frame); it goes to open_file, which asks first and writes nothing yet
+    const docx = await evaluate(cdp, `new Promise((ok) => {
+      const t = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+      window.open(URL.createObjectURL(new Blob(["PK"], { type: t })), "_blank");
+      setTimeout(() => ok(document.getElementById("ols-file-viewer") ? "viewer (blank frame)" : "handed to the app"), 1500);
+    })`);
+    record(`${label}: window.open(docx blob) goes to its app, not the viewer`, docx === "handed to the app", String(docx));
   } finally {
     cdp.close();
   }

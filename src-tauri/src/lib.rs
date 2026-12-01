@@ -5,6 +5,7 @@
 //! Phase 2: the bearer token is kept in Windows Credential Manager (tokens.rs), and opening the system browser asks the
 //! person first.
 pub mod bridge;
+pub mod files;
 pub mod nav;
 pub mod tokens;
 pub mod tray;
@@ -12,7 +13,7 @@ pub mod tray;
 use std::time::Instant;
 
 use tauri::webview::NewWindowResponse;
-use tauri::{AppHandle, Manager, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Manager, RunEvent, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
 
@@ -70,8 +71,11 @@ pub fn run() {
         .manage(nav::OpenGate::default())
         // the device token from Credential Manager (com.onelifestack.desktop/<server origin>), so sync works after a restart
         .manage(bridge::Bridge::with_store(base.clone(), tokens::device_store(&base)))
-        .invoke_handler(tauri::generate_handler![bridge::api_fetch])
+        .invoke_handler(tauri::generate_handler![bridge::api_fetch, files::open_file])
         .setup(|app| {
+            // temporary copies of vault files opened in their own app: this run's folder (the last run's is deleted)
+            let local = app.path().app_local_data_dir()?;
+            app.manage(files::OpenFiles::start(&local));
             // the window is declared in tauri.conf.json with "create": false, so the bridge runs before the SPA
             let conf = app.config().app.windows.iter().find(|w| w.label == "main").expect("main window in tauri.conf.json").clone();
             let script = bridge::bridge_script(app.state::<bridge::Bridge>().base());
@@ -108,8 +112,16 @@ pub fn run() {
             tray::build(app.handle())?;
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running OneLifeStack");
+        .build(tauri::generate_context!())
+        .expect("error while building OneLifeStack")
+        .run(|app, event| {
+            // Quit: the temporary copies go (a file still open in its app is left for the next start)
+            if let RunEvent::Exit = event {
+                if let Some(f) = app.try_state::<files::OpenFiles>() {
+                    files::clear(&f.root);
+                }
+            }
+        });
 }
 
 #[cfg(test)]
@@ -137,12 +149,15 @@ mod tests {
     }
 
     #[test]
-    fn the_window_may_call_api_fetch_and_nothing_else() {
+    fn the_window_may_call_the_apps_own_commands_and_nothing_else() {
         let cap: Value = serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
         assert_eq!(cap["windows"], serde_json::json!(["main"]));
-        assert_eq!(cap["permissions"], serde_json::json!(["allow-api-fetch"]));
+        assert_eq!(cap["permissions"], serde_json::json!(["allow-api-fetch", "allow-open-file"]));
         let build = include_str!("../build.rs");
-        assert!(build.contains(r#".commands(&["api_fetch"])"#), "the app manifest declares api_fetch only");
+        assert!(build.contains(r#".commands(&["api_fetch", "open_file"])"#), "the app manifest declares exactly these");
+        for p in cap["permissions"].as_array().unwrap() {
+            assert!(!p.as_str().unwrap().contains(':'), "a core or plugin permission: {p}");
+        }
     }
 
     #[test]
