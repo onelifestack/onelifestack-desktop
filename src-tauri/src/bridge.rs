@@ -473,6 +473,9 @@ pub struct Bridge {
     /// called when sync's calls are refused with this computer's sign-in on them: the device was unlinked (or signed
     /// out elsewhere), so the app wipes what it keeps and goes back to Welcome (revoke.rs)
     revoked: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// bumped when a call that ends a session starts (a logout, a session's end): a sync call's 401 that comes back
+    /// after one started is that sign-out's doing, not a revoke
+    endings: AtomicU64,
 }
 
 /// Sync's calls: the relay (batches, presence) and the device list. A 401 on one of them with this computer's sign-in
@@ -502,6 +505,7 @@ impl Bridge {
             sign_outs: AtomicU64::new(0),
             signed_out: Mutex::new(()),
             revoked: std::sync::OnceLock::new(),
+            endings: AtomicU64::new(0),
         }
     }
     pub fn base(&self) -> &Url {
@@ -610,16 +614,22 @@ impl Bridge {
     }
 
     /// The server refused `token` (401): signed out elsewhere, unlinked or expired. Forget it if it is still the one
-    /// held. Not a sign-out: a refresh already on its way still stores its new token.
-    fn refused(&self, slot: Slot, token: &str) {
+    /// held (true then). Not a sign-out: a refresh already on its way still stores its new token.
+    fn refused(&self, slot: Slot, token: &str) -> bool {
         match slot {
             Slot::Device => {
                 let _g = self.signed_out.lock().unwrap_or_else(|p| p.into_inner());
                 if self.device.get().as_deref() == Some(token) {
                     self.device.set(None);
+                    return true;
                 }
+                false
             }
-            Slot::Pairing => self.retire_pairing(Some(token)),
+            Slot::Pairing => {
+                let held = self.pairing.get().as_deref() == Some(token);
+                self.retire_pairing(Some(token));
+                held
+            }
         }
     }
 
@@ -718,6 +728,11 @@ impl Bridge {
         }
         // the sign-out count before the token: a sign-out between the two then always counts as "after this started"
         let started = self.sign_outs.load(Ordering::SeqCst);
+        // the same for calls that end a session (a logout, a session's end): counted from before this one goes out
+        let endings_before = self.endings.load(Ordering::SeqCst);
+        if ends_session(&method, &path) || (method == reqwest::Method::POST && canonical_path(&path) == LOGOUT_PATH) {
+            self.endings.fetch_add(1, Ordering::SeqCst);
+        }
         let pairing_started = self.pairing_ends.load(Ordering::SeqCst);
         let page_sent = page_bearer(&req.headers);
         let mut slot = page_sent.as_deref().and_then(|b| self.slot_of(b));
@@ -854,11 +869,16 @@ impl Bridge {
             }
         } else if status == reqwest::StatusCode::UNAUTHORIZED {
             // the token was refused: signed out elsewhere, unlinked or expired. Forget it (unless a newer one came meanwhile).
-            if let (Some(s), Some(t)) = (slot, &sent) {
-                self.refused(s, t);
-            }
-            // sync refused this computer's sign-in: unlinked, or signed out elsewhere (phase 4, review focus 5)
-            if ours && is_sync_call(&path) {
+            let forgot = match (slot, &sent) {
+                (Some(s), Some(t)) => self.refused(s, t),
+                _ => false,
+            };
+            // sync refused this computer's sign-in: unlinked, or signed out elsewhere (phase 4, review focus 5). Not when
+            // the sign-in it carried was already gone or replaced (a refresh), or a sign-out started meanwhile (the
+            // 401 is that sign-out's doing): its token was still the one held, or its session cookie still in the jar
+            let still_ours = if sent.is_some() { forgot } else { self.has_session_cookie(&self.base) };
+            let quiet = self.sign_outs.load(Ordering::SeqCst) == started && self.endings.load(Ordering::SeqCst) == endings_before;
+            if ours && still_ours && quiet && is_sync_call(&path) {
                 if let Some(f) = self.revoked.get() {
                     f();
                 }
@@ -2120,7 +2140,7 @@ mod tests {
     fn a_401_on_sync_with_this_computers_sign_in_means_revoked() {
         // phase 4 (review focus 5): the device was unlinked (its session ended), so sync's calls get 401. That, and only
         // that, calls the revoke hook, once per 401; and the cookie jar can be emptied
-        let f = fake(vec![(401, b"{}".to_vec()), (401, b"{}".to_vec()), (401, b"{}".to_vec()), (401, b"{}".to_vec()), (401, b"{}".to_vec())]);
+        let f = fake(vec![(401, b"{}".to_vec()); 6]);
         let disk = Shared::default();
         let b = Bridge::with_store(f.base.clone(), Box::new(disk.clone()));
         let hits = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -2150,6 +2170,70 @@ mod tests {
         assert!(!b.has_session_cookie(&f.base));
         run(b.send(req("PUT", "/api/relay/presence", &[], Some(b"{}")))).unwrap();
         assert_eq!(count(), 2, "nothing of this computer's was on it");
+        // the bearer way (server URL, the page's stand-in for this computer's token)
+        disk.set(Some("device-secret-r3".into()));
+        let url = format!("{}api/relay/batches", f.base);
+        run(b.send(req("GET", &url, &[("Authorization", "Bearer held-by-the-app")], None))).unwrap();
+        assert_eq!(count(), 3);
+        assert_eq!(header_of(&f.seen.lock().unwrap()[5], "authorization").as_deref(), Some("Bearer device-secret-r3"));
+    }
+
+    /// A bridge whose revoke hook counts.
+    fn counting(b: &Bridge) -> Arc<std::sync::atomic::AtomicU32> {
+        let hits = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let h = hits.clone();
+        b.on_revoked(Box::new(move || {
+            h.fetch_add(1, Ordering::SeqCst);
+        }));
+        hits
+    }
+    fn race_routes() -> Vec<(&'static str, u16, Vec<u8>)> {
+        vec![("GET /api/relay/batches", 401, b"{}".to_vec()), ("POST /api/auth/logout", 204, vec![]), ("DELETE /api/auth/session", 204, vec![])]
+    }
+
+    #[test]
+    fn a_late_401_for_a_token_already_replaced_wipes_nothing() {
+        // review: a sync call goes out with T1; a refresh ends T1's session and stores T2; T1's 401 comes back. T2 stays
+        // and nothing is wiped
+        let (f, open) = gated_fake(race_routes(), "GET /api/relay/batches");
+        let store = MemoryTokenStore::default();
+        store.set(Some("device-secret-T1".into()));
+        let b = Bridge::with_store(f.base.clone(), Box::new(store));
+        let hits = counting(&b);
+        std::thread::scope(|s| {
+            let out = s.spawn(|| run(b.send(req("GET", "/api/relay/batches", &[], None))));
+            wait_for(&f, 1);
+            assert!(b.keep_device_token("device-secret-T2".into(), b.sign_outs.load(Ordering::SeqCst)));
+            open.send(()).unwrap();
+            assert_eq!(out.join().unwrap().unwrap().status, 401);
+        });
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "wiped after a refresh");
+        assert_eq!(b.device.get().as_deref(), Some("device-secret-T2"));
+    }
+
+    #[test]
+    fn a_sync_401_during_a_sign_out_is_the_sign_out_not_a_revoke() {
+        // review: the person signs out (token or cookie) while a sync call is out; its 401 is the sign-out's doing
+        for cookie in [false, true] {
+            let (f, open) = gated_fake(race_routes(), "GET /api/relay/batches");
+            let store = MemoryTokenStore::default();
+            if !cookie {
+                store.set(Some("device-secret-S1".into()));
+            }
+            let b = Bridge::with_store(f.base.clone(), Box::new(store));
+            if cookie {
+                b.jar.add_cookie_str("ols_session=browser; Path=/", &f.base);
+            }
+            let hits = counting(&b);
+            std::thread::scope(|s| {
+                let out = s.spawn(|| run(b.send(req("GET", "/api/relay/batches", &[], None))));
+                wait_for(&f, 1);
+                assert_eq!(run(b.send(req("POST", "/api/auth/logout", &[], None))).unwrap().status, 204);
+                open.send(()).unwrap();
+                assert_eq!(out.join().unwrap().unwrap().status, 401);
+            });
+            assert_eq!(hits.load(Ordering::SeqCst), 0, "a sign-out wiped (cookie: {cookie})");
+        }
     }
 
     #[test]
