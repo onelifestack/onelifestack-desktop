@@ -120,7 +120,8 @@ pub fn run() {
         .manage(nav::OpenGate::default())
         .manage(std::sync::Mutex::new(toast::ToastGate::default()))
         // the device token from Credential Manager (com.onelifestack.desktop/<server origin>), so sync works after a restart
-        .manage(bridge::Bridge::with_store(base.clone(), tokens::device_store(&base)))
+        // and this computer's device id (com.onelifestack.desktop/device-id/<server origin>), so an unlink can be confirmed
+        .manage(bridge::Bridge::with_stores(base.clone(), tokens::device_store(&base), tokens::device_id_store(&base)))
         .invoke_handler(tauri::generate_handler![
             bridge::api_fetch,
             files::open_file,
@@ -140,9 +141,12 @@ pub fn run() {
             let script = bridge::bridge_script(app.state::<bridge::Bridge>().base());
             let nav_app = app.handle().clone();
             let popup_app = app.handle().clone();
-            // sync refused this computer's sign-in (unlinked): wipe and back to Welcome (revoke.rs)
+            // sync refused this computer's sign-in (401): lock and sign in again, nothing erased; an unlink confirmed after
+            // signing in: wipe and back to Welcome (revoke.rs, Ruling 2026-12-01)
+            let ended_app = app.handle().clone();
+            app.state::<bridge::Bridge>().on_session_ended(Box::new(move || revoke::sign_in_again(&ended_app)));
             let revoke_app = app.handle().clone();
-            app.state::<bridge::Bridge>().on_revoked(Box::new(move || revoke::revoke(&revoke_app)));
+            app.state::<bridge::Bridge>().on_unlinked(Box::new(move || revoke::revoke(&revoke_app)));
             let window = WebviewWindowBuilder::from_config(app.handle(), &conf)?
                 .initialization_script(&script)
                 // presence from this computer's input, the vault's idle lock, reminders as toasts (desktop.js)

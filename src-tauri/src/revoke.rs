@@ -1,8 +1,15 @@
-//! This computer's sign-in was refused on sync (plan 5 review focus 5): the device was unlinked from the account, or
-//! its session was ended elsewhere (signed out from another device, "sign out everywhere", a password change). What
-//! this computer keeps goes, and the window starts again at Welcome:
+//! This computer's sign-in on sync ended (plan 5 review focus 5). Ruling 2026-12-01 (the SPA's own rule,
+//! `screentime/runtime.ts`): a 401 is not yet an unlink, it may be "sign out everywhere", a password change or an ended
+//! session. So:
+//! - **A 401** ([`sign_in_again`]): the bridge has already forgotten this computer's token and cookies; the page is
+//!   loaded afresh, so the vault's key leaves memory (the vault is locked) and the SPA asks to sign in. Nothing is
+//!   erased: the vault, the tracker's records and the settings stay.
+//! - **A confirmed unlink** ([`revoke`]): after signing in, the account's device list no longer has this computer's
+//!   device, or its re-bind answers 404 (bridge.rs). Then what this computer keeps goes, and the window starts again at
+//!   Welcome:
 //! - the bridge's sync token (its Credential Manager entry, `com.onelifestack.desktop/<server origin>`), a pairing's
-//!   token and the cookie jar;
+//!   token, the cookie jar and the device id;
+//! - the temporary copies of vault files opened in their own app;
 //! - the tracker's records waiting for the page, and the settings in Credential Manager (apps to ignore, a pause, the
 //!   answer to "may OneLifeStack track?");
 //! - the page's own data: its encrypted vault (IndexedDB), its storage and cookies (WebView2 clears them all, with the
@@ -26,23 +33,45 @@ pub fn wipe_native(bridge: &crate::bridge::Bridge, tracking: &crate::tracking::T
     tracking.reset(now, keep_settings);
 }
 
+/// The app's start page for the window's current origin.
+fn start_page(w: &tauri::WebviewWindow) -> Option<url::Url> {
+    let mut home = w.url().ok()?;
+    if home.scheme() == "about" {
+        return None;
+    }
+    home.set_path("/");
+    home.set_query(None);
+    home.set_fragment(None);
+    Some(home)
+}
+
+/// A 401 on sync: the sign-in is gone (the bridge forgot it); the page starts afresh, which locks the vault (its key
+/// lives only in the page's memory), and the SPA asks to sign in. Nothing is erased. Not while a wipe runs.
+pub fn sign_in_again(app: &AppHandle) {
+    if WIPING.load(Ordering::SeqCst) {
+        return;
+    }
+    eprintln!("signed out: sync refused this computer's sign-in; the vault locks and asks to sign in (nothing erased)");
+    if let Some(w) = app.get_webview_window("main") {
+        if let Some(home) = start_page(&w) {
+            let _ = w.navigate(home);
+        }
+    }
+}
+
 /// Wipes and goes back to Welcome (once at a time; from any thread).
 pub fn revoke(app: &AppHandle) {
     if WIPING.swap(true, Ordering::SeqCst) {
         return;
     }
-    eprintln!("revoked: this computer's sign-in was refused on sync; wiping and starting again");
+    eprintln!("revoked: this computer's device was unlinked from the account; wiping and starting again");
     let (now, _) = crate::tracking::now_and_offset();
     wipe_native(&app.state::<crate::bridge::Bridge>(), &app.state::<crate::tracking::Tracking>(), now, crate::bridge::base_override().is_some());
     let app = app.clone();
     std::thread::spawn(move || {
         let done = || WIPING.store(false, Ordering::SeqCst);
         let Some(w) = app.get_webview_window("main") else { return done() };
-        let Ok(start) = w.url() else { return done() };
-        let mut home = start;
-        home.set_path("/");
-        home.set_query(None);
-        home.set_fragment(None);
+        let Some(home) = start_page(&w) else { return done() };
         // off the page first: its timers and saves stop with it, so nothing is written back after the clear
         let _ = w.navigate("about:blank".parse().expect("about:blank"));
         std::thread::sleep(Duration::from_millis(800));
@@ -153,7 +182,9 @@ mod tests {
         let base = crate::bridge::parse_base(crate::bridge::DEFAULT_API_BASE).unwrap();
         let slot = Slot(v.clone());
         slot.set(Some("device-secret-revoked".into()));
-        let b = crate::bridge::Bridge::with_store(base, Box::new(slot));
+        let id = crate::bridge::MemoryTokenStore::default();
+        id.set(Some("dev-revoked".into()));
+        let b = crate::bridge::Bridge::with_stores(base, Box::new(slot), Box::new(id));
         let t = Tracking::start(IgnoredApps::new(Box::new(v.clone()), ignored_target()), Box::new(v.clone()), 0, 0);
         t.set_consent(true);
         t.ignored.save(&["steam.exe".into()]).unwrap();
@@ -174,6 +205,7 @@ mod tests {
         let (v, b, t) = setup();
         wipe_native(&b, &t, 60_000, false);
         assert!(v.0.lock().unwrap().is_empty(), "left in Credential Manager: {:?}", v.0.lock().unwrap().keys().collect::<Vec<_>>());
+        assert_eq!(b.device_id(), None, "the device id goes too (the next sign-up's list would wipe again)");
         assert!(!t.lock().outbox.waiting(), "records still wait for the page");
         assert_eq!(t.consent(), Consent::NotAsked, "tracking stays off until asked again");
         assert!(t.lock().ignored().is_empty());
@@ -194,6 +226,21 @@ mod tests {
             assert!(left.contains(&k), "{k} was deleted");
         }
         assert!(!t.lock().outbox.waiting());
+    }
+
+    #[test]
+    fn a_401_locks_and_asks_to_sign_in_and_only_a_confirmed_unlink_wipes() {
+        // Ruling 2026-12-01: the session-ended path reloads the start page (the vault's key leaves memory) and erases
+        // nothing; the wipe is the unlinked hook's only
+        let src = include_str!("revoke.rs");
+        let again = src.split("pub fn sign_in_again(").nth(1).unwrap().split("pub fn revoke(").next().unwrap();
+        assert!(again.contains("w.navigate(home)"));
+        for wipe in ["wipe_native", "clear_page_data", "forget_all", "reset("] {
+            assert!(!again.contains(wipe), "sign_in_again erases: {wipe}");
+        }
+        let lib = include_str!("lib.rs");
+        assert!(lib.contains("on_session_ended(Box::new(move || revoke::sign_in_again(&ended_app)))"));
+        assert!(lib.contains("on_unlinked(Box::new(move || revoke::revoke(&revoke_app)))"));
     }
 
     #[test]

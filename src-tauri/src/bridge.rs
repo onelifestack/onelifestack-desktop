@@ -15,6 +15,11 @@
 //! while the jar holds a session), which also ends sync's session. Every answer is searched for every token this run
 //! has held, which is replaced with its stand-in before the page sees it. Bodies travel as base64 both ways, so files
 //! and form data keep their bytes.
+//!
+//! Sync's 401 (Ruling 2026-12-01): a sync call refused with this computer's own sign-in forgets that sign-in (token and
+//! cookies) and calls the session-ended hook (lock, sign in again; nothing erased). Only a confirmed unlink calls the
+//! unlinked hook (the wipe): signed in, the device list no longer has this computer's device id (learnt from its
+//! registration and the list's `current`), or the device's re-bind answers 404.
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -470,9 +475,15 @@ pub struct Bridge {
     sign_outs: AtomicU64,
     /// makes "check the count, then store" one step against a sign-out
     signed_out: Mutex<()>,
-    /// called when sync's calls are refused with this computer's sign-in on them: the device was unlinked (or signed
-    /// out elsewhere), so the app wipes what it keeps and goes back to Welcome (revoke.rs)
-    revoked: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// called when sync's calls are refused with this computer's sign-in on them (401): the session ended (signed out
+    /// elsewhere, a password change, or an unlink not confirmed yet). Its token and cookies are forgotten here; the app
+    /// locks the vault and asks to sign in, and erases nothing (Ruling 2026-12-01, the SPA's own rule; revoke.rs)
+    session_ended: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// called when the unlink is confirmed: signed in, the account's device list no longer has this computer's device,
+    /// or its re-bind (API.md R-P1-8) answers 404. The app wipes what it keeps and goes back to Welcome (revoke.rs)
+    unlinked: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// this computer's device id on the server, learnt from its registration and the device list (`current`)
+    device_id: Box<dyn TokenStore>,
     /// bumped when a call that ends a session starts (a logout, a session's end): a sync call's 401 that comes back
     /// after one started is that sign-out's doing, not a revoke
     endings: AtomicU64,
@@ -490,6 +501,10 @@ impl Bridge {
         Self::with_store(base, Box::new(MemoryTokenStore::default()))
     }
     pub fn with_store(base: Url, device: Box<dyn TokenStore>) -> Self {
+        Self::with_stores(base, device, Box::new(MemoryTokenStore::default()))
+    }
+    /// With the device id kept too (Credential Manager in the app).
+    pub fn with_stores(base: Url, device: Box<dyn TokenStore>, device_id: Box<dyn TokenStore>) -> Self {
         let jar = Arc::new(Jar::default());
         let seen = device.get().map(|t| vec![(t.clone(), page_token(&t, Slot::Device))]).unwrap_or_default();
         Self {
@@ -504,7 +519,9 @@ impl Bridge {
             seen: Mutex::new(seen),
             sign_outs: AtomicU64::new(0),
             signed_out: Mutex::new(()),
-            revoked: std::sync::OnceLock::new(),
+            session_ended: std::sync::OnceLock::new(),
+            unlinked: std::sync::OnceLock::new(),
+            device_id,
             endings: AtomicU64::new(0),
         }
     }
@@ -512,9 +529,51 @@ impl Bridge {
         &self.base
     }
 
-    /// What to do when this computer's sign-in is refused on sync (set once, at start).
-    pub fn on_revoked(&self, f: Box<dyn Fn() + Send + Sync>) {
-        let _ = self.revoked.set(f);
+    /// What to do when this computer's sign-in is refused on sync (set once, at start): lock and ask to sign in.
+    pub fn on_session_ended(&self, f: Box<dyn Fn() + Send + Sync>) {
+        let _ = self.session_ended.set(f);
+    }
+
+    /// What to do when the unlink of this computer's device is confirmed (set once, at start): wipe.
+    pub fn on_unlinked(&self, f: Box<dyn Fn() + Send + Sync>) {
+        let _ = self.unlinked.set(f);
+    }
+
+    /// This computer's device id as last learnt (none before its first registration or list).
+    pub fn device_id(&self) -> Option<String> {
+        self.device_id.get()
+    }
+
+    fn learn_device_id(&self, id: &str) {
+        if !id.is_empty() && self.device_id.get().as_deref() != Some(id) {
+            self.device_id.set(Some(id.to_string()));
+        }
+    }
+
+    fn unlink_confirmed(&self) {
+        eprintln!("bridge: this computer's device is no longer the account's (unlink confirmed)");
+        if let Some(f) = self.unlinked.get() {
+            f();
+        }
+    }
+
+    /// A device list (`DeviceView[]`) answered on this computer's own sign-in: learns the id of the device that is this
+    /// sign-in's (`current`), and confirms the unlink when the id held is not listed (an unlinked device is never listed).
+    fn judge_device_list(&self, body: &[u8]) {
+        let Ok(serde_json::Value::Array(list)) = serde_json::from_slice::<serde_json::Value>(body) else { return };
+        let ids: Vec<&str> = list.iter().filter_map(|d| d.get("id").and_then(|v| v.as_str())).collect();
+        if ids.len() != list.len() {
+            return; // not a device list after all: no judgement on it
+        }
+        let current = list.iter().find(|d| d.get("current").and_then(|c| c.as_bool()) == Some(true)).and_then(|d| d.get("id")?.as_str());
+        match self.device_id.get() {
+            Some(known) if !ids.contains(&known.as_str()) => self.unlink_confirmed(),
+            _ => {
+                if let Some(c) = current {
+                    self.learn_device_id(c);
+                }
+            }
+        }
     }
 
     /// Empties the cookie jar for the server (the account's session and the XSRF cookie): each cookie it sends is
@@ -527,8 +586,15 @@ impl Bridge {
     }
 
     /// Everything the bridge holds for this server goes: sync's token (its Credential Manager entry), a pairing's, the
-    /// cookies. (Revoked: the session they stand for is over anyway.)
+    /// cookies, and the device id. (Unlinked: the session they stand for is over anyway, and the device is gone.)
     pub fn forget_all(&self) {
+        self.forget_sign_in();
+        self.device_id.set(None);
+    }
+
+    /// The sign-in goes (sync's token, a pairing's, the cookies); the device id stays, so an unlink can still be told
+    /// from an ended session once the person signs in again.
+    pub fn forget_sign_in(&self) {
         self.forget(Slot::Device);
         self.retire_pairing(None);
         self.clear_cookies();
@@ -788,6 +854,9 @@ impl Bridge {
         // the session cookie that goes on this call (PR #10 follow-up 6: its 401 speaks for that one only)
         let cookie_sent = if sent.is_none() && !omit { self.session_cookie(&url) } else { None };
         let ours = (sent.is_some() && slot == Some(Slot::Device)) || cookie_sent.is_some();
+        // the device calls whose answers say which device is this computer's (learnt, or confirmed unlinked)
+        let devices_call = canonical_path(&path) == DEVICES_PATH;
+        let rebind = method == reqwest::Method::POST && devices_call && body.as_deref().is_some_and(|b| contains_bytes(b, b"\"rebind\""));
         let client = if omit { &self.bare } else { &self.client };
         let mut rb = client.request(method.clone(), url);
         for (k, v) in headers {
@@ -826,6 +895,22 @@ impl Bridge {
         let status = res.status();
         let headers = response_headers(res.headers().iter().filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str(), v))));
         let mut bytes = res.bytes().await.map_err(|_| "network".to_string())?.to_vec();
+        // this computer's own sign-in on it (the sync token, a pairing's on its way to be the device's, or the cookie)
+        let own_sign_in = ours || (slot == Some(Slot::Pairing) && sent.is_some());
+        if status.is_success() && devices_call && own_sign_in {
+            if method == reqwest::Method::GET && ours {
+                self.judge_device_list(&bytes);
+            } else if method == reqwest::Method::POST {
+                // registered (or re-bound): the answer is this computer's DeviceView
+                if let Some(id) = serde_json::from_slice::<serde_json::Value>(&bytes).ok().as_ref().and_then(|v| v.get("id")?.as_str()) {
+                    self.learn_device_id(id);
+                }
+            }
+        }
+        // the re-bind of this computer's device was refused as unknown: unlinked between the list and the re-bind
+        if rebind && own_sign_in && status == reqwest::StatusCode::NOT_FOUND {
+            self.unlink_confirmed();
+        }
         if status.is_success() {
             if let Some(call) = token_call(&method, &path) {
                 // a refresh goes to the slot whose token it sent; one sent with no token of ours belongs to no slot
@@ -885,8 +970,11 @@ impl Bridge {
             // the jar's (a sign-in meanwhile put a fresh one there: that session is not the refused one)
             let still_ours = if sent.is_some() { forgot } else { cookie_sent.is_some() && self.session_cookie(&self.base) == cookie_sent };
             let quiet = self.sign_outs.load(Ordering::SeqCst) == started && self.endings.load(Ordering::SeqCst) == endings_before;
+            // Ruling 2026-12-01 (the SPA's own rule): that is not yet an unlink. This computer's sign-in goes (token and
+            // cookies), the app locks the vault and asks to sign in; nothing is erased until the unlink is confirmed
             if ours && still_ours && quiet && is_sync_call(&path) {
-                if let Some(f) = self.revoked.get() {
+                self.forget_sign_in();
+                if let Some(f) = self.session_ended.get() {
                     f();
                 }
             }
@@ -2144,36 +2232,35 @@ mod tests {
     }
 
     #[test]
-    fn a_401_on_sync_with_this_computers_sign_in_means_revoked() {
-        // phase 4 (review focus 5): the device was unlinked (its session ended), so sync's calls get 401. That, and only
-        // that, calls the revoke hook, once per 401; and the cookie jar can be emptied
+    fn a_401_on_sync_signs_this_computer_out_and_erases_nothing() {
+        // Ruling 2026-12-01: a password change or an ended session (401 on sync, the device still listed) forgets this
+        // computer's sign-in (token, cookies) and asks to sign in (the session-ended hook: the app locks the vault); the
+        // device id stays and nothing is wiped (the unlinked hook never runs on a 401)
         let f = fake(vec![(401, b"{}".to_vec()); 6]);
         let disk = Shared::default();
-        let b = Bridge::with_store(f.base.clone(), Box::new(disk.clone()));
-        let hits = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let h = hits.clone();
-        b.on_revoked(Box::new(move || {
-            h.fetch_add(1, Ordering::SeqCst);
-        }));
-        let count = || hits.load(Ordering::SeqCst);
-        // nothing of this computer's on it: a sign-in page's 401, not a revoke
+        let ids = Shared::default();
+        ids.set(Some("dev-this-computer".into()));
+        let b = Bridge::with_stores(f.base.clone(), Box::new(disk.clone()), Box::new(ids.clone()));
+        let (ended, wiped) = (counting(&b), counting_unlinked(&b));
+        let count = || ended.load(Ordering::SeqCst);
+        // nothing of this computer's on it: a sign-in page's 401
         run(b.send(req("GET", "/api/relay/batches", &[], None))).unwrap();
         assert_eq!(count(), 0);
         // this computer's token on a sync call (no cookie session: the device token goes on it)
         disk.set(Some("device-secret-r1".into()));
+        b.jar.add_cookie_str("XSRF-TOKEN=x; Path=/", &f.base);
         run(b.send(req("GET", "/api/relay/batches?after=0", &[], None))).unwrap();
         assert_eq!(count(), 1);
         assert_eq!(disk.get(), None, "the refused token is forgotten");
-        // an account call's 401 with the token: not sync, no revoke
+        assert!(b.jar.cookies(&f.base).is_none(), "the cookies are forgotten too");
+        // an account call's 401 with the token: not sync, nothing
         disk.set(Some("device-secret-r2".into()));
         run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap();
         assert_eq!(count(), 1);
-        // a cookie session's sync call (the jar's session cookie)
+        // a cookie session's sync call (the jar's session cookie): the jar is emptied
         b.jar.add_cookie_str("ols_session=browser; Path=/", &f.base);
         run(b.send(req("GET", "/api/devices", &[], None))).unwrap();
         assert_eq!(count(), 2);
-        // the jar is emptied: no session cookie afterwards
-        b.clear_cookies();
         assert!(!b.has_session_cookie(&f.base));
         run(b.send(req("PUT", "/api/relay/presence", &[], Some(b"{}")))).unwrap();
         assert_eq!(count(), 2, "nothing of this computer's was on it");
@@ -2183,13 +2270,98 @@ mod tests {
         run(b.send(req("GET", &url, &[("Authorization", "Bearer held-by-the-app")], None))).unwrap();
         assert_eq!(count(), 3);
         assert_eq!(header_of(&f.seen.lock().unwrap()[5], "authorization").as_deref(), Some("Bearer device-secret-r3"));
+        assert_eq!(wiped.load(Ordering::SeqCst), 0, "a 401 is not an unlink");
+        assert_eq!(ids.get().as_deref(), Some("dev-this-computer"), "the device id stays for the check after sign-in");
     }
 
-    /// A bridge whose revoke hook counts.
+    fn device_list(entries: &[(&str, bool)]) -> Vec<u8> {
+        let list: Vec<serde_json::Value> = entries
+            .iter()
+            .map(|(id, current)| serde_json::json!({"id": id, "name": "x", "kind": "desktop", "current": current, "live": current}))
+            .collect();
+        serde_json::to_vec(&list).unwrap()
+    }
+
+    #[test]
+    fn the_device_id_is_learnt_from_the_registration_and_the_list() {
+        let f = fake(vec![
+            (201, br#"{"id":"dev-registered","kind":"desktop","current":true}"#.to_vec()),
+            (200, device_list(&[("dev-phone", false), ("dev-registered", true)])),
+            (200, device_list(&[("dev-phone", false), ("dev-registered", false)])),
+        ]);
+        let disk = Shared::default();
+        disk.set(Some("device-secret-L".into()));
+        let ids = Shared::default();
+        let b = Bridge::with_stores(f.base.clone(), Box::new(disk), Box::new(ids.clone()));
+        let wiped = counting_unlinked(&b);
+        run(b.send(req("POST", "/api/devices", &[], Some(br#"{"name":"PC","kind":"desktop"}"#)))).unwrap();
+        assert_eq!(ids.get().as_deref(), Some("dev-registered"));
+        run(b.send(req("GET", "/api/devices", &[], None))).unwrap();
+        // signed in again elsewhere: listed, not current (a re-bind is due): still this computer's, nothing wiped
+        run(b.send(req("GET", "/api/devices", &[], None))).unwrap();
+        assert_eq!(ids.get().as_deref(), Some("dev-registered"));
+        assert_eq!(wiped.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn an_unlink_is_confirmed_by_the_list_without_this_device_or_a_404_rebind() {
+        // Ruling 2026-12-01: after signing in, this device missing from GET /api/devices, or the re-bind answering 404
+        for (status, answer, call) in [
+            (200, device_list(&[("dev-phone", false), ("dev-new-browser", true)]), ("GET", None)),
+            (404, br#"{"code":"not_found"}"#.to_vec(), ("POST", Some(br#"{"name":"PC","kind":"desktop","rebind":{"deviceId":"dev-this","at":1,"sig":"x"}}"#.as_slice()))),
+        ] {
+            let f = fake(vec![(status, answer)]);
+            let disk = Shared::default();
+            disk.set(Some("device-secret-U".into()));
+            let ids = Shared::default();
+            ids.set(Some("dev-this".into()));
+            let b = Bridge::with_stores(f.base.clone(), Box::new(disk), Box::new(ids));
+            let (ended, wiped) = (counting(&b), counting_unlinked(&b));
+            run(b.send(req(call.0, "/api/devices", &[], call.1))).unwrap();
+            assert_eq!(wiped.load(Ordering::SeqCst), 1, "{} {status}", call.0);
+            assert_eq!(ended.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn nothing_but_this_computers_own_sign_in_confirms_an_unlink() {
+        // a list with no sign-in of this computer's on it, a list that isn't one, a 404 that isn't a re-bind's, or no
+        // device id known yet: no judgement
+        let not_listed = device_list(&[("dev-other", false)]);
+        let f = fake(vec![
+            (200, not_listed.clone()),
+            (200, br#"{"devices":[]}"#.to_vec()),
+            (404, vec![]),
+            (200, not_listed.clone()),
+        ]);
+        let disk = Shared::default();
+        let ids = Shared::default();
+        ids.set(Some("dev-this".into()));
+        let b = Bridge::with_stores(f.base.clone(), Box::new(disk.clone()), Box::new(ids.clone()));
+        let wiped = counting_unlinked(&b);
+        run(b.send(req("GET", "/api/devices", &[], None))).unwrap(); // nobody signed in here
+        disk.set(Some("device-secret-N".into()));
+        run(b.send(req("GET", "/api/devices", &[], None))).unwrap();
+        run(b.send(req("POST", "/api/devices", &[], Some(br#"{"name":"PC","kind":"desktop"}"#)))).unwrap();
+        ids.set(None);
+        run(b.send(req("GET", "/api/devices", &[], None))).unwrap();
+        assert_eq!(wiped.load(Ordering::SeqCst), 0);
+    }
+
+    /// A bridge whose session-ended hook counts.
     fn counting(b: &Bridge) -> Arc<std::sync::atomic::AtomicU32> {
         let hits = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let h = hits.clone();
-        b.on_revoked(Box::new(move || {
+        b.on_session_ended(Box::new(move || {
+            h.fetch_add(1, Ordering::SeqCst);
+        }));
+        hits
+    }
+    /// A bridge whose unlinked hook counts.
+    fn counting_unlinked(b: &Bridge) -> Arc<std::sync::atomic::AtomicU32> {
+        let hits = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let h = hits.clone();
+        b.on_unlinked(Box::new(move || {
             h.fetch_add(1, Ordering::SeqCst);
         }));
         hits

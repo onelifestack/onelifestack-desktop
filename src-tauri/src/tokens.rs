@@ -259,6 +259,25 @@ pub fn device_store(base: &Url) -> Box<dyn TokenStore> {
     }
 }
 
+/// The Credential Manager target of this computer's device id on a server (`com.onelifestack.desktop/device-id/<origin>`):
+/// not a secret, kept beside the token so a confirmed unlink can be told from an ended session (bridge.rs).
+pub fn device_id_target(base: &Url) -> String {
+    format!("{TARGET_PREFIX}device-id/{}", base.origin().ascii_serialization())
+}
+
+/// This computer's device id on the server: Credential Manager on Windows, memory elsewhere.
+pub fn device_id_store(base: &Url) -> Box<dyn TokenStore> {
+    #[cfg(windows)]
+    {
+        Box::new(PersistentTokenStore::load(CredentialManager, device_id_target(base)))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = base;
+        Box::new(MemoryTokenStore::default())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
