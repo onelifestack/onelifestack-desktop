@@ -50,6 +50,8 @@ const DEVICES_PATH: &str = "/api/devices";
 const PAIR_PATH: &str = "/api/pair";
 /// How long the best-effort end of a late session may take.
 const LATE_END_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the end of sync's session after the account's Sign out may take (in the background).
+const ACCOUNT_END_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The path as a server would route it: percent-decoded, without `;` parameters or trailing slashes. Used to
 /// recognise the token calls however the page spells them.
@@ -614,6 +616,15 @@ impl Bridge {
         let _ = self.bare.delete(url).header("authorization", format!("Bearer {token}")).timeout(LATE_END_TIMEOUT).send().await;
     }
 
+    /// Like [`Bridge::end_late_session`], but nobody waits for it: it runs on its own, for at most [`ACCOUNT_END_TIMEOUT`].
+    fn end_session_later(&self, token: String) {
+        let Ok(url) = target_url(&self.base, SIGN_OUT_PATH) else { return };
+        let client = self.bare.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = client.delete(url).header("authorization", format!("Bearer {token}")).timeout(ACCOUNT_END_TIMEOUT).send().await;
+        });
+    }
+
     pub async fn send(&self, req: ApiRequest) -> Result<ApiResponse, String> {
         let url = resolve_target(&self.base, &req.url).map_err(|e| e.to_string())?;
         let method = check_method(&req.method).map_err(|e| e.to_string())?;
@@ -657,13 +668,6 @@ impl Bridge {
             && method == reqwest::Method::POST
             && canonical_path(&path) == LOGOUT_PATH
             && self.has_session_cookie(&url);
-        let account_token = if signing_out_account {
-            let t = self.device.get();
-            self.forget(Slot::Device);
-            t
-        } else {
-            None
-        };
         let client = if omit { &self.bare } else { &self.client };
         let mut rb = client.request(method.clone(), url);
         for (k, v) in headers {
@@ -674,8 +678,14 @@ impl Bridge {
         }
         // a network failure rejects, so the page's own "Can't reach OneLifeStack" path runs
         let res = rb.send().await;
-        if let Some(t) = &account_token {
-            self.end_late_session(t).await;
+        // the logout went first; then sync's credential goes (whether or not the logout got through), and its session
+        // is ended in the background, so the page's answer never waits for that
+        if signing_out_account {
+            let t = self.device.get();
+            self.forget(Slot::Device);
+            if let Some(t) = t {
+                self.end_session_later(t);
+            }
         }
         let res = res.map_err(|_| "network".to_string())?;
         let status = res.status();
@@ -785,6 +795,11 @@ mod tests {
     }
     /// like [`fake`], with the first answer held back for `first_delay` after its request arrived
     fn fake_slow(answers: Vec<(u16, Vec<u8>)>, first_delay: Duration) -> Fake {
+        let n = answers.len();
+        fake_delays(answers, (0..n).map(|i| if i == 0 { first_delay } else { Duration::ZERO }).collect())
+    }
+    /// like [`fake`]: answer `i` is held back for `delays[i]` after its request arrived (the request is logged first)
+    fn fake_delays(answers: Vec<(u16, Vec<u8>)>, delays: Vec<Duration>) -> Fake {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = parse_base(&format!("http://127.0.0.1:{}", l.local_addr().unwrap().port())).unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -792,9 +807,6 @@ mod tests {
         std::thread::spawn(move || {
             for (i, (status, body)) in answers.into_iter().enumerate() {
                 let (mut s, _) = l.accept().unwrap();
-                if i == 0 {
-                    std::thread::sleep(first_delay);
-                }
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 4096];
                 loop {
@@ -815,12 +827,13 @@ mod tests {
                     }
                 }
                 log.lock().unwrap().push(buf);
+                std::thread::sleep(delays.get(i).copied().unwrap_or_default());
                 let head = format!(
                     "HTTP/1.1 {status} X\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nLocation: /api/next\r\nContent-Disposition: attachment; filename=\"a.bin\"\r\nSet-Cookie: SESSION=s\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
-                s.write_all(head.as_bytes()).unwrap();
-                s.write_all(&body).unwrap();
+                // a caller that gave up (a capped wait) has closed its end
+                let _ = s.write_all(head.as_bytes()).and_then(|_| s.write_all(&body));
             }
         });
         Fake { base, seen }
@@ -1313,11 +1326,70 @@ mod tests {
         b.jar.add_cookie_str("ols_session=browser; Path=/", &f.base);
         run(b.send(req("POST", "/api/auth/logout", &[("Accept", "application/json")], None))).unwrap();
         assert_eq!(disk.get(), None);
+        // the end of sync's session runs in the background (follow-up 9)
+        let end = std::time::Instant::now() + Duration::from_secs(3);
+        while f.seen.lock().unwrap().len() < 2 && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let seen = f.seen.lock().unwrap();
         assert!(request_line(&seen[0]).starts_with("POST /api/auth/logout "));
         assert_eq!(header_of(&seen[0], "authorization"), None, "the account logout carries no bearer");
         assert!(request_line(&seen[1]).starts_with("DELETE /api/auth/session "), "{}", request_line(&seen[1]));
         assert_eq!(header_of(&seen[1], "authorization").as_deref(), Some("Bearer device-secret-7a8b"));
+    }
+
+    /// A device store that writes "CREDENTIAL DELETED" into the fake server's log when it is cleared, so a test can see
+    /// what happened first.
+    struct Marking(Shared, Arc<Mutex<Vec<Vec<u8>>>>);
+    impl TokenStore for Marking {
+        fn get(&self) -> Option<String> {
+            self.0.get()
+        }
+        fn set(&self, token: Option<String>) {
+            if token.is_none() {
+                self.1.lock().unwrap().push(b"CREDENTIAL DELETED\r\n\r\n".to_vec());
+            }
+            self.0.set(token)
+        }
+    }
+
+    #[test]
+    fn the_account_logout_goes_first_and_the_late_end_never_holds_the_page() {
+        // follow-up 9: the logout reaches the server before the credential is deleted; the DELETE of sync's session
+        // that follows is best effort and the page's answer doesn't wait for it (it is held 5 s here)
+        let f = fake_delays(vec![(204, vec![]), (204, vec![])], vec![Duration::ZERO, Duration::from_secs(5)]);
+        let disk = Shared::default();
+        disk.set(Some("device-secret-9a9a".into()));
+        let b = Bridge::with_store(f.base.clone(), Box::new(Marking(disk.clone(), f.seen.clone())));
+        b.jar.add_cookie_str("ols_session=browser; Path=/", &f.base);
+        let t0 = std::time::Instant::now();
+        let r = run(b.send(req("POST", "/api/auth/logout", &[("Accept", "application/json")], None))).unwrap();
+        assert_eq!(r.status, 204);
+        assert!(t0.elapsed() < Duration::from_millis(1500), "the page waited {:?} for the late DELETE", t0.elapsed());
+        assert_eq!(disk.get(), None);
+        let end = std::time::Instant::now() + Duration::from_secs(3);
+        while f.seen.lock().unwrap().len() < 3 && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let seen = f.seen.lock().unwrap();
+        let lines: Vec<String> = seen.iter().map(|r| request_line(r)).collect();
+        assert!(lines[0].starts_with("POST /api/auth/logout "), "{lines:?}");
+        assert_eq!(lines[1], "CREDENTIAL DELETED", "{lines:?}");
+        assert!(lines[2].starts_with("DELETE /api/auth/session "), "{lines:?}");
+        assert_eq!(header_of(&seen[2], "authorization").as_deref(), Some("Bearer device-secret-9a9a"));
+    }
+
+    #[test]
+    fn a_failed_account_logout_still_deletes_the_credential() {
+        let disk = Shared::default();
+        disk.set(Some("device-secret-9b9b".into()));
+        let base = parse_base("http://127.0.0.1:9").unwrap();
+        let b = Bridge::with_store(base.clone(), Box::new(disk.clone()));
+        b.jar.add_cookie_str("ols_session=browser; Path=/", &base);
+        let t0 = std::time::Instant::now();
+        assert_eq!(run(b.send(req("POST", "/api/auth/logout", &[], None))).unwrap_err(), "network");
+        assert!(t0.elapsed() < Duration::from_secs(4));
+        assert_eq!(disk.get(), None);
     }
 
     #[test]
