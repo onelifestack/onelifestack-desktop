@@ -11,7 +11,8 @@
 //! token (`GET /api/pair/{id}`, in memory, made the device token only when the pairing completes: a successful
 //! `POST /api/devices` sent with it). The page gets a stand-in for each ([`page_token`]); the stand-in it sends back
 //! picks the slot. Ending a session (`DELETE /api/auth/session`, `POST /api/auth/logout` with a bearer) or a 401 for a
-//! token forgets that slot, and the device's credential is deleted. Every answer is searched for every token this run
+//! token forgets that slot, and the device's credential is deleted; so does the account's Sign out (a cookie logout
+//! while the jar holds a session), which also ends sync's session. Every answer is searched for every token this run
 //! has held, which is replaced with its stand-in before the page sees it. Bodies travel as base64 both ways, so files
 //! and form data keep their bytes.
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -532,6 +533,14 @@ impl Bridge {
         true
     }
 
+    /// The jar holds the account's session cookie (`ols_session`) for this server.
+    fn has_session_cookie(&self, url: &Url) -> bool {
+        self.jar
+            .cookies(url)
+            .and_then(|h| h.to_str().ok().map(|s| s.split(';').any(|c| c.trim_start().starts_with("ols_session="))))
+            .unwrap_or(false)
+    }
+
     /// A token that arrived after its slot was signed out still stands for a live session on the server: end it (best
     /// effort; it runs out on its own otherwise). No cookies.
     async fn end_late_session(&self, token: &str) {
@@ -577,6 +586,21 @@ impl Bridge {
         if let (true, Some(s)) = (ends_session(&method, &path), slot) {
             self.forget(s);
         }
+        // the account's Sign out (a cookie logout, no bearer) while signed in here: sync's token goes too, and its
+        // session is ended after the logout (best effort). Only with a session cookie in the jar, so a logout that
+        // signs nobody out (the window check's) never deletes a stored credential.
+        let signing_out_account = slot.is_none()
+            && !omit
+            && method == reqwest::Method::POST
+            && canonical_path(&path) == LOGOUT_PATH
+            && self.has_session_cookie(&url);
+        let account_token = if signing_out_account {
+            let t = self.device.get();
+            self.forget(Slot::Device);
+            t
+        } else {
+            None
+        };
         let client = if omit { &self.bare } else { &self.client };
         let mut rb = client.request(method.clone(), url);
         for (k, v) in headers {
@@ -586,7 +610,11 @@ impl Bridge {
             rb = rb.body(b);
         }
         // a network failure rejects, so the page's own "Can't reach OneLifeStack" path runs
-        let res = rb.send().await.map_err(|_| "network".to_string())?;
+        let res = rb.send().await;
+        if let Some(t) = &account_token {
+            self.end_late_session(t).await;
+        }
+        let res = res.map_err(|_| "network".to_string())?;
         let status = res.status();
         let headers = response_headers(res.headers().iter().filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str(), v))));
         let mut bytes = res.bytes().await.map_err(|_| "network".to_string())?.to_vec();
@@ -620,7 +648,7 @@ impl Bridge {
                     if let Some(t) = &sent {
                         self.retire_pairing(Some(t));
                     }
-                } else if *method == reqwest::Method::POST && canonical_path(&path) == DEVICES_PATH && self.device.get().is_none() {
+                } else if method == reqwest::Method::POST && canonical_path(&path) == DEVICES_PATH && self.device.get().is_none() {
                     // this computer registered as a device on the pairing's sign-in: the pairing is complete and its
                     // token is now the device's. Never over a sync token that is already here: then it stays the
                     // pairing slot's (its stand-in still finds it).
@@ -1171,6 +1199,34 @@ mod tests {
         run(b.send(req("POST", "/api/devices", &[("Authorization", "Bearer held-by-the-app-for-pairing")], Some(br#"{"kind":"web"}"#)))).unwrap();
         assert_eq!(b.device.get().as_deref(), Some("device-secret-3c4d"));
         assert_eq!(b.pairing.get().as_deref(), Some("pairing-secret-5e6f"));
+    }
+
+    #[test]
+    fn the_accounts_sign_out_deletes_the_sync_credential() {
+        // the SPA's Sign out is a cookie logout with no bearer: sync's token goes too, and its session is ended
+        let f = fake(vec![(204, vec![]), (204, vec![])]);
+        let disk = Shared::default();
+        disk.set(Some("device-secret-7a8b".into()));
+        let b = Bridge::with_store(f.base.clone(), Box::new(disk.clone()));
+        b.jar.add_cookie_str("ols_session=browser; Path=/", &f.base);
+        run(b.send(req("POST", "/api/auth/logout", &[("Accept", "application/json")], None))).unwrap();
+        assert_eq!(disk.get(), None);
+        let seen = f.seen.lock().unwrap();
+        assert!(request_line(&seen[0]).starts_with("POST /api/auth/logout "));
+        assert_eq!(header_of(&seen[0], "authorization"), None, "the account logout carries no bearer");
+        assert!(request_line(&seen[1]).starts_with("DELETE /api/auth/session "), "{}", request_line(&seen[1]));
+        assert_eq!(header_of(&seen[1], "authorization").as_deref(), Some("Bearer device-secret-7a8b"));
+    }
+
+    #[test]
+    fn a_logout_with_no_session_here_keeps_the_sync_credential() {
+        // the window check posts a bare logout on every start: that must never delete a stored credential
+        let f = fake(vec![(204, vec![])]);
+        let disk = Shared::default();
+        disk.set(Some("device-secret-9c0d".into()));
+        let b = Bridge::with_store(f.base.clone(), Box::new(disk.clone()));
+        run(b.send(req("POST", "/api/auth/logout", &[], None))).unwrap();
+        assert_eq!(disk.get().as_deref(), Some("device-secret-9c0d"));
     }
 
     #[test]

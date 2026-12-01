@@ -19,7 +19,9 @@ supersedes it). Next: run the checks below, then the onboarding screens (waiting
   device token only when this computer registers with it (`POST /api/devices` sent with the pairing stand-in, 2xx).
   A trade for a cookie (`POST /api/auth/token/session`) spends it. A pairing never overwrites the sync token.
 - **Forgetting:** `DELETE /api/auth/session` (stop syncing), `POST /api/auth/logout` with a bearer, and a 401 to a
-  token that was sent forget that slot; for the device slot the credential is deleted (unlinked = 401).
+  token that was sent forget that slot; for the device slot the credential is deleted (unlinked = 401). The account's
+  Sign out (the pinned SPA's cookie logout, no bearer) deletes it too and ends sync's session, but only when the jar
+  holds `ols_session`, so the window check's bare logout never deletes a stored credential.
 - **Review follow-ups (PR #4):** 1. every answer (any status, body bytes and headers) is searched for every token this
   run has held and for a JWT signature alone, replaced by the stand-in; a leftover empties the body / drops the header.
   Tested with a fake `/api/other` that echoes the token. 2. Opening the system browser asks first: "Open <host> in your
@@ -38,8 +40,9 @@ supersedes it). Next: run the checks below, then the onboarding screens (waiting
   `"desktop"` in `POST /api/devices` and `POST /api/pair` bodies (kind is not part of the 6-digit check). The SPA's own
   local copy (`runtime.ts`) still says web.
 - `Date` now passes to the page (the SPA's re-bind reads the server's clock from it).
-- **Independent review** (diff 3c132e4..4e4595a, by reading; it could not compile either): no compile error found.
-  Taken: a stale pairing stand-in no longer falls back to the sync token (the pairing page's clean-up could have
+- **Independent review** (diff 3c132e4..4e4595a, by reading; it could not compile either). It found no compile error,
+  but one (`*method` on an owned value) was found afterwards and fixed, so more may show on the first build. The
+  fixes after it (1e5d96d and later) were not reviewed again. Taken: a stale pairing stand-in no longer falls back to the sync token (the pairing page's clean-up could have
   signed sync out); a pairing never replaces a sync token already present; the viewer frame is sandboxed; a 401 is not
   a sign-out (it no longer throws away a refresh on its way); a pairing refresh racing its sign-out isn't kept; a
   confirm that never answers stops blocking after 60 s. Left: redaction matches exact bytes (a JSON- or
@@ -55,8 +58,11 @@ supersedes it). Next: run the checks below, then the onboarding screens (waiting
 ## Checks to run (not run)
 1. `scripts/fetch-spa.sh --placeholder`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`.
    New crates (`tauri-plugin-dialog`, `windows-sys` features) update Cargo.lock on first build; commit it.
+   `credential_manager_stores_loads_and_deletes` writes the real Credential Manager (test target): on a runner that
+   runs as a service account without a loaded profile, CredWriteW can fail (Windows error 1312); read a red `rust` job
+   with that in mind.
 2. Release build (`npm run tauri build`), then `node lab/wincheck.mjs` (adds: blob viewer, HEAD 405).
-3. `cargo build --features custom-protocol` (debug, reads `OLS_API_BASE`), then `node lab/wincheck.mjs --lab
+3. `cargo build -p onelifestack-desktop --features custom-protocol` (debug, reads `OLS_API_BASE`), then `node lab/wincheck.mjs --lab
    target/debug/onelifestack-desktop.exe`: sign in against a local fake server, token in Credential Manager (cmdkey),
    echo redacted, Quit, start, `/api/auth/me` through the bridge 200 with the real token, stop syncing deletes it.
    The release build can't do this part: it always talks to its built-in server, by design.

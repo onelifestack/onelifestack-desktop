@@ -10,7 +10,7 @@
 //
 // --lab <exe>: also the token's restart check against a local fake server (this script starts it on 127.0.0.1). It
 // needs a build that reads OLS_API_BASE, which only debug builds do (a release build always talks to its own server):
-// `cargo build --features custom-protocol` (debug, with the SPA embedded) gives target/debug/onelifestack-desktop.exe.
+// `cargo build -p onelifestack-desktop --features custom-protocol` (debug, with the SPA embedded) gives target/debug/onelifestack-desktop.exe.
 // Signs in (POST /api/auth/token), checks the token is in Credential Manager (cmdkey) and an echo of it comes back
 // redacted, quits, starts again, and GET /api/auth/me with the page's stand-in answers 200 (the fake server only
 // accepts the real token). Then stop syncing deletes the credential. The fake server's credential
@@ -243,7 +243,8 @@ function fakeServer() {
 // Credential Manager through cmdkey: whether a generic credential with this target exists (never its secret)
 function credentialThere(target) {
   try {
-    return execFileSync("cmdkey", [`/list:${target}`], { encoding: "utf8" }).includes(target);
+    // the header line names the target even when nothing is stored ("* NONE *"); an entry has "Target: ...target=<name>"
+    return execFileSync("cmdkey", [`/list:${target}`], { encoding: "utf8" }).includes(`target=${target}`);
   } catch {
     return false;
   }
@@ -263,7 +264,7 @@ async function labPage() {
 
 if (labExe) {
   if (!existsSync(labExe)) {
-    record("lab build", false, `no app at ${labExe}: cargo build --features custom-protocol`);
+    record("lab build", false, `no app at ${labExe}: cargo build -p onelifestack-desktop --features custom-protocol`);
   } else {
     const fake = await fakeServer();
     const target = `com.onelifestack.desktop/${fake.origin}`;

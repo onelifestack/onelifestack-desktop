@@ -33,7 +33,7 @@ Worked with the `desktop-pipeline` skill, but in the OneLifeStack look: this app
 ## Checks
 - `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings` (needs `dist/`: fetch-spa first).
 - Window check on Windows: `lab/wincheck.mjs` (see the file) against a built exe, with one restart; `--lab <debug exe>`
-  adds the token's restart check against a local fake server (`cargo build --features custom-protocol`);
+  adds the token's restart check against a local fake server (`cargo build -p onelifestack-desktop --features custom-protocol`);
   `lab/accountcheck.mjs` signs up a throwaway account and goes past the recovery words (needs a server open to sign-ups;
   it refuses a server with no owner yet unless `--may-own`).
 - `desk gate --no-build` from desktop-pipeline: the kit, app.json/tokens, commit-email and typecheck/vitest checks don't
