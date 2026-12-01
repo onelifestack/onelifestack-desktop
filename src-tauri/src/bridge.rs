@@ -513,13 +513,36 @@ impl Bridge {
         }
     }
 
-    /// Stores a pairing token unless the pairing slot ended after `started` (a refresh racing a sign-out).
-    fn keep_pairing_token(&self, token: String, started: Option<u64>) -> bool {
+    /// Stores a pairing token unless the pairing slot ended after `started` (a refresh racing a sign-out). A refresh of
+    /// a pairing token that became the device's meanwhile (`sent` is the device token now) goes to the device slot: the
+    /// refresh ended the session of the token it sent, so the device slot would otherwise hold an ended session.
+    fn keep_pairing_token(&self, token: String, started: Option<u64>, sent: Option<&str>, sign_outs: u64) -> bool {
         let _g = self.signed_out.lock().unwrap_or_else(|p| p.into_inner());
         if started.is_some_and(|s| self.pairing_ends.load(Ordering::SeqCst) != s) {
+            let promoted = sent.is_some_and(|s| self.device.get().as_deref() == Some(s));
+            if promoted && self.sign_outs.load(Ordering::SeqCst) == sign_outs {
+                self.device.set(Some(token));
+                return true;
+            }
             return false;
         }
         self.pairing.set(Some(token));
+        true
+    }
+
+    /// The pairing completed: its token becomes the device's (unless a sign-out started after `started`, or the
+    /// pairing slot no longer holds it). Counts as an end of the pairing slot, so a refresh of it on its way follows it.
+    fn promote_pairing(&self, token: &str, started: u64) -> bool {
+        let _g = self.signed_out.lock().unwrap_or_else(|p| p.into_inner());
+        if self.pairing.get().as_deref() != Some(token) || self.device.get().is_some() {
+            return false;
+        }
+        self.pairing_ends.fetch_add(1, Ordering::SeqCst);
+        self.pairing.set(None);
+        if self.sign_outs.load(Ordering::SeqCst) != started {
+            return false;
+        }
+        self.device.set(Some(token.to_string()));
         true
     }
 
@@ -635,7 +658,9 @@ impl Bridge {
                     // that token stands for is ended; so is a token that belongs to no slot (nobody would hold it)
                     let kept = match into {
                         // a new pairing (the poll) always counts; a refresh of a pairing token only if its slot lives
-                        Some(Slot::Pairing) => self.keep_pairing_token(t.clone(), (call == TokenCall::Refresh).then_some(pairing_started)),
+                        Some(Slot::Pairing) => {
+                            self.keep_pairing_token(t.clone(), (call == TokenCall::Refresh).then_some(pairing_started), sent.as_deref(), started)
+                        }
                         Some(Slot::Device) => self.keep_device_token(t.clone(), started),
                         None => false,
                     };
@@ -655,8 +680,7 @@ impl Bridge {
                     // token is now the device's. Never over a sync token that is already here: then it stays the
                     // pairing slot's (its stand-in still finds it).
                     if let Some(t) = sent.clone().filter(|t| self.pairing.get().as_ref() == Some(t)) {
-                        self.pairing.set(None);
-                        if !self.keep_device_token(t.clone(), started) {
+                        if !self.promote_pairing(&t, started) {
                             self.end_late_session(&t).await;
                         }
                     }
@@ -1403,6 +1427,30 @@ mod tests {
         assert!(request_line(&seen[2]).starts_with("DELETE /api/auth/session "), "{}", request_line(&seen[2]));
         assert_eq!(header_of(&seen[2], "authorization").as_deref(), Some("Bearer late-secret-3c4d"));
         assert_eq!(header_of(&seen[2], "cookie"), None);
+    }
+
+    #[test]
+    fn a_pairing_refresh_racing_its_promotion_lands_in_the_device_slot() {
+        // follow-up 4: the pairing token P is refreshed (the server ends P's session, answers P2) while this computer's
+        // registration makes P the device's. P2 must end up the device's, not P (ended) and not the pairing slot.
+        let b = Bridge::new(parse_base("http://127.0.0.1:9").unwrap());
+        b.pairing.set(Some("pairing-P".into()));
+        let pairing_started = b.pairing_ends.load(Ordering::SeqCst);
+        let sign_outs = b.sign_outs.load(Ordering::SeqCst);
+        // the refresh went out with P; meanwhile the registration completes
+        assert!(b.promote_pairing("pairing-P", sign_outs));
+        assert_ne!(b.pairing_ends.load(Ordering::SeqCst), pairing_started, "a promotion ends the pairing slot");
+        // now the refresh's answer arrives
+        assert!(b.keep_pairing_token("pairing-P2".into(), Some(pairing_started), Some("pairing-P"), sign_outs));
+        assert_eq!(b.device.get().as_deref(), Some("pairing-P2"));
+        assert_eq!(b.pairing.get(), None);
+        // a pairing refresh racing a sign-out of the pairing slot is still not kept anywhere
+        b.pairing.set(Some("pairing-Q".into()));
+        let started = b.pairing_ends.load(Ordering::SeqCst);
+        b.retire_pairing(None);
+        assert!(!b.keep_pairing_token("pairing-Q2".into(), Some(started), Some("pairing-Q"), sign_outs));
+        assert_eq!(b.device.get().as_deref(), Some("pairing-P2"));
+        assert_eq!(b.pairing.get(), None);
     }
 
     #[test]
