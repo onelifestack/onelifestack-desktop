@@ -28,7 +28,7 @@ jobs:
       # predator-win has the stable toolchain installed; reinstalling it per job failed on reset downloads.
       - name: Rust toolchain on PATH
         shell: powershell
-        run: Add-Content -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.cargo\bin" -Encoding utf8
+        run: Add-Content -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.cargo\bin" -Encoding ascii
       - name: Rust toolchain (preinstalled)
         shell: bash
         run: cargo --version && rustc --version
@@ -47,7 +47,7 @@ jobs:
       # predator-win has the stable toolchain installed; reinstalling it per job failed on reset downloads.
       - name: Rust toolchain on PATH
         shell: powershell
-        run: Add-Content -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.cargo\bin" -Encoding utf8
+        run: Add-Content -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.cargo\bin" -Encoding ascii
       - name: Rust toolchain (preinstalled)
         shell: bash
         run: cargo --version && rustc --version && cargo clippy --version
@@ -72,7 +72,7 @@ jobs:
       # predator-win has the stable toolchain installed; reinstalling it per job failed on reset downloads.
       - name: Rust toolchain on PATH
         shell: powershell
-        run: Add-Content -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.cargo\bin" -Encoding utf8
+        run: Add-Content -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.cargo\bin" -Encoding ascii
       - name: Rust toolchain (preinstalled)
         shell: bash
         run: cargo --version && rustc --version
