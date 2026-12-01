@@ -69,8 +69,9 @@ pub trait Vault: Send + Sync {
     fn delete(&self, target: &str) -> Result<(), String>;
 }
 
-/// The device slot: loaded from the vault once at start, written through on every change. A vault failure is logged and
-/// the token is still kept for this run (sync works until Quit, as before).
+/// The device slot: loaded from the vault once at start, written through on every change. A vault failure is logged
+/// with the target name and leaves the slot empty (sync asks to sign in again), so what is used and what a restart
+/// loads never differ.
 pub struct PersistentTokenStore<V: Vault> {
     vault: V,
     target: String,
@@ -91,17 +92,30 @@ impl<V: Vault> TokenStore for PersistentTokenStore<V> {
     fn get(&self) -> Option<String> {
         self.cache.lock().map(|t| t.clone()).unwrap_or_else(|p| p.into_inner().clone())
     }
+    /// A failed write leaves the slot empty and deletes what the vault held before (else a restart would bring back an
+    /// older token than the one in use); a failed delete is logged with the target, and the slot is empty all the same.
     fn set(&self, token: Option<String>) {
         // the lock is held across the write, so the vault ends up with the last value set
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        let r = match &token {
-            Some(t) => self.vault.write(&self.target, t),
-            None => self.vault.delete(&self.target),
+        let kept = match &token {
+            Some(t) => match self.vault.write(&self.target, t) {
+                Ok(()) => token,
+                Err(e) => {
+                    eprintln!("token store: writing {}: {e}; the token is not kept", self.target);
+                    if let Err(e) = self.vault.delete(&self.target) {
+                        eprintln!("token store: deleting {} after a failed write: {e}", self.target);
+                    }
+                    None
+                }
+            },
+            None => {
+                if let Err(e) = self.vault.delete(&self.target) {
+                    eprintln!("token store: deleting {}: {e}", self.target);
+                }
+                None
+            }
         };
-        if let Err(e) = r {
-            eprintln!("token store: {} {}: {e}", if token.is_some() { "writing" } else { "deleting" }, self.target);
-        }
-        *cache = token;
+        *cache = kept;
     }
 }
 
@@ -304,13 +318,42 @@ mod tests {
     }
 
     #[test]
-    fn a_vault_that_fails_still_keeps_the_token_for_this_run() {
+    fn a_vault_that_fails_keeps_no_token() {
+        // follow-up 10 (replaces "still keeps the token for this run"): a token Credential Manager didn't take is not
+        // used either, so what is in use and what comes back after a restart can't differ
         let s = PersistentTokenStore::load(BrokenVault, "t".into());
         assert_eq!(s.get(), None);
         s.set(Some("k".into()));
-        assert_eq!(s.get().as_deref(), Some("k"));
+        assert_eq!(s.get(), None);
         s.set(None);
         assert_eq!(s.get(), None);
+    }
+
+    /// Writes fail, reads and deletes work: the old credential is there from before.
+    #[derive(Clone, Default)]
+    struct WriteFails(FakeVault);
+    impl Vault for WriteFails {
+        fn read(&self, target: &str) -> Result<Option<String>, String> {
+            self.0.read(target)
+        }
+        fn write(&self, _: &str, _: &str) -> Result<(), String> {
+            Err("Windows error 1312".into())
+        }
+        fn delete(&self, target: &str) -> Result<(), String> {
+            self.0.delete(target)
+        }
+    }
+
+    #[test]
+    fn a_failed_write_clears_the_slot_and_deletes_the_old_credential() {
+        let v = WriteFails::default();
+        v.0.write("t/w", "old-token").unwrap();
+        let s = PersistentTokenStore::load(v.clone(), "t/w".into());
+        assert_eq!(s.get().as_deref(), Some("old-token"));
+        s.set(Some("new-token".into()));
+        assert_eq!(s.get(), None, "a token the vault didn't take is not used");
+        assert_eq!(v.read("t/w"), Ok(None), "the old token would come back after a restart");
+        assert_eq!(PersistentTokenStore::load(v, "t/w".into()).get(), None);
     }
 
     #[test]
