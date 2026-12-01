@@ -118,8 +118,7 @@ pub fn run() {
         // the "Open in your browser?" confirm, shown from Rust; the window has no dialog permission
         .plugin(tauri_plugin_dialog::init())
         .manage(nav::OpenGate::default())
-        .manage(std::sync::Mutex::new(toast::ToastGate::default()))
-        // the device token from Credential Manager (com.onelifestack.desktop/<server origin>), so sync works after a restart
+        .manage(std::sync::Mutex::new(toast::ToastGate::default()))        // the device token from Credential Manager (com.onelifestack.desktop/<server origin>), so sync works after a restart
         // and this computer's device id (com.onelifestack.desktop/device-id/<server origin>), so an unlink can be confirmed
         .manage(bridge::Bridge::with_stores(base.clone(), tokens::device_store(&base), tokens::device_id_store(&base)))
         .invoke_handler(tauri::generate_handler![
@@ -186,8 +185,7 @@ pub fn run() {
             // nothing is tracked until the person allows it: asked now when never answered, the autostart launch
             // (hidden in the tray) included (PR #8 follow-up 2)
             tracking::ask_consent_at_start(app.handle());
-            tray::refresh(app.handle());
-            // every 5 s from now on, window shown or not (the tray keeps it running); Quit ends it
+            tray::refresh(app.handle());            // every 5 s from now on, window shown or not (the tray keeps it running); Quit ends it
             #[cfg(windows)]
             tracking::run_loop(app.handle().clone());
             Ok(())
@@ -203,10 +201,14 @@ pub fn run() {
                     tracking::finish(app);
                     let app = app.clone();
                     std::thread::spawn(move || {
-                        let until = Instant::now() + tracking::LAST_TAKE_WAIT;
+                        let started = Instant::now();
+                        let until = started + tracking::LAST_TAKE_WAIT;
                         while tracking::waiting(&app) && Instant::now() < until {
                             std::thread::sleep(std::time::Duration::from_millis(50));
                         }
+                        // the window check's Quit (lab/wincheck.mjs --lab) reads this line
+                        let taken = !tracking::waiting(&app);
+                        eprintln!("quit: last take {} after {} ms", if taken { "taken" } else { "not taken" }, started.elapsed().as_millis());
                         app.exit(0);
                     });
                 }

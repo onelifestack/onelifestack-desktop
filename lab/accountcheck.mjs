@@ -1,6 +1,6 @@
 // Account check on Windows (review fix 1, the wasm CSP): starts the built app with a scratch webview profile, creates a
 // throwaway account on the configured server in the real window and goes through the device vault's set-up (sql.js,
-// WebAssembly) past the recovery-words check. Pictures of each step land in lab/shots/ (the page's own, never the screen).
+// WebAssembly) past the recovery code check. Pictures of each step land in lab/shots/ (the page's own, never the screen).
 // Usage: node lab/accountcheck.mjs [path\to\OneLifeStack.exe] [--may-own]   (default target/release/onelifestack-desktop.exe)
 // It stops at a server that has no owner yet, unless --may-own says the throwaway account may become the owner.
 // The account is desktop-check+<time>@example.com with a fresh random password that is never printed or kept.
@@ -153,14 +153,14 @@ try {
   // the device vault's set-up: sql.js is WebAssembly, so this is where a CSP without 'wasm-unsafe-eval' stops
   const intro = await waitText(cdp, "Continue", 90000);
   record("vault set-up intro", true, `${intro.path} ${intro.text.split("\n").find((l) => /Step|what/i.test(l)) ?? ""} ${await shot(cdp, "account-2-intro.png")}`);
-  await click(cdp, "Continue");
-  await waitText(cdp, "I've written them down", 60000);
-  const words = JSON.parse(await evaluate(cdp, `JSON.stringify([...document.querySelectorAll('ol[aria-label="Recovery words"] li')].map((li) => li.innerText.trim().split(/\\s+/).pop()))`));
-  record("12 recovery words shown", words.length === 12 && words.every((w) => /^[a-z]+$/.test(w)), `${words.length} words ${await shot(cdp, "account-3-words.png")}`);
-  await click(cdp, "I've written them down");
-  await waitText(cdp, "Word 3");
-  const asked = JSON.parse(await evaluate(cdp, `JSON.stringify([...document.querySelectorAll("label")].map((l) => l.innerText.trim()).filter((t) => /^Word \\d+/.test(t)).map((t) => +t.match(/\\d+/)[0]))`));
-  for (const n of asked) await fill(cdp, `Word ${n}`, words[n - 1]);
+  for (const l of ["Continue", "Show my recovery code", "Make my recovery code"]) if (await evaluate(cdp, `[...document.querySelectorAll("button")].some((b) => b.innerText.trim() === ${JSON.stringify(l)})`)) { await click(cdp, l); break; }
+  await waitText(cdp, "I've kept it safe", 60000);
+  // the recovery code (onelifestack-app #769): 7 groups of 4 letters and numbers
+  const code = await evaluate(cdp, `[...document.querySelectorAll('[aria-label="Recovery code"] span')].map((s) => s.innerText.trim()).join("-")`);
+  record("a recovery code shown (7 groups of 4)", /^([0-9A-Z]{4}-){6}[0-9A-Z]{4}$/.test(code), `${await shot(cdp, "account-3-code.png")}`);
+  await click(cdp, "I've kept it safe");
+  await waitText(cdp, "The last group of your code");
+  await fill(cdp, "The last group of your code", code.slice(-4));
   await shot(cdp, "account-4-check.png");
   await click(cdp, "Continue");
   // past the check: the next screen is the passkey offer (where WebView2 offers one) or the next onboarding step
@@ -168,11 +168,11 @@ try {
   let after;
   while (Date.now() < end) {
     after = await page(cdp);
-    if (!after.text.includes("Let's check you've got them")) break;
+    if (!after.text.includes("The last group of your code")) break;
     await sleep(400);
   }
-  const past = !!after && !after.text.includes("Let's check you've got them") && !after.text.includes("That didn't work");
-  record("past the recovery-words check", past, `${after?.path} "${after?.text.split("\n").filter(Boolean).slice(0, 3).join(" | ")}" ${await shot(cdp, "account-5-after.png")}`);
+  const past = !!after && !after.text.includes("The last group of your code");
+  record("past the recovery code check", past, `${after?.path} "${after?.text.split("\n").filter(Boolean).slice(0, 3).join(" | ")}" ${await shot(cdp, "account-5-after.png")}`);
 } catch (e) {
   record("journey", false, e.message);
   if (cdp) await shot(cdp, "account-fail.png").catch(() => {});

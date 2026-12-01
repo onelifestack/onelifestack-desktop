@@ -9,7 +9,7 @@
     "fetch-spa:placeholder": "bash scripts/fetch-spa.sh --placeholder",
     "fetch-spa:ps": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-spa.ps1",
     "wincheck": "node lab/wincheck.mjs",
-    "test:js": "node --test lab/js/desktop.test.mjs",
+    "build:lab": "node lab/build-lab.mjs",    "test:js": "node --test lab/js/desktop.test.mjs",
     "accountcheck": "node lab/accountcheck.mjs",
     "probe:hidden": "node lab/probe-hidden.mjs"
   },

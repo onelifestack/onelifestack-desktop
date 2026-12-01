@@ -5,7 +5,11 @@
 //   3. after a restart, Welcome again
 // and on each start: WebAssembly compiles under the CSP (sql.js), a non-UTF-8 body goes through the bridge, an absolute
 // server URL goes through the bridge, and any other origin is refused.
-// The account journey (sign up, vault set-up, recovery words) is lab/accountcheck.mjs.
+// The account journey against a real server (sign up, vault set-up, recovery code) is lab/accountcheck.mjs.
+// --lab (phase 4 and 5) also: the recovery file saved by "Download recovery file" and read back through the file
+// picker; the toast in Action Center (generic words, gone once answered); Ruling 2026-12-01 (an ended session locks and
+// asks to sign in, nothing erased, the device re-binds; an unlink wipes only once confirmed after signing in); the
+// tray's Quit (a second launch with --lab-quit): the app ends within ~4 s, the page's last take first, no sync after.
 // Pictures are the page's own (Page.captureScreenshot): never the screen. They land in lab/shots/.
 //
 // --lab <exe>: also the token's restart check against a local fake server (this script starts it on 127.0.0.1). It
@@ -24,7 +28,7 @@
 import { spawn, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
-import { mkdirSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync, existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
@@ -34,8 +38,10 @@ const labExe = labAt >= 0 ? resolve(args[labAt + 1] ?? "") : null;
 const positional = args.filter((a, i) => !a.startsWith("--") && (labAt < 0 || i !== labAt + 1));
 // --phase4: only the phase 4 lab part (needs --lab); for working on it, never for a result
 const only4 = args.includes("--phase4");
-const exe = resolve(positional[0] ?? join(root, "target/release/onelifestack-desktop.exe"));
-const port = 9333;
+const portAt = args.indexOf("--port");
+const exe = resolve(positional.filter((a) => a !== args[portAt + 1])[0] ?? join(root, "target/release/onelifestack-desktop.exe"));
+// the webview's debugging port (--port: another one, when a copy elsewhere holds 9333)
+const port = portAt >= 0 ? Number(args[portAt + 1]) : 9333;
 const scratch = join(root, ".desk/wincheck");
 const shots = join(root, "lab/shots");
 const WELCOME = "Your time, across your devices.";
@@ -43,22 +49,23 @@ const results = [];
 const consoleLines = [];
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// ok: true PASS, false FAIL, null NOT CHECKED (said plainly, never counted as a pass)
 function record(name, ok, detail = "") {
   results.push({ name, ok, detail });
   const d = detail.length > 240 ? `${detail.slice(0, 240)}...` : detail;
-  console.log(`${ok ? "PASS" : "FAIL"} ${name}${d ? ` - ${d}` : ""}`);
+  console.log(`${ok === null ? "NOT CHECKED" : ok ? "PASS" : "FAIL"} ${name}${d ? ` - ${d}` : ""}`);
 }
 
 // `lines`: an array that gets the app's stderr lines (the lab reads its "toast:" and "revoked:" lines; they name no
 // reminder words)
-function launch(path = exe, extra = {}, lines = null) {
+function launch(path = exe, extra = {}, lines = null, argv = []) {
   const env = {
     ...process.env,
     ...extra,
     WEBVIEW2_USER_DATA_FOLDER: join(scratch, "webview"),
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`,
   };
-  const child = spawn(path, [], { env, stdio: ["ignore", "ignore", lines ? "pipe" : "ignore"] });
+  const child = spawn(path, argv, { env, stdio: ["ignore", "ignore", lines ? "pipe" : "ignore"] });
   if (lines) {
     let rest = "";
     child.stderr.on("data", (d) => {
@@ -95,16 +102,28 @@ async function connect(wsUrl) {
   await new Promise((ok, bad) => { ws.onopen = ok; ws.onerror = bad; });
   let id = 0;
   const waiting = new Map();
+  const events = []; // other protocol events, for `on` (Page.fileChooserOpened)
   ws.onmessage = (m) => {
     const msg = JSON.parse(m.data);
     if (msg.id && waiting.has(msg.id)) { waiting.get(msg.id)(msg); waiting.delete(msg.id); }
     else if (msg.method === "Runtime.consoleAPICalled") consoleLines.push(`${msg.params.type}: ${msg.params.args.map((a) => a.value ?? a.description).join(" ")}`);
     else if (msg.method === "Log.entryAdded") consoleLines.push(`${msg.params.entry.level}: ${msg.params.entry.text}`);
+    else if (msg.method) events.push({ at: Date.now(), ...msg });
   };
   const send = (method, params = {}) => new Promise((ok) => { const i = ++id; waiting.set(i, ok); ws.send(JSON.stringify({ id: i, method, params })); });
+  // the first event `method` after `since`, waited for up to `timeoutMs` (null when none came)
+  const on = async (method, since, timeoutMs = 10000) => {
+    const end = Date.now() + timeoutMs;
+    while (Date.now() < end) {
+      const e = events.find((x) => x.method === method && x.at >= since);
+      if (e) return e;
+      await sleep(100);
+    }
+    return null;
+  };
   await send("Runtime.enable");
   await send("Log.enable");
-  return { send, close: () => ws.close() };
+  return { send, on, close: () => ws.close() };
 }
 
 async function evaluate(cdp, expression) {
@@ -243,6 +262,24 @@ async function run(label, child) {
 }
 
 if (!only4 && !existsSync(exe)) { console.error(`no app at ${exe}: build it first`); process.exit(2); }
+// another copy already answering on the debugging port (a lab run left over, or the app started by hand with the port
+// open) would be driven instead of the one started here: refuse, and say which
+{
+  const busy = await fetch(`http://127.0.0.1:${port}/json/list`).then((r) => r.json(), () => null);
+  if (busy) {
+    let who = "";
+    try {
+      who = execFileSync("netstat", ["-ano", "-p", "TCP"], { encoding: "utf8" }).split(/\r?\n/).filter((l) => l.includes(`:${port} `) && /LISTENING/.test(l)).join("; ");
+      const pid = (who.match(/LISTENING\s+(\d+)/) ?? [])[1];
+      if (pid) {
+        // the webview's owner: the app that started it (its path says which build, its start time how old it is)
+        who += ` | ${execFileSync("powershell", ["-NoProfile", "-Command", `$p = Get-CimInstance Win32_Process -Filter 'ProcessId=${Number(pid)}'; $q = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $p.ParentProcessId); '{0} {1} started {2}' -f $q.ProcessId, $q.ExecutablePath, $q.CreationDate`], { encoding: "utf8" }).trim()}`;
+      }
+    } catch {}
+    console.error(`the debugging port ${port} is taken already (${busy.map((p) => p.url).join(", ")}); ${who}. Quit that copy first.`);
+    process.exit(2);
+  }
+}
 rmSync(scratch, { recursive: true, force: true });
 mkdirSync(scratch, { recursive: true });
 mkdirSync(shots, { recursive: true });
@@ -463,6 +500,7 @@ function syncServer() {
   const log = []; // { at, method, path, session }
   const sessions = new Map(); // cookie value -> { live, device }
   const devices = new Map(); // id -> DeviceView (+ unlinked)
+  const rebinds = []; // { at, id }
   let check = null;
   let n = 0;
   const user = (u) => ({
@@ -508,6 +546,16 @@ function syncServer() {
       if (path === "/api/devices" && (req.method === "GET" || req.method === "HEAD")) return json(200, [...devices.values()].filter((d) => !d.unlinked).map(view));
       if (path === "/api/devices" && req.method === "POST") {
         if (s.device) return json(409, { code: "already_registered" });
+        // a re-bind (API.md R-P1-8): the device moves to this sign-in, same id; unknown or unlinked: 404. (The fake
+        // can't check the proof; the real server does.)
+        if (body.rebind) {
+          const d = devices.get(String(body.rebind.deviceId ?? ""));
+          if (!d || d.unlinked) return json(404, { code: "not_found" });
+          for (const o of sessions.values()) if (o !== s && o.device === d.id) { o.device = null; o.live = false; }
+          s.device = d.id;
+          rebinds.push({ at: Date.now(), id: d.id });
+          return json(200, view(d));
+        }
         const d = { id: `dev-${++n}`, name: String(body.name ?? ""), kind: String(body.kind ?? ""), boxPub: body.boxPub, signPub: body.signPub, unlinked: false };
         devices.set(d.id, d);
         s.device = d.id;
@@ -536,7 +584,11 @@ function syncServer() {
     if (d) d.unlinked = true;
     for (const s of sessions.values()) if (s.device === id) s.live = false;
   };
-  return new Promise((ok) => server.listen(0, "127.0.0.1", () => ok({ server, origin: `http://127.0.0.1:${server.address().port}`, log, devices, unlink })));
+  // a password change or "sign out everywhere": the device's session ends, the device stays linked (and listed)
+  const endSession = (id) => {
+    for (const s of sessions.values()) if (s.device === id) s.live = false;
+  };
+  return new Promise((ok) => server.listen(0, "127.0.0.1", () => ok({ server, origin: `http://127.0.0.1:${server.address().port}`, log, devices, unlink, endSession, rebinds })));
 }
 
 const pageState = (cdp) => evaluate(cdp, "JSON.stringify({ path: location.pathname, text: document.body ? document.body.innerText : '' })").then((s) => (s ? JSON.parse(s) : { path: "", text: "" }));
@@ -574,6 +626,81 @@ async function fill(cdp, label, value) {
   })()`);
   if (!ok) throw new Error(`no field "${label}"`);
 }
+// the same for a field or button that has only an aria-label (the sign-in form)
+async function fillAria(cdp, label, value) {
+  const ok = await evaluate(cdp, `(() => {
+    const el = document.querySelector(${JSON.stringify(`input[aria-label="${label}"]`)});
+    if (!el) return false;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(el, ${JSON.stringify(value)});
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    return true;
+  })()`);
+  if (!ok) throw new Error(`no field "${label}"`);
+}
+const clickAria = (cdp, label) => evaluate(cdp, `(() => {
+  const el = document.querySelector(${JSON.stringify(`button[aria-label="${label}"]`)});
+  if (!el || el.disabled) return false;
+  el.click();
+  return true;
+})()`);
+// the app's toasts in Action Center (WinRT's history, through Windows PowerShell): [{ tag, group, xml }]. A debug build
+// shows its toasts under PowerShell's AppUserModelID (toast.rs), an installed one under its identifier.
+const POWERSHELL_AUMID = "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe";
+function actionCenter(aumid) {
+  const id = aumid.replace(/'/g, "''");
+  const ps = `[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null
+$h = @([Windows.UI.Notifications.ToastNotificationManager]::History.GetHistory('${id}'))
+$s = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('${id}').Setting
+ConvertTo-Json -Compress -Depth 3 @{ setting = "$s"; count = $h.Count; items = @($h | Where-Object { $_.Group -eq 'ols' } | ForEach-Object { @{ tag = $_.Tag; group = $_.Group; xml = $_.Content.GetXml() } }) }`;
+  try {
+    const out = JSON.parse(execFileSync("powershell", ["-NoProfile", "-Command", ps], { encoding: "utf8" }).trim());
+    const items = [].concat(out.items ?? []);
+    items.note = `Windows' setting for it: ${out.setting}; ${out.count} toast(s) of that app in Action Center`;
+    return items;
+  } catch (e) {
+    const none = [];
+    none.note = String(e.message).slice(0, 200);
+    return none;
+  }
+}
+// this Windows user's Downloads folder (where WebView2 saves a download by default)
+function downloadsFolder() {
+  try {
+    return execFileSync("powershell", ["-NoProfile", "-Command", "(New-Object -ComObject Shell.Application).NameSpace('shell:Downloads').Self.Path"], { encoding: "utf8" }).trim();
+  } catch {
+    return join(process.env.USERPROFILE ?? "", "Downloads");
+  }
+}
+// after a 401 (the vault locked, the sign-in asked for): sign in again and unlock with the recovery code; true once the
+// app is back past both (Home or an unlinked screen), with what was passed
+async function signInAndUnlock(cdp, email, password, code, timeoutMs = 120000) {
+  const passed = [];
+  const end = Date.now() + timeoutMs;
+  while (Date.now() < end) {
+    const v = await pageState(cdp).catch(() => null);
+    if (!v) { await sleep(500); continue; }
+    if (await evaluate(cdp, `!!document.querySelector('input[aria-label="Password"]')`)) {
+      if (await evaluate(cdp, `!!document.querySelector('input[aria-label="Email address"]')`)) await fillAria(cdp, "Email address", email);
+      await fillAria(cdp, "Password", password);
+      await clickAria(cdp, "Sign in");
+      passed.push("signed in");
+      await sleep(2500);
+      continue;
+    }
+    if (v.text.includes("Your recovery code") && (await evaluate(cdp, `[...document.querySelectorAll("label")].some((l) => l.innerText.trim().startsWith("Your recovery code"))`))) {
+      await fill(cdp, "Your recovery code", code);
+      if (await clickIf(cdp, "Unlock")) passed.push("unlocked");
+      await sleep(2500);
+      continue;
+    }
+    if (await clickIf(cdp, "Use my recovery code")) { passed.push("use the code"); await sleep(800); continue; }
+    if (/(^\/$|^\/home)/.test(v.path) && !/Sign in|locked/i.test(v.text)) return { ok: true, passed, v };
+    if (v.text.includes("was unlinked") || v.text.includes(WELCOME)) return { ok: true, passed, v };
+    await sleep(700);
+  }
+  return { ok: false, passed, v: await pageState(cdp).catch(() => ({ path: "", text: "" })) };
+}
 // the SPA's own router, without a reload (a reload locks the vault)
 const go = (cdp, path) => evaluate(cdp, `history.pushState({}, "", ${JSON.stringify(path)}); dispatchEvent(new PopStateEvent("popstate")); "ok"`);
 
@@ -597,29 +724,57 @@ if (labExe && existsSync(labExe)) {
     app = launch(labExe, env, lines);
     cdp = await connect((await pageTarget()).webSocketDebuggerUrl);
 
-    // ---- in: a new account, the vault's set-up (recovery words), screen time's onboarding ----
+    // ---- in: a new account, the vault's set-up (recovery code and file), screen time's onboarding ----
+    const email = "lab@example.invalid";
+    const password = `Lab-${randomBytes(12).toString("base64url")}!9`;
     await waitFor(cdp, (v) => v.text.includes(WELCOME), "Welcome");
     await click(cdp, "Create account");
     await waitFor(cdp, (v) => v.text.includes("Password"), "the sign-up form");
     await fill(cdp, "Your name", "Lab Check");
-    await fill(cdp, "Email address", "lab@example.invalid");
-    await fill(cdp, "Password", `Lab-${randomBytes(12).toString("base64url")}!9`);
+    await fill(cdp, "Email address", email);
+    await fill(cdp, "Password", password);
     await click(cdp, "Create account");
-    await waitFor(cdp, (v) => /Continue/.test(v.text), "the vault set-up", 90000);
-    await click(cdp, "Continue");
-    await waitFor(cdp, (v) => v.text.includes("I've written them down"), "the recovery words");
-    const words = JSON.parse(await evaluate(cdp, `JSON.stringify([...document.querySelectorAll('ol[aria-label="Recovery words"] li')].map((li) => li.innerText.trim().split(/\\s+/).pop()))`));
-    await click(cdp, "I've written them down");
-    await waitFor(cdp, (v) => v.text.includes("Word "), "the words check");
-    const asked = JSON.parse(await evaluate(cdp, `JSON.stringify([...document.querySelectorAll("label")].map((l) => l.innerText.trim()).filter((t) => /^Word \\d+/.test(t)).map((t) => +t.match(/\\d+/)[0]))`));
-    for (const k of asked) await fill(cdp, `Word ${k}`, words[k - 1]);
-    await click(cdp, "Continue");
+    await waitFor(cdp, (v) => /Continue|Make my recovery code|Show my recovery code/.test(v.text), "the vault set-up", 90000);
+    for (const l of ["Continue", "Show my recovery code", "Make my recovery code"]) if (await clickIf(cdp, l)) break;
+    await waitFor(cdp, (v) => v.text.includes("I've kept it safe"), "the recovery code");
+    const code = await evaluate(cdp, `[...document.querySelectorAll('[aria-label="Recovery code"] span')].map((s) => s.innerText.trim()).join("-")`);
+    // "Download recovery file" is an <a download> to a blob: URL; WebView2 saves it to this user's Downloads (issue #11)
+    const downloads = downloadsFolder();
+    const fileName = `OneLifeStack recovery code ${code.replace(/-/g, "").slice(-4).toUpperCase()}.txt`;
+    const savedFile = join(downloads, fileName);
+    rmSync(savedFile, { force: true });
+    const downloadAt = Date.now();
+    await evaluate(cdp, `(() => { const b = [...document.querySelectorAll("button")].find((x) => x.innerText.trim() === "Download recovery file"); b && b.click(); return !!b; })()`);
+    let saved = false;
+    while (!saved && Date.now() < downloadAt + 15000) { saved = existsSync(savedFile) && readFileSync(savedFile, "utf8").replace(/[\s-]/g, "").includes(code.replace(/-/g, "")); if (!saved) await sleep(300); }
+    record("phase 5: Download recovery file saves the file (the code is in it)", saved, saved ? savedFile : `nothing at ${savedFile} in 15 s`);
+    await click(cdp, "I've kept it safe");
+    await waitFor(cdp, (v) => v.text.includes("The last group of your code"), "the code check");
+    // "Upload the recovery file instead" opens a file picker (intercepted here: the protocol answers it with the file just
+    // saved, so nobody has to pick); the vault checks the code in it
+    await cdp.send("Page.enable");
+    await cdp.send("Page.setInterceptFileChooserDialog", { enabled: true });
+    const pickAt = Date.now();
+    await clickIf(cdp, "Upload the recovery file instead");
+    const chooser = await cdp.on("Page.fileChooserOpened", pickAt);
+    record("phase 5: the recovery file's upload opens a file picker", !!chooser, chooser ? `mode ${chooser.params.mode}` : "no file chooser in 10 s");
+    if (chooser && saved) {
+      await cdp.send("DOM.enable");
+      await cdp.send("DOM.setFileInputFiles", { files: [savedFile], backendNodeId: chooser.params.backendNodeId });
+    } else {
+      await fill(cdp, "The last group of your code", code.slice(-4));
+      await click(cdp, "Continue");
+    }
+    await cdp.send("Page.setInterceptFileChooserDialog", { enabled: false });
+    const checked = await waitFor(cdp, (v) => !v.text.includes("The last group of your code"), "past the code check", 20000).then(() => true, () => false);
+    record("phase 5: the saved recovery file passes the code check", checked && !!chooser && saved);
+    rmSync(savedFile, { force: true });
     // the screens after it (a passkey offer, screen time's onboarding), each answered the way a person in a hurry
     // would; "Allow notifications" is the SPA's own question, answered yes
     const passed = [];
     const end = Date.now() + 180000;
     for (;;) {
-      if (Date.now() > end) throw new Error(`stuck after the words: ${passed.join(" > ")}`);
+      if (Date.now() > end) throw new Error(`stuck after the code: ${passed.join(" > ")}`);
       const v = await pageState(cdp).catch(() => null);
       if (!v) { await sleep(500); continue; }
       if (sync.devices.size && /(^\/$|^\/home)/.test(v.path) && !/Continue|Skip for now|Go to Home/.test(v.text)) break;
@@ -634,7 +789,7 @@ if (labExe && existsSync(labExe)) {
     const dev = [...sync.devices.values()].at(-1);
     record("phase 4: signed up, vault set up, this computer registered as a desktop", dev?.kind === "desktop", `${dev?.kind} ${dev?.name}; ${passed.join(" > ")}`);
     const allowed = await evaluate(cdp, "Notification.permission");
-    record("phase 4: notifications allowed through the SPA's own question", allowed === "granted", String(allowed));
+    record("phase 4: notifications: the shell's own permission (granted to the page)", allowed === "granted", String(allowed));
     record("phase 4: the vault's idle lock is never on this computer", (await evaluate(cdp, "localStorage.getItem('ols.vault.lockAfter')")) === "never");
 
     // ---- tracked minutes reach the page's store (the SPA pulls tracker_take: on the nudge, at start, every 5 min) ----
@@ -678,6 +833,16 @@ if (labExe && existsSync(labExe)) {
       return null;
     })();
     record("phase 4: the reminder fires as a Windows toast with the window hidden", !!shown && /\[Done, Snooze 10 min, Skip\]/.test(shown.line), shown?.line ?? "no toast within 150 s");
+    // PR #10 follow-ups 1 and 3: the toast is in Action Center with its tag, and says only generic words
+    const inCenter = shown ? actionCenter(POWERSHELL_AUMID) : [];
+    const ours = inCenter.find((t) => t.tag === (shown?.line.match(/shown (\d+)/) ?? [])[1]);
+    // Windows keeps nothing for an app whose notifications are off on this computer: then this can't be seen here
+    const centerOff = /DisabledFor/.test(inCenter.note ?? "");
+    record(
+      "phase 5: the toast in Action Center has its tag and only generic words",
+      centerOff ? null : !!ours && ours.xml.includes("Reminder from OneLifeStack") && !/Lab break|Stand up/.test(ours.xml),
+      ours ? ours.xml.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 120) : `not there; ${inCenter.note ?? ""}`,
+    );
     const popup = await evaluate(cdp, "(document.querySelector('[aria-live=\"polite\"]') || {}).innerText || ''");
     record("phase 4: picture of the page's own pop-up", true, `${popup.replace(/\s+/g, " ").slice(0, 80)} ${await shot(cdp, "lab-reminder.png")}`);
     const answered = shown ? await (async () => {
@@ -685,25 +850,105 @@ if (labExe && existsSync(labExe)) {
       while (Date.now() < until) { const l = after(shown.at, /^toast: answered /); if (l) return l; await sleep(300); }
       return null;
     })() : null;
-    await sleep(12000);
-    const posted = answered ? sync.log.filter((l) => l.at >= answered.at && l.method === "POST" && l.path === "/api/relay/batches") : [];
+    // the answer is a local write: the SPA's sync sends it on 2 s later, or with its next round (30 s)
+    const doneUntil = Date.now() + 40000;
+    let posted = [];
+    while (answered && Date.now() < doneUntil) {
+      posted = sync.log.filter((l) => l.at >= answered.at && l.method === "POST" && l.path === "/api/relay/batches");
+      if (posted.length) break;
+      await sleep(500);
+    }
+    const callsAfter = answered ? sync.log.filter((l) => l.at >= answered.at).map((l) => `${l.method} ${l.path}`) : [];
     const gone = !/Lab break/.test(await evaluate(cdp, "(document.querySelector('[aria-live=\"polite\"]') || {}).innerText || ''"));
     record("phase 4: the toast's Done is the page's Done (its pop-up is answered)", !!answered && gone, `${answered?.line ?? "not answered"}; pop-up ${gone ? "gone" : "still there"}`);
-    record("phase 4: Done reaches the fake server (a sealed batch from this device after it)", posted.length >= 1, `${posted.length} batch(es) in 12 s after Done`);
+    record("phase 4: Done reaches the fake server (a sealed batch from this device after it)", posted.length >= 1, `${posted.length} batch(es) after Done; calls: ${[...new Set(callsAfter)].join(", ")}`);
+    const leftInCenter = actionCenter(POWERSHELL_AUMID).filter((t) => ours && t.tag === ours.tag);
+    record("phase 5: the answered toast left Action Center", centerOff ? null : !!ours && leftInCenter.length === 0, centerOff ? inCenter.note : `${leftInCenter.length} left`);
 
-    // ---- unlinked from another device: sync's 401 wipes this computer and brings back Welcome ----
+    const lineAfter = async (t, re, timeoutMs) => {
+      const until = Date.now() + timeoutMs;
+      while (Date.now() < until) { const l = after(t, re); if (l) return l; await sleep(300); }
+      return null;
+    };
+    const askedToSignIn = (timeoutMs) => (async () => {
+      const until = Date.now() + timeoutMs;
+      while (Date.now() < until) {
+        if (await evaluate(cdp, `!!document.querySelector('input[aria-label="Password"]') || /locked/i.test(document.body.innerText)`).catch(() => false)) return true;
+        await sleep(500);
+      }
+      return false;
+    })();
+    const fresh = ["ols.vault.lockAfter", "ols.look", "ols.accent", "ols.textSize", "ols.theme"];
+    const pageKeeps = async () => ({
+      ls: JSON.parse(await evaluate(cdp, "JSON.stringify(Object.keys(localStorage))")).filter((k) => !fresh.includes(k)),
+      idb: JSON.parse(await evaluate(cdp, "indexedDB.databases().then((d) => JSON.stringify(d.map((x) => x.name)))")),
+    });
+    const idTarget = `com.onelifestack.desktop/device-id/${sync.origin}`;
+    record("phase 5 (ruling): this computer's device id is kept (Credential Manager)", credentialThere(idTarget), idTarget);
+
+    // ---- a password change / sign out everywhere: the session ends, the device is still listed. Ruling 2026-12-01:
+    // sync's 401 locks the vault and asks to sign in; nothing is erased ----
+    const kept = await pageKeeps();
+    const endedAt = Date.now();
+    sync.endSession(dev.id);
+    const outLine = await lineAfter(endedAt, /^signed out: /, 90000);
+    const asked = await askedToSignIn(30000);
+    const keptAfter = await pageKeeps();
+    const erased = after(endedAt, /^revoked: /);
+    record("phase 5 (ruling): an ended session (401, device still listed) locks and asks to sign in", !!outLine && asked, `${outLine?.line ?? "no sign-out within 90 s"} ${await shot(cdp, "lab-ended-signin.png")}`);
+    record(
+      "phase 5 (ruling): nothing erased on that 401 (vault, page storage, device id)",
+      !erased && keptAfter.idb.length >= kept.idb.length && keptAfter.idb.length > 0 && kept.ls.every((k) => keptAfter.ls.includes(k)) && credentialThere(idTarget),
+      `${erased ? "WIPED " : ""}indexedDB ${keptAfter.idb.join(",")}; storage keys ${keptAfter.ls.length}/${kept.ls.length}`,
+    );
+    const back = await signInAndUnlock(cdp, email, password, code);
+    const rebound = sync.rebinds.some((r) => r.at >= endedAt && r.id === dev.id);
+    const homeAgain = back.ok ? await waitFor(cdp, (v) => /lab-one|lab-two/.test(v.text), "the tracked apps again", 60000).then(() => true, () => false) : false;
+    record("phase 5 (ruling): signed in again and unlocked with the code: the same device (re-bound), its data still there", back.ok && rebound && homeAgain, `${back.passed.join(" > ")}; re-bound ${rebound}; ${await shot(cdp, "lab-ended-back.png")}`);
+
+    // ---- Quit (PR #10 follow-up 5): the tray's Quit, by a second launch with --lab-quit (debug builds only) ----
+    await sleep(8000); // a few tracker samples wait for the page again
+    const quitAt = Date.now();
+    const quitter = launch(labExe, env, null, ["--lab-quit"]);
+    const exitedIn = await Promise.race([new Promise((ok) => app.once("exit", () => ok(Date.now() - quitAt))), sleep(8000).then(() => null)]);
+    const quitLine = after(quitAt, /^quit: last take /);
+    await stop(quitter);
+    await sleep(10000);
+    const afterQuit = sync.log.filter((l) => l.at > quitAt + (exitedIn ?? 8000) && l.path.startsWith("/api/relay/")).length;
+    record("phase 5: Quit ends the app within ~4 s", exitedIn !== null && exitedIn <= 4500, exitedIn === null ? "still running after 8 s" : `${exitedIn} ms`);
+    record("phase 5: Quit gives the page the last batch first", !!quitLine && /taken after/.test(quitLine.line) && !/not taken/.test(quitLine.line), quitLine?.line ?? "no quit line");
+    record("phase 5: no relay calls after Quit", afterQuit === 0, `${afterQuit} in 10 s`);
+    if (exitedIn === null) await stop(app);
+    cdp.close();
+    await sleep(2000);
+    app = launch(labExe, env, lines);
+    cdp = await connect((await pageTarget()).webSocketDebuggerUrl);
+    const again1 = await signInAndUnlock(cdp, email, password, code);
+    record("phase 5: after Quit and a start, signed in and unlocked again", again1.ok, again1.passed.join(" > "));
+
+    // ---- unlinked from another device: the 401 locks first; after signing in, the device list without this device
+    // confirms the unlink: wiped, back at Welcome (Ruling 2026-12-01) ----
     const unlinkedAt = Date.now();
     sync.unlink(dev.id);
+    // the first 401 may be sync's (the shell signs out and reloads) or the account query's (the SPA's own sign-in):
+    // either way the person is asked to sign in, and nothing is wiped before that
+    const askedAgain = await askedToSignIn(90000);
+    const out2 = after(unlinkedAt, /^signed out: /);
+    const early = after(unlinkedAt, /^revoked: /);
+    record(
+      "phase 5 (ruling): an unlink's 401 asks to sign in first (nothing wiped before the unlink is confirmed)",
+      askedAgain && !early,
+      `${out2 ? out2.line : "the SPA's own sign-in (its account query had the 401 first)"}; ${early ? "WIPED before sign-in" : "nothing wiped"}`,
+    );
+    const signed = await signInAndUnlock(cdp, email, password, code);
     const wiped = await waitFor(cdp, (v) => v.text.includes(WELCOME), "Welcome after the unlink", 90000).catch((e) => ({ path: "", text: e.message }));
     const revokedLine = after(unlinkedAt, /^revoked: /);
-    record("phase 4: an unlinked device is wiped and back at Welcome", wiped.text.includes(WELCOME) && !!revokedLine, `${wiped.path}; ${revokedLine?.line ?? "no revoke"} ${await shot(cdp, "lab-revoked.png")}`);
-    // what the page kept is gone: the notifications answer is back to "default"; what is there now is only what a
-    // fresh start writes (desktop.js's lock default, the SPA's look defaults)
-    const fresh = ["ols.vault.lockAfter", "ols.look", "ols.accent", "ols.textSize", "ols.theme"];
-    const lsLeft = JSON.parse(await evaluate(cdp, "JSON.stringify(Object.keys(localStorage))")).filter((k) => !fresh.includes(k));
-    const perm = await evaluate(cdp, "Notification.permission");
-    record("phase 4: the page's storage was cleared (the notifications answer is gone)", lsLeft.length === 0 && perm === "default", `${perm}; left: ${lsLeft.join(",") || "only a fresh start's"}`);
-    record("phase 4: no Credential Manager entry for this server", !credentialThere(target), target);
+    record("phase 4: an unlinked device is wiped and back at Welcome", wiped.text.includes(WELCOME) && !!revokedLine, `${signed.passed.join(" > ")}; ${wiped.path}; ${revokedLine?.line ?? "no revoke"} ${await shot(cdp, "lab-revoked.png")}`);
+    // what the page kept is gone; what is there now is only what a fresh start writes (desktop.js's lock default, the
+    // SPA's look defaults)
+    const left = await pageKeeps();
+    record("phase 4: the page's storage was cleared", left.ls.length === 0, `left: ${left.ls.join(",") || "only a fresh start's"}; indexedDB ${left.idb.join(",") || "none"}`);
+    record("phase 4: no Credential Manager entry for this server (token, device id)", !credentialThere(target) && !credentialThere(idTarget), target);
     await sleep(35000);
     const late = sync.log.filter((l) => l.at >= Date.now() - 30000 && l.path.startsWith("/api/relay/")).length;
     record("phase 4: nothing syncs after the wipe", late === 0, `${late} relay call(s) in the last 30 s`);
@@ -718,10 +963,13 @@ if (labExe && existsSync(labExe)) {
   } catch (e) {
     record("phase 4 journey", false, e.message);
     if (cdp) await shot(cdp, "lab-phase4-fail.png").catch(() => {});
+    // the app's own last lines (they name no reminder words, tokens or titles)
+    console.log(`app's last lines:\n  ${lines.slice(-15).map((l) => l.line).join("\n  ")}`);
   } finally {
     cdp?.close();
     if (app) await stop(app);
     deleteCredential(target);
+    deleteCredential(`com.onelifestack.desktop/device-id/${sync.origin}`);
     sync.server.close();
     await sleep(2000);
     rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 1000 });
@@ -731,6 +979,7 @@ if (labExe && existsSync(labExe)) {
 // the refusal of https://example.com is the check above doing its job, not a problem
 const problems = consoleLines.filter((l) => (/^(error|warning)/i.test(l) || /Content Security Policy/i.test(l)) && !l.includes("https://example.com/api/x"));
 if (problems.length) console.log(`console (${problems.length}):\n  ${problems.slice(0, 20).join("\n  ")}`);
-const failed = results.filter((r) => !r.ok).length;
-console.log(`${failed ? "FAIL" : "PASS"} window check: ${results.length - failed}/${results.length}`);
+const failed = results.filter((r) => r.ok === false).length;
+const unchecked = results.filter((r) => r.ok === null).length;
+console.log(`${failed ? "FAIL" : "PASS"} window check: ${results.length - failed - unchecked}/${results.length}${unchecked ? ` (${unchecked} not checked)` : ""}`);
 process.exit(failed ? 1 : 0);
