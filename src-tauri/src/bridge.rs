@@ -912,6 +912,19 @@ mod tests {
         });
         (Fake { base, seen }, open)
     }
+    /// A server that can't be reached usefully: it takes each connection and drops it at once, so a call fails as
+    /// "network" right away (a closed port on Windows loopback takes ~2 s of SYN retries, which made parallel tests slow
+    /// and flaky).
+    fn unreachable() -> Url {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = parse_base(&format!("http://127.0.0.1:{}", l.local_addr().unwrap().port())).unwrap();
+        std::thread::spawn(move || {
+            for conn in l.incoming() {
+                drop(conn);
+            }
+        });
+        base
+    }
     fn wait_for(f: &Fake, n: usize) {
         let end = std::time::Instant::now() + Duration::from_secs(5);
         while f.seen.lock().unwrap().len() < n && std::time::Instant::now() < end {
@@ -1079,8 +1092,8 @@ mod tests {
 
     #[test]
     fn unreachable_server_rejects_as_network() {
-        // nothing listens on port 9 here: the page must see a rejection (its "Can't reach OneLifeStack"), not a status
-        let b = Bridge::new(parse_base("http://127.0.0.1:9").unwrap());
+        // the server drops the connection: the page must see a rejection (its "Can't reach OneLifeStack"), not a status
+        let b = Bridge::new(unreachable());
         let r = run(b.send(req("GET", "/api/auth/me", &[], None)));
         assert_eq!(r.unwrap_err(), "network");
     }
@@ -1595,7 +1608,7 @@ mod tests {
     fn a_failed_account_logout_still_deletes_the_credential() {
         let disk = Shared::default();
         disk.set(Some("device-secret-9b9b".into()));
-        let base = parse_base("http://127.0.0.1:9").unwrap();
+        let base = unreachable();
         let b = Bridge::with_store(base.clone(), Box::new(disk.clone()));
         b.jar.add_cookie_str("ols_session=browser; Path=/", &base);
         let t0 = std::time::Instant::now();
@@ -1768,7 +1781,7 @@ mod tests {
     fn signing_out_forgets_the_token_even_when_the_server_cannot_be_reached() {
         let store = MemoryTokenStore::default();
         store.set(Some("t".into()));
-        let b = Bridge::with_store(parse_base("http://127.0.0.1:9").unwrap(), Box::new(store));
+        let b = Bridge::with_store(unreachable(), Box::new(store));
         assert_eq!(run(b.send(req("DELETE", "/api/auth/session", &[("Authorization", "Bearer held-by-the-app")], None))).unwrap_err(), "network");
         assert_eq!(b.device.get(), None);
     }
