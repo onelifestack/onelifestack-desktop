@@ -31,7 +31,9 @@ jobs:
         run: Add-Content -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.cargo\bin" -Encoding ascii
       - name: Rust toolchain (preinstalled)
         shell: bash
-        run: cargo --version && rustc --version
+        run: |
+          echo "USERPROFILE=$USERPROFILE HOME=$HOME"; ls -la "$USERPROFILE/.cargo/bin" | head; cmd //c "where cargo rustup rustc" || true; echo "$PATH" | tr ":" "\n" | head -30
+          cargo --version && rustc --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with: { key: tests }
       - run: bash scripts/fetch-spa.sh --placeholder
