@@ -470,6 +470,16 @@ pub struct Bridge {
     sign_outs: AtomicU64,
     /// makes "check the count, then store" one step against a sign-out
     signed_out: Mutex<()>,
+    /// called when sync's calls are refused with this computer's sign-in on them: the device was unlinked (or signed
+    /// out elsewhere), so the app wipes what it keeps and goes back to Welcome (revoke.rs)
+    revoked: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+}
+
+/// Sync's calls: the relay (batches, presence) and the device list. A 401 on one of them with this computer's sign-in
+/// on it means this device is no longer the account's.
+pub fn is_sync_call(path: &str) -> bool {
+    let p = canonical_path(path);
+    p.starts_with("/api/relay/") || p == DEVICES_PATH || p.starts_with("/api/devices/")
 }
 
 impl Bridge {
@@ -491,10 +501,33 @@ impl Bridge {
             seen: Mutex::new(seen),
             sign_outs: AtomicU64::new(0),
             signed_out: Mutex::new(()),
+            revoked: std::sync::OnceLock::new(),
         }
     }
     pub fn base(&self) -> &Url {
         &self.base
+    }
+
+    /// What to do when this computer's sign-in is refused on sync (set once, at start).
+    pub fn on_revoked(&self, f: Box<dyn Fn() + Send + Sync>) {
+        let _ = self.revoked.set(f);
+    }
+
+    /// Empties the cookie jar for the server (the account's session and the XSRF cookie): each cookie it sends is
+    /// replaced by an expired one.
+    pub fn clear_cookies(&self) {
+        let Some(header) = self.jar.cookies(&self.base).and_then(|h| h.to_str().ok().map(str::to_string)) else { return };
+        for name in header.split(';').filter_map(|c| c.split('=').next()).map(str::trim).filter(|n| !n.is_empty()) {
+            self.jar.add_cookie_str(&format!("{name}=; Max-Age=0; Path=/"), &self.base);
+        }
+    }
+
+    /// Everything the bridge holds for this server goes: sync's token (its Credential Manager entry), a pairing's, the
+    /// cookies. (Revoked: the session they stand for is over anyway.)
+    pub fn forget_all(&self) {
+        self.forget(Slot::Device);
+        self.retire_pairing(None);
+        self.clear_cookies();
     }
 
     fn store(&self, slot: Slot) -> &dyn TokenStore {
@@ -732,6 +765,8 @@ impl Bridge {
             && method == reqwest::Method::POST
             && canonical_path(&path) == LOGOUT_PATH
             && self.has_session_cookie(&url);
+        // this computer's sign-in on the call: its token, or (cookies sent) the account's session cookie
+        let ours = (sent.is_some() && slot == Some(Slot::Device)) || (sent.is_none() && !omit && self.has_session_cookie(&url));
         let client = if omit { &self.bare } else { &self.client };
         let mut rb = client.request(method.clone(), url);
         for (k, v) in headers {
@@ -821,6 +856,12 @@ impl Bridge {
             // the token was refused: signed out elsewhere, unlinked or expired. Forget it (unless a newer one came meanwhile).
             if let (Some(s), Some(t)) = (slot, &sent) {
                 self.refused(s, t);
+            }
+            // sync refused this computer's sign-in: unlinked, or signed out elsewhere (phase 4, review focus 5)
+            if ours && is_sync_call(&path) {
+                if let Some(f) = self.revoked.get() {
+                    f();
+                }
             }
         }
         let (bytes, headers) = redact_values(&bytes, headers, &self.secrets());
@@ -2073,6 +2114,42 @@ mod tests {
         let seen = f.seen.lock().unwrap();
         assert_eq!(header_of(&seen[2], "authorization"), None, "the orphan's stand-in carried a token");
         assert!(!String::from_utf8_lossy(&seen[2]).contains(stand_in.as_str()));
+    }
+
+    #[test]
+    fn a_401_on_sync_with_this_computers_sign_in_means_revoked() {
+        // phase 4 (review focus 5): the device was unlinked (its session ended), so sync's calls get 401. That, and only
+        // that, calls the revoke hook, once per 401; and the cookie jar can be emptied
+        let f = fake(vec![(401, b"{}".to_vec()), (401, b"{}".to_vec()), (401, b"{}".to_vec()), (401, b"{}".to_vec()), (401, b"{}".to_vec())]);
+        let disk = Shared::default();
+        let b = Bridge::with_store(f.base.clone(), Box::new(disk.clone()));
+        let hits = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let h = hits.clone();
+        b.on_revoked(Box::new(move || {
+            h.fetch_add(1, Ordering::SeqCst);
+        }));
+        let count = || hits.load(Ordering::SeqCst);
+        // nothing of this computer's on it: a sign-in page's 401, not a revoke
+        run(b.send(req("GET", "/api/relay/batches", &[], None))).unwrap();
+        assert_eq!(count(), 0);
+        // this computer's token on a sync call (no cookie session: the device token goes on it)
+        disk.set(Some("device-secret-r1".into()));
+        run(b.send(req("GET", "/api/relay/batches?after=0", &[], None))).unwrap();
+        assert_eq!(count(), 1);
+        assert_eq!(disk.get(), None, "the refused token is forgotten");
+        // an account call's 401 with the token: not sync, no revoke
+        disk.set(Some("device-secret-r2".into()));
+        run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap();
+        assert_eq!(count(), 1);
+        // a cookie session's sync call (the jar's session cookie)
+        b.jar.add_cookie_str("ols_session=browser; Path=/", &f.base);
+        run(b.send(req("GET", "/api/devices", &[], None))).unwrap();
+        assert_eq!(count(), 2);
+        // the jar is emptied: no session cookie afterwards
+        b.clear_cookies();
+        assert!(!b.has_session_cookie(&f.base));
+        run(b.send(req("PUT", "/api/relay/presence", &[], Some(b"{}")))).unwrap();
+        assert_eq!(count(), 2, "nothing of this computer's was on it");
     }
 
     #[test]

@@ -9,6 +9,9 @@ pub mod bridge;
 mod endsession;
 pub mod files;
 pub mod nav;
+pub mod presence;
+pub mod revoke;
+pub mod toast;
 pub mod tokens;
 pub mod tracker;
 #[cfg(windows)]
@@ -23,6 +26,9 @@ use tauri::webview::NewWindowResponse;
 use tauri::{AppHandle, Manager, RunEvent, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
+
+/// What the desktop adds to the page for sync, presence and reminders (after bridge.js, before the SPA).
+pub const DESKTOP_JS: &str = include_str!("desktop.js");
 
 /// The flag start at login launches with: the app starts hidden in the tray.
 pub const MINIMIZED: &str = "--minimized";
@@ -102,7 +108,13 @@ pub fn run() {
         .manage(nav::OpenGate::default())
         // the device token from Credential Manager (com.onelifestack.desktop/<server origin>), so sync works after a restart
         .manage(bridge::Bridge::with_store(base.clone(), tokens::device_store(&base)))
-        .invoke_handler(tauri::generate_handler![bridge::api_fetch, files::open_file, tracking::tracker_take, tracking::tracker_settings])
+        .invoke_handler(tauri::generate_handler![
+            bridge::api_fetch,
+            files::open_file,
+            tracking::tracker_take,
+            tracking::tracker_settings,
+            toast::reminder_toast
+        ])
         .setup(|app| {
             // temporary copies of vault files opened in their own app: this run's folder (the last run's is deleted)
             let local = app.path().app_local_data_dir()?;
@@ -115,8 +127,13 @@ pub fn run() {
             let script = bridge::bridge_script(app.state::<bridge::Bridge>().base());
             let nav_app = app.handle().clone();
             let popup_app = app.handle().clone();
+            // sync refused this computer's sign-in (unlinked): wipe and back to Welcome (revoke.rs)
+            let revoke_app = app.handle().clone();
+            app.state::<bridge::Bridge>().on_revoked(Box::new(move || revoke::revoke(&revoke_app)));
             let window = WebviewWindowBuilder::from_config(app.handle(), &conf)?
                 .initialization_script(&script)
+                // presence from this computer's input, the vault's idle lock, reminders as toasts (desktop.js)
+                .initialization_script(DESKTOP_JS)
                 .visible(!starts_hidden(std::env::args()))
                 // the window shows the app and nothing else: web links open in the system browser
                 .on_navigation(move |url| match nav::decide(url) {
@@ -218,10 +235,14 @@ mod tests {
     fn the_window_may_call_the_apps_own_commands_and_nothing_else() {
         let cap: Value = serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
         assert_eq!(cap["windows"], serde_json::json!(["main"]));
-        assert_eq!(cap["permissions"], serde_json::json!(["allow-api-fetch", "allow-open-file", "allow-tracker-take", "allow-tracker-settings"]));
+        // phase 4 added allow-reminder-toast (a reminder as a Windows toast) and nothing else
+        assert_eq!(
+            cap["permissions"],
+            serde_json::json!(["allow-api-fetch", "allow-open-file", "allow-tracker-take", "allow-tracker-settings", "allow-reminder-toast"])
+        );
         let build = include_str!("../build.rs");
         assert!(
-            build.contains(r#".commands(&["api_fetch", "open_file", "tracker_take", "tracker_settings"])"#),
+            build.contains(r#".commands(&["api_fetch", "open_file", "tracker_take", "tracker_settings", "reminder_toast"])"#),
             "the app manifest declares exactly these"
         );
         for p in cap["permissions"].as_array().unwrap() {

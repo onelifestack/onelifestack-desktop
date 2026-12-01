@@ -9,7 +9,9 @@
     "fetch-spa:placeholder": "bash scripts/fetch-spa.sh --placeholder",
     "fetch-spa:ps": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-spa.ps1",
     "wincheck": "node lab/wincheck.mjs",
-    "accountcheck": "node lab/accountcheck.mjs"
+    "test:js": "node --test lab/js/desktop.test.mjs",
+    "accountcheck": "node lab/accountcheck.mjs",
+    "probe:hidden": "node lab/probe-hidden.mjs"
   },
   "devDependencies": { "@tauri-apps/cli": "2.12.5" }
 }

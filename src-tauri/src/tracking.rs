@@ -149,6 +149,24 @@ impl Tracking {
         true
     }
 
+    /// Revoked (revoke.rs): what waits for the page, the open session, the ignore list, a pause and the answer go;
+    /// tracking is off until asked again. With `keep_stored`, the settings in Credential Manager stay (the lab's fake
+    /// server shares this Windows user's settings with the real app: they are never the lab's to delete).
+    pub fn reset(&self, now: i64, keep_stored: bool) {
+        let mut fresh = Tracker::new();
+        fresh.outbox = crate::tracker::Outbox::starting_at(now);
+        *self.lock() = fresh;
+        *self.consent.lock().unwrap_or_else(|p| p.into_inner()) = Consent::NotAsked;
+        if keep_stored {
+            return;
+        }
+        for target in [ignored_target(), paused_target(), consent_target()] {
+            if let Err(e) = self.settings.delete(&target) {
+                eprintln!("settings: deleting {target}: {e}");
+            }
+        }
+    }
+
     /// Pause until `until` (the session in front ends now), kept across a restart.
     pub fn pause_until(&self, now: i64, until: i64, offset: impl crate::tracker::Offset) {
         self.lock().pause(now, until, offset);
@@ -384,6 +402,7 @@ pub fn run_loop(app: tauri::AppHandle) {
             };
             let mut nudger = Nudger::default();
             let mut flush = MinuteFlush::default();
+            let mut input = crate::presence::InputFeed::default();
             loop {
                 let now = os.now_ms();
                 let sample = Sample { at: now, app: os.foreground(), idle_ms: os.idle_ms() };
@@ -401,6 +420,13 @@ pub fn run_loop(app: tauri::AppHandle) {
                     (today_label(t.today_ms(now, &zone)), t.is_paused(now), t.outbox.waiting(), t.outbox.takes())
                 };
                 crate::tray::show_state(&app, &label, paused, state.consent() == Consent::Allowed);
+                // presence: input anywhere on this computer since the last reading counts for the page (presence.rs);
+                // the same idle reading, nothing recorded, whether tracking is allowed or not
+                if input.reading(now, sample.idle_ms) {
+                    if let Some(w) = app.get_webview_window("main") {
+                        let _ = w.eval(crate::presence::INPUT_JS);
+                    }
+                }
                 if nudger.due(now, waiting, takes) {
                     if let Some(w) = app.get_webview_window("main") {
                         let _ = w.eval(NUDGE_JS);
