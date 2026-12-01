@@ -13,10 +13,16 @@ Worked with the `desktop-pipeline` skill, but in the OneLifeStack look: this app
   `fetch(server + "/api/...")` with a bearer (sync). The script (injected before the SPA) hands both to the `api_fetch`
   command, which sends them to the server base (default the homelab snapshot `https://homelab.tail38d2ad.ts.net:8445`;
   `OLS_API_BASE` in debug builds only). Only `/api/` paths, only that origin; never widen `connect-src`. Cookies stay in
-  the native jar, the XSRF header and the bearer token (`TokenStore`, in memory until phase 2's Credential Manager)
-  are added natively; a page-supplied `Authorization` is always dropped. Bodies are base64 both ways.
+  the native jar, the XSRF header and the bearer token are added natively; a page-supplied `Authorization` is always
+  dropped (the page holds stand-ins). `credentials: "omit"` sends no jar cookies. Every answer is searched for every
+  token held this run and redacted. Bodies are base64 both ways. `bridge.js` also shows `blob:` opens in an in-app viewer.
+- `src-tauri/src/tokens.rs`: two slots. The device token (sync) is a generic credential in Windows Credential Manager,
+  target `com.onelifestack.desktop/<server origin>`; the pairing token is in memory and becomes the device's only when
+  this computer registers with it (`POST /api/devices`). Sign-out, logout with a bearer, and a 401 forget the slot.
+  Tests never write under the app's own target name.
 - `src-tauri/src/nav.rs`: the window loads only the app's origin; public http(s) pages and new windows open in the
-  system browser (opener plugin, from Rust); this computer, the local network and other schemes go nowhere.
+  system browser after a native confirm ("Open <host> in your browser?", dialog plugin from Rust, one at a time, at
+  most one every 2 s); this computer, the local network and other schemes go nowhere.
 - Capabilities: the window gets `allow-api-fetch` only (app manifest in `build.rs`); no `core:default`.
 - `src-tauri/src/tray.rs`: Open, Quit. Closing the window hides it to the tray.
 - `tauri-plugin-autostart` is registered with `--minimized` (start hidden in the tray) and never enabled; the window
@@ -26,7 +32,8 @@ Worked with the `desktop-pipeline` skill, but in the OneLifeStack look: this app
 
 ## Checks
 - `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings` (needs `dist/`: fetch-spa first).
-- Window check on Windows: `lab/wincheck.mjs` (see the file) against a built exe, with one restart;
+- Window check on Windows: `lab/wincheck.mjs` (see the file) against a built exe, with one restart; `--lab <debug exe>`
+  adds the token's restart check against a local fake server (`cargo build --features custom-protocol`);
   `lab/accountcheck.mjs` signs up a throwaway account and goes past the recovery words (needs a server open to sign-ups;
   it refuses a server with no owner yet unless `--may-own`).
 - `desk gate --no-build` from desktop-pipeline: the kit, app.json/tokens, commit-email and typecheck/vitest checks don't

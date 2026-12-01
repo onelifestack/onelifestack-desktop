@@ -7,13 +7,29 @@
 // server URL goes through the bridge, and any other origin is refused.
 // The account journey (sign up, vault set-up, recovery words) is lab/accountcheck.mjs.
 // Pictures are the page's own (Page.captureScreenshot): never the screen. They land in lab/shots/.
-// Usage: node lab/wincheck.mjs [path\to\OneLifeStack.exe]   (default target/release/onelifestack-desktop.exe)
-import { spawn } from "node:child_process";
+//
+// --lab <exe>: also the token's restart check against a local fake server (this script starts it on 127.0.0.1). It
+// needs a build that reads OLS_API_BASE, which only debug builds do (a release build always talks to its own server):
+// `cargo build --features custom-protocol` (debug, with the SPA embedded) gives target/debug/onelifestack-desktop.exe.
+// Signs in (POST /api/auth/token), checks the token is in Credential Manager (cmdkey) and an echo of it comes back
+// redacted, quits, starts again, and GET /api/auth/me with the page's stand-in answers 200 (the fake server only
+// accepts the real token). Then stop syncing deletes the credential. The fake server's credential
+// (com.onelifestack.desktop/http://127.0.0.1:<port>) is deleted at the end whatever happens; the owner's real one
+// (the homelab origin) is never touched: nothing here signs out against it.
+// Usage: node lab/wincheck.mjs [path\to\OneLifeStack.exe] [--lab path\to\debug.exe]
+//        (default target/release/onelifestack-desktop.exe)
+import { spawn, execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { createServer } from "node:http";
 import { mkdirSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
-const exe = resolve(process.argv[2] ?? join(root, "target/release/onelifestack-desktop.exe"));
+const args = process.argv.slice(2);
+const labAt = args.indexOf("--lab");
+const labExe = labAt >= 0 ? resolve(args[labAt + 1] ?? "") : null;
+const positional = args.filter((a, i) => !a.startsWith("--") && (labAt < 0 || i !== labAt + 1));
+const exe = resolve(positional[0] ?? join(root, "target/release/onelifestack-desktop.exe"));
 const port = 9333;
 const scratch = join(root, ".desk/wincheck");
 const shots = join(root, "lab/shots");
@@ -28,13 +44,14 @@ function record(name, ok, detail = "") {
   console.log(`${ok ? "PASS" : "FAIL"} ${name}${d ? ` - ${d}` : ""}`);
 }
 
-function launch() {
+function launch(path = exe, extra = {}) {
   const env = {
     ...process.env,
+    ...extra,
     WEBVIEW2_USER_DATA_FOLDER: join(scratch, "webview"),
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`,
   };
-  return spawn(exe, [], { env, stdio: "ignore" });
+  return spawn(path, [], { env, stdio: "ignore" });
 }
 
 async function pageTarget(timeoutMs = 60000) {
@@ -141,6 +158,21 @@ async function run(label, child) {
       document.body.appendChild(f);
     })`);
     record(`${label}: a blob: frame loads`, frame === "frame ok", String(frame));
+    // window.open of a blob: (a vault file, "Open in a new tab") shows in the app's own viewer, not nowhere
+    const viewer = await evaluate(cdp, `new Promise((ok) => {
+      const u = URL.createObjectURL(new Blob(["<p>viewer ok</p>"], { type: "text/html" }));
+      const back = window.open(u, "_blank", "noopener");
+      const v = document.getElementById("ols-file-viewer");
+      const f = v && v.querySelector("iframe");
+      if (!f) return ok("no viewer (open returned " + back + ")");
+      const read = () => { const t = f.contentDocument && f.contentDocument.body ? f.contentDocument.body.innerText : ""; return t; };
+      const done = () => { const t = read(); v.querySelector("button").click(); ok(t + (document.getElementById("ols-file-viewer") ? " (still open)" : "")); };
+      if (read()) done(); else { f.onload = done; setTimeout(() => ok("timeout"), 5000); }
+    })`);
+    record(`${label}: window.open(blob:) shows the in-app viewer, Close closes it`, viewer === "viewer ok", String(viewer));
+    // HEAD on the pairing poll would mint a token with no body to take it from: the bridge answers 405 itself
+    const head = await evaluate(cdp, "fetch('/api/pair/wincheck', { method: 'HEAD' }).then(r => r.status, e => 'rejected: ' + e)");
+    record(`${label}: HEAD on the pairing poll is refused (405)`, head === 405, String(head));
     const title = await evaluate(cdp, "document.title");
     record(`${label}: page title`, typeof title === "string" && title.length > 0, title);
     record(`${label}: picture`, true, await shot(cdp, `${label}-welcome.png`));
@@ -177,6 +209,101 @@ try {
   if (first) await stop(first);
   await sleep(2000);
   rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 1000 });
+}
+
+// ---- the token across a restart, against a local fake server (--lab) ----
+function fakeServer() {
+  const b64u = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
+  const sig = randomBytes(24).toString("base64url");
+  const jwt = `${b64u({ alg: "HS256" })}.${b64u({ sid: "wincheck" })}.${sig}`;
+  const seen = [];
+  const server = createServer((req, res) => {
+    const auth = req.headers.authorization ?? "";
+    seen.push(`${req.method} ${req.url} ${auth === `Bearer ${jwt}` ? "real-token" : auth ? "other-bearer" : "no-bearer"}`);
+    req.resume();
+    req.on("end", () => {
+      const json = (status, o) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(o === undefined ? undefined : JSON.stringify(o)); };
+      const path = req.url.split("?")[0];
+      if (req.method === "POST" && path === "/api/auth/token") return json(200, { token: jwt, expiresAt: "2099-01-01T00:00:00Z", user: { id: "u" } });
+      if (req.method === "GET" && path === "/api/auth/me") return auth === `Bearer ${jwt}` ? json(200, { id: "u", email: "wincheck@example.invalid" }) : json(401, { code: "unauthorized" });
+      // echoes what it was sent: the bridge must not let the token through
+      if (path === "/api/other") return json(200, { youSent: auth, signatureAlone: auth.split(".")[2] ?? "" });
+      if (req.method === "DELETE" && path === "/api/auth/session") return json(204);
+      return json(404, { code: "not_found" });
+    });
+  });
+  return new Promise((ok) => server.listen(0, "127.0.0.1", () => ok({ server, origin: `http://127.0.0.1:${server.address().port}`, jwt, sig, seen })));
+}
+
+// Credential Manager through cmdkey: whether a generic credential with this target exists (never its secret)
+function credentialThere(target) {
+  try {
+    return execFileSync("cmdkey", [`/list:${target}`], { encoding: "utf8" }).includes(target);
+  } catch {
+    return false;
+  }
+}
+function deleteCredential(target) {
+  try {
+    execFileSync("cmdkey", [`/delete:${target}`], { stdio: "ignore" });
+  } catch {}
+}
+
+async function labPage() {
+  const cdp = await connect((await pageTarget()).webSocketDebuggerUrl);
+  // the SPA starts up on its own; give it a moment so its own calls don't race the checks
+  await sleep(3000);
+  return cdp;
+}
+
+if (labExe) {
+  if (!existsSync(labExe)) {
+    record("lab build", false, `no app at ${labExe}: cargo build --features custom-protocol`);
+  } else {
+    const fake = await fakeServer();
+    const target = `com.onelifestack.desktop/${fake.origin}`;
+    const env = { OLS_API_BASE: fake.origin };
+    deleteCredential(target);
+    let app;
+    try {
+      rmSync(scratch, { recursive: true, force: true });
+      mkdirSync(scratch, { recursive: true });
+      app = launch(labExe, env);
+      let cdp = await labPage();
+      const signIn = await evaluate(cdp, "fetch('/api/auth/token', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).then(r => r.text())");
+      const standIn = (() => { try { return JSON.parse(signIn).token; } catch { return null; } })();
+      record("lab: sign in gives the page a stand-in, not the token", typeof standIn === "string" && !signIn.includes(fake.sig), standIn ?? String(signIn));
+      record("lab: the token is in Credential Manager", credentialThere(target), target);
+      const bearer = JSON.stringify(`Bearer ${standIn}`);
+      const me = await evaluate(cdp, `fetch('/api/auth/me', { headers: { Authorization: ${bearer} } }).then(r => r.status)`);
+      record("lab: /api/auth/me with the stand-in (200)", me === 200, String(me));
+      const echo = await evaluate(cdp, `fetch('/api/other', { headers: { Authorization: ${bearer} } }).then(r => r.text())`);
+      record("lab: an answer that echoes the token is redacted", typeof echo === "string" && !echo.includes(fake.sig) && echo.includes("held-by-the-app"), String(echo));
+      cdp.close();
+
+      // Quit and start again: the token comes back from Credential Manager
+      await stop(app);
+      await sleep(2000);
+      app = launch(labExe, env);
+      cdp = await labPage();
+      const after = await evaluate(cdp, `fetch('/api/auth/me', { headers: { Authorization: ${bearer} } }).then(r => r.status)`);
+      record("lab: after a restart, /api/auth/me through the bridge (200)", after === 200, String(after));
+      record("lab: after a restart, the server saw the real token", fake.seen.filter((l) => l.startsWith("GET /api/auth/me ")).at(-1)?.endsWith("real-token") === true, fake.seen.slice(-3).join(" | "));
+
+      // stop syncing: the credential is deleted
+      const out = await evaluate(cdp, `fetch('/api/auth/session', { method: 'DELETE', headers: { Authorization: ${bearer} } }).then(r => r.status)`);
+      record("lab: stop syncing deletes the credential", out === 204 && !credentialThere(target), `${out}, credential ${credentialThere(target) ? "still there" : "gone"}`);
+      cdp.close();
+    } catch (e) {
+      record("lab journey", false, e.message);
+    } finally {
+      if (app) await stop(app);
+      deleteCredential(target);
+      fake.server.close();
+      await sleep(2000);
+      rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 1000 });
+    }
+  }
 }
 
 // the refusal of https://example.com is the check above doing its job, not a problem
