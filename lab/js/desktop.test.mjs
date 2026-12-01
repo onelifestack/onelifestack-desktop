@@ -2,8 +2,9 @@
 // small fake DOM. `npm run test:js`.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import vm from "node:vm";
 
 const SCRIPT = readFileSync(resolve(import.meta.dirname, "../../src-tauri/src/desktop.js"), "utf8");
@@ -51,7 +52,7 @@ function page({ stored = {} } = {}) {
   const invoked = [];
   const events = new EventTarget();
   const ctx = {
-    console, setTimeout, clearTimeout, Promise, Date, Map, Event, EventTarget,
+    console, setTimeout, clearTimeout, Promise, Date, Map, Event, EventTarget, Uint32Array, crypto: globalThis.crypto,
     MouseEvent: class MouseEvent extends Event {},
     document: { querySelectorAll: (t) => body.querySelectorAll(t) },
     localStorage: { getItem: (k) => (storage.has(k) ? storage.get(k) : null), setItem: (k, v) => storage.set(k, String(v)) },
@@ -77,6 +78,30 @@ test("input from this computer is a mousemove on the window (what the SPA's acti
   for (const t of ["mousemove", "pointermove", "pointerdown", "keydown", "wheel"]) ctx.addEventListener(t, (e) => heard.push(e.type));
   ctx.__olsInput();
   assert.deepEqual(heard, ["mousemove"]);
+});
+
+test("presence: the SPA's own activity goes idle 2 minutes after this computer's last input", async () => {
+  // the pinned SPA's platform/activity.ts itself (fetch-spa puts it in .cache; Node strips its types), fed the way
+  // runtime.ts feeds it (a window mousemove is input), with the input desktop.js passes on from the tracker's readings
+  const spa = resolve(import.meta.dirname, "../../.cache/onelifestack-app/apps/web/src/platform/activity.ts");
+  assert.ok(existsSync(spa), "the SPA's source isn't there: npm run fetch-spa:ps first");
+  const { createActivity, IN_USE_MS } = await import(pathToFileURL(spa).href);
+  assert.equal(IN_USE_MS, 120_000);
+  let now = 1_796_083_200_000;
+  const { ctx } = page();
+  // the window is hidden in the tray: the page still reads "visible" there (lab/probe-hidden.mjs)
+  const activity = createActivity(() => now, true);
+  ctx.addEventListener("mousemove", () => activity.input());
+  const t0 = now;
+  // input for a minute: the tracker reads it every 5 s and the page hears it (presence.rs, desktop.js)
+  for (; now <= t0 + 60_000; now += 5_000) ctx.__olsInput();
+  const last = now - 5_000;
+  // then nothing: nothing more is passed on
+  now = last + 119_000;
+  assert.equal(activity.state().inUse, true, "in use within 2 minutes of the last input");
+  now = last + 121_000;
+  assert.equal(activity.state().inUse, false, "idle 2 minutes after the last input");
+  assert.equal(activity.state().lastInputAt, last);
 });
 
 test("notifications are allowed only once the person allowed them in the SPA, and that is kept", async () => {
@@ -133,6 +158,22 @@ test("a click on the toast itself is the notification's click; an unknown toast 
   assert.equal(p.ctx.__olsToastAction(n.id, "open"), true);
   assert.equal(clicked, 1);
   assert.equal(p.ctx.__olsToastAction(999, "Done"), false);
+});
+
+test("toast ids don't repeat across page loads, so an old toast can't press a new reminder", async () => {
+  const pressed = [];
+  const first = page({ stored: { "ols.desktop.notifications": "granted" } });
+  first.body.add(popup("Stretch", "Stand up.", ["Done", "Skip"], []));
+  const old = new first.ctx.Notification("Stretch", { body: "Stand up." });
+  // the page loads again (a reload): a new reminder, its pop-up
+  const second = page({ stored: { "ols.desktop.notifications": "granted" } });
+  second.body.add(popup("Water", "Have a glass.", ["Done", "Skip"], pressed));
+  const now = new second.ctx.Notification("Water", { body: "Have a glass." });
+  assert.notEqual(old.id, now.id);
+  await sleep(100);
+  // the old toast's Done (its id) reaches nothing on the new page
+  assert.equal(second.ctx.__olsToastAction(old.id, "Done"), false);
+  assert.deepEqual(pressed, []);
 });
 
 test("a notification with no reminder pop-up (Focus's timer) is a plain toast", async () => {

@@ -29,11 +29,6 @@ impl InputFeed {
         }
         fresh
     }
-
-    /// In use: input in the last 2 minutes.
-    pub fn in_use(&self, now: i64) -> bool {
-        self.last_input.is_some_and(|l| now - l <= IN_USE_MS)
-    }
 }
 
 #[cfg(test)]
@@ -43,26 +38,23 @@ mod tests {
     const SEC: i64 = 1_000;
 
     #[test]
-    fn presence_goes_idle_two_minutes_after_the_last_input() {
-        // input every second until t0 + 60 s, then none; readings every 5 s like the tracker's
+    fn the_page_hears_input_while_there_is_some_and_nothing_after() {
+        // input until t0 + 60 s, then none; readings every 5 s like the tracker's. The page is told at most 5 s after
+        // each input and never after it stopped, so its own 2-minute rule makes it idle 2 min after the last input
+        // (the whole chain, desktop.js into the SPA's activity.ts, is lab/js/desktop.test.mjs's)
         let mut f = InputFeed::default();
         let t0 = 1_796_083_200_000;
         let last_input = t0 + 60 * SEC;
         let mut told = Vec::new();
-        let mut in_use = Vec::new();
         let mut at = t0;
         while at <= t0 + 300 * SEC {
             let idle = if at <= last_input { 300 } else { (at - last_input) as u64 };
             told.push((at - t0, f.reading(at, idle)));
-            in_use.push((at - t0, f.in_use(at)));
             at += 5 * SEC;
         }
-        // the page is told while there is input, never after it stopped
         assert!(told.iter().filter(|(t, _)| *t > 0 && *t <= 60 * SEC).all(|(_, x)| *x));
         assert!(told.iter().filter(|(t, _)| *t > 60 * SEC).all(|(_, x)| !*x));
-        // in use up to 2 minutes after the last input, idle from then on (the page's own 2 minutes, same rule)
-        assert!(in_use.iter().filter(|(t, _)| *t <= 180 * SEC).all(|(_, x)| *x));
-        assert!(in_use.iter().filter(|(t, _)| *t > 180 * SEC).all(|(_, x)| !*x), "{in_use:?}");
+        assert_eq!(IN_USE_MS, 120_000, "the SPA's own (platform/activity.ts)");
     }
 
     #[test]
@@ -75,6 +67,5 @@ mod tests {
         assert!(!f.reading(t0 + 10_000, 14_990));
         // new input
         assert!(f.reading(t0 + 15_000, 200));
-        assert!(f.in_use(t0 + 15_000));
     }
 }

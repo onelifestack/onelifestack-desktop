@@ -59,7 +59,9 @@
   }
 
   const shown = new Map(); // toast id -> the notification
-  let next = 0;
+  // ids go on from a random number on each page load: a toast still on screen from an earlier page (a reload, a
+  // revoke) can never stand for a reminder of this one
+  let next = (crypto.getRandomValues(new Uint32Array(1))[0] >>> 2) + 1;
 
   // notify() runs just before the page shows its pop-up: look for it a little while
   function waitPopup(n) {

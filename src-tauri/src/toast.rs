@@ -27,6 +27,29 @@ pub fn label_for(action: &str) -> Option<&'static str> {
     ACTIONS.iter().find(|(_, a)| *a == action).map(|(l, _)| *l)
 }
 
+/// The most toasts in any minute (reminders come a few an hour; more is a page gone wrong, or a script that shouldn't
+/// be there).
+pub const MAX_PER_MINUTE: usize = 6;
+
+/// Counts the toasts of the last minute.
+#[derive(Debug, Default)]
+pub struct ToastGate {
+    recent: std::collections::VecDeque<std::time::Instant>,
+}
+
+impl ToastGate {
+    pub fn allow(&mut self, now: std::time::Instant) -> bool {
+        while self.recent.front().is_some_and(|t| now.duration_since(*t) >= std::time::Duration::from_secs(60)) {
+            self.recent.pop_front();
+        }
+        if self.recent.len() >= MAX_PER_MINUTE {
+            return false;
+        }
+        self.recent.push_back(now);
+        true
+    }
+}
+
 /// What the page asks for.
 #[derive(Debug, Deserialize)]
 pub struct ReminderToast {
@@ -88,6 +111,11 @@ pub fn activated(app: &AppHandle, id: u32, action: Option<&str>) {
 pub fn reminder_toast(app: AppHandle, toast: ReminderToast) -> Result<(), String> {
     let (title, body, buttons) = checked(&toast)?;
     let id = toast.id;
+    let gate = app.state::<std::sync::Mutex<ToastGate>>();
+    if !gate.lock().unwrap_or_else(|p| p.into_inner()).allow(std::time::Instant::now()) {
+        eprintln!("toast: {id} not shown (more than {MAX_PER_MINUTE} in a minute)");
+        return Err("too many toasts".into());
+    }
     eprintln!("toast: shown {id} [{}]", buttons.iter().map(|(l, _)| *l).collect::<Vec<_>>().join(", "));
     show(&app, id, &title, &body, &buttons)?;
     // debug builds only (the window check's lab part, nobody at the keyboard): OLS_TOAST_ANSWER=done answers each toast
@@ -170,6 +198,17 @@ mod tests {
         assert!(checked(&toast(&["Done", "Open this link"])).is_err());
         // a notification that isn't a reminder's: a plain toast
         assert_eq!(checked(&toast(&[])).unwrap().2, vec![]);
+    }
+
+    #[test]
+    fn a_page_cant_flood_the_screen_with_toasts() {
+        // review: at most MAX_PER_MINUTE toasts in any minute, whatever the page asks
+        let mut g = ToastGate::default();
+        let t0 = std::time::Instant::now();
+        let shown = (0..20).filter(|i| g.allow(t0 + std::time::Duration::from_millis(i * 100))).count();
+        assert_eq!(shown, MAX_PER_MINUTE);
+        assert!(!g.allow(t0 + std::time::Duration::from_secs(59)));
+        assert!(g.allow(t0 + std::time::Duration::from_secs(61)), "a minute later, a toast again");
     }
 
     #[test]

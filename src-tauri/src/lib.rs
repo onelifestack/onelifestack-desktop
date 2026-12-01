@@ -106,6 +106,7 @@ pub fn run() {
         // the "Open in your browser?" confirm, shown from Rust; the window has no dialog permission
         .plugin(tauri_plugin_dialog::init())
         .manage(nav::OpenGate::default())
+        .manage(std::sync::Mutex::new(toast::ToastGate::default()))
         // the device token from Credential Manager (com.onelifestack.desktop/<server origin>), so sync works after a restart
         .manage(bridge::Bridge::with_store(base.clone(), tokens::device_store(&base)))
         .invoke_handler(tauri::generate_handler![
