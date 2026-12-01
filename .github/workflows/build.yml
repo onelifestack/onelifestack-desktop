@@ -1,6 +1,8 @@
 name: Build
 
 # Rust tests and clippy, then the unsigned Windows installer, on every push to develop and every pull request.
+# Runs on the self-hosted runner `predator-win` on the Predator (label ols-desktop): GitHub-hosted runners are not
+# available to this org. One runner, so jobs run one after another. Windows PowerShell 5.1 there (no pwsh).
 on:
   push:
     branches: [develop]
@@ -18,7 +20,7 @@ concurrency:
 jobs:
   # The native side's own tests. They compile against the placeholder page, so they don't need the SPA.
   rust:
-    runs-on: windows-latest
+    runs-on: [self-hosted, Windows, ols-desktop]
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -32,7 +34,7 @@ jobs:
 
   # Lints (warnings fail the job). Its own job, so a lint never holds back the installer.
   clippy:
-    runs-on: windows-latest
+    runs-on: [self-hosted, Windows, ols-desktop]
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -52,7 +54,7 @@ jobs:
   installer:
     needs: rust
     if: github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: windows-latest
+    runs-on: [self-hosted, Windows, ols-desktop]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -69,7 +71,7 @@ jobs:
         run: |
           if [ -z "$OLS_SPA_TOKEN" ]; then echo "::error::Set the OLS_SPA_TOKEN secret (read access to onelifestack-app) to build the installer."; exit 1; fi
       - name: SPA at the pin
-        shell: pwsh
+        shell: powershell
         env: { OLS_SPA_TOKEN: '${{ secrets.OLS_SPA_TOKEN }}' }
         run: ./scripts/fetch-spa.ps1
       - run: npm ci
