@@ -105,17 +105,15 @@ impl Batch {
     }
 }
 
-/// (app, UTC hour) -> ms
-type HourMs = BTreeMap<(String, i64), i64>;
-
 /// Recorded, not yet in the page's store.
 #[derive(Debug, Default)]
 pub struct Outbox {
-    hours: HourMs,
+    /// (app, UTC hour) -> ms
+    hours: BTreeMap<(String, i64), i64>,
     sessions: Vec<Session>,
     apps: BTreeMap<String, String>,
-    /// handed out (with the ms it took from `hours`), waiting for the page's ack
-    in_flight: Option<(Batch, HourMs)>,
+    /// handed out, waiting for the page's ack
+    in_flight: Option<Batch>,
     next_id: u64,
 }
 
@@ -129,31 +127,27 @@ impl Outbox {
         }
     }
 
-    /// Acks the batch `ack` (if it is the one out), puts back an unacked one, and hands out what is waiting. Whole
-    /// seconds only: the rest of an hour's ms waits for more.
+    /// Batch ids from `start` on (the clock at start, so no id of an earlier run comes again).
+    pub fn starting_at(start: i64) -> Self {
+        Self { next_id: start.max(0) as u64, ..Self::default() }
+    }
+
+    /// Acks the batch `ack` (if it is the one out) and hands out the next. A batch out and not acked is handed out
+    /// again unchanged, same id (the page applies an id at most once: hours are amounts to add). Whole seconds only:
+    /// the rest of an hour's ms waits for more.
     pub fn take(&mut self, ack: Option<u64>) -> Batch {
-        if let Some((b, ms)) = self.in_flight.take() {
+        if let Some(b) = &self.in_flight {
             if ack != Some(b.id) {
-                // not in the store: again, with whatever came since
-                for (k, v) in ms {
-                    *self.hours.entry(k).or_default() += v;
-                }
-                let mut s = b.sessions;
-                s.append(&mut self.sessions);
-                self.sessions = s;
-                for a in b.apps {
-                    self.apps.entry(a.app_id).or_insert(a.name);
-                }
+                return b.clone();
             }
+            self.in_flight = None;
         }
         self.next_id += 1;
-        let mut handed = BTreeMap::new();
         let mut hours = Vec::new();
         for ((app, hour), ms) in self.hours.iter_mut() {
             let whole = *ms / 1000;
             if whole > 0 {
                 hours.push(HourSeconds { app_id: app.clone(), hour_start: *hour, seconds: whole as u64 });
-                handed.insert((app.clone(), *hour), whole * 1000);
                 *ms -= whole * 1000;
             }
         }
@@ -165,13 +159,13 @@ impl Outbox {
             apps: std::mem::take(&mut self.apps).into_iter().map(|(app_id, name)| AppName { app_id, name }).collect(),
         };
         if !b.is_empty() {
-            self.in_flight = Some((b.clone(), handed));
+            self.in_flight = Some(b.clone());
         }
         b
     }
 
     pub fn waiting(&self) -> bool {
-        !self.sessions.is_empty() || self.hours.values().any(|ms| *ms >= 1000) || !self.apps.is_empty()
+        self.in_flight.is_some() || !self.sessions.is_empty() || self.hours.values().any(|ms| *ms >= 1000) || !self.apps.is_empty()
     }
 }
 
@@ -579,24 +573,39 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_the_page_did_not_ack_comes_again_and_an_acked_one_does_not() {
+    fn a_batch_the_page_did_not_ack_comes_again_unchanged_and_an_acked_one_does_not() {
+        // review: hours are amounts to add, so a batch must be recognisable when it comes again: same id, same
+        // contents (the page applies an id at most once); what was recorded since waits for the next one
         let mut t = Tracker::new();
         let s = DAY0 + 9 * 60 * MIN;
         run(&mut t, s, s + MIN, app("x.exe"), busy);
         t.sample(&Sample { at: s + MIN, app: None, idle_ms: 0 }, IST);
         let first = t.take(None);
         assert_eq!(hours(&first), vec![("x.exe".into(), 9 * 60 * MIN, 60)]);
-        // not acked (the page failed to store it): it comes again, with what came since
         run(&mut t, s + 2 * MIN, s + 3 * MIN, app("x.exe"), busy);
         t.sample(&Sample { at: s + 3 * MIN, app: None, idle_ms: 0 }, IST);
-        let second = t.take(Some(first.id + 100));
-        assert_eq!(hours(&second), vec![("x.exe".into(), 9 * 60 * MIN, 120)]);
-        assert_eq!(second.sessions.len(), 2);
-        assert_eq!(second.apps.len(), 1);
-        // acked: gone
-        let third = t.take(Some(second.id));
-        assert!(third.is_empty());
+        // not acked (an older ack, or none): the same batch again
+        assert_eq!(t.take(Some(first.id - 1)), first);
+        assert_eq!(t.take(None), first);
+        // acked: the next one holds only what came since
+        let second = t.take(Some(first.id));
+        assert_ne!(second.id, first.id);
+        assert_eq!(hours(&second), vec![("x.exe".into(), 9 * 60 * MIN, 60)]);
+        assert_eq!(second.sessions.len(), 1);
+        assert!(t.take(Some(second.id)).is_empty());
         assert!(!t.outbox.waiting());
+    }
+
+    #[test]
+    fn batch_ids_never_repeat_across_runs() {
+        // review: ids that start at 1 every run could match an ack the page kept from the run before
+        let a = Outbox::starting_at(DAY0);
+        let b = Outbox::starting_at(DAY0 + 1);
+        let mut a = a;
+        a.add(Session { app_id: "x".into(), start: DAY0, end: DAY0 + 10_000 });
+        let first = a.take(None);
+        assert!(first.id > DAY0 as u64, "ids start from the clock");
+        assert!(b.next_id > DAY0 as u64);
     }
 
     #[test]

@@ -17,14 +17,23 @@ Worked with the `desktop-pipeline` skill, but in the OneLifeStack look: this app
   dropped (the page holds stand-ins). `credentials: "omit"` sends no jar cookies. Every answer is searched for every
   token held this run and redacted. Bodies are base64 both ways. `bridge.js` also shows `blob:` opens in an in-app viewer.
 - `src-tauri/src/tokens.rs`: two slots. The device token (sync) is a generic credential in Windows Credential Manager,
-  target `com.onelifestack.desktop/<server origin>`; the pairing token is in memory and becomes the device's only when
-  this computer registers with it (`POST /api/devices`). Sign-out, logout with a bearer, and a 401 forget the slot.
+  target `com.onelifestack.desktop/<server origin>`; the pairing token is in memory and becomes the device's when the
+  SPA trades it for a cookie session (the bridge answers that trade itself, `POST /api/auth/token/session`) or this
+  computer registers with it. Same-origin account calls with no page bearer and no `ols_session` in the jar carry the
+  device token. Only exact stand-ins of held tokens get one. Sign-out, logout with a bearer, and a 401 forget the slot.
   Tests never write under the app's own target name.
+- `src-tauri/src/files.rs`: vault files the webview can't show open in their default app after a native confirm; the
+  copy lives in `<local app data>/open-files/<pid>/`, deleted at Quit and at start.
+- `src-tauri/src/tracker.rs` (pure, tested with recorded samples), `tracker_win.rs` (Win32), `tracking.rs` (5 s loop,
+  `tracker_take` pull + `tracker_settings`): see STATUS.md for the rules and the page's contract. Apps to ignore live
+  in Credential Manager (`com.onelifestack.desktop/settings/ignored-apps`).
 - `src-tauri/src/nav.rs`: the window loads only the app's origin; public http(s) pages and new windows open in the
   system browser after a native confirm ("Open <host> in your browser?", dialog plugin from Rust, one at a time, at
   most one every 2 s); this computer, the local network and other schemes go nowhere.
-- Capabilities: the window gets `allow-api-fetch` only (app manifest in `build.rs`); no `core:default`.
-- `src-tauri/src/tray.rs`: Open, Quit. Closing the window hides it to the tray.
+- Capabilities: the window gets `allow-api-fetch`, `allow-open-file`, `allow-tracker-take`, `allow-tracker-settings`
+  only (app manifest in `build.rs`); no `core:default`, no plugin permissions.
+- `src-tauri/src/tray.rs`: today's total, Pause tracking for 1 hour / Resume, Apps to ignore…, Open, Quit. Closing the
+  window hides it to the tray; tracking goes on until Quit.
 - `tauri-plugin-autostart` is registered with `--minimized` (start hidden in the tray) and never enabled; the window
   has no permission for it (onboarding, phase 2).
 - One running copy (`tauri-plugin-single-instance`). The window is declared with `"create": false` and built in
@@ -44,5 +53,6 @@ Worked with the `desktop-pipeline` skill, but in the OneLifeStack look: this app
 
 ## Rules
 - PRs into `develop`; never `main`. Unsigned preview builds until the owner sets up signing; never sign or upload.
-- The tracker (phase 3) records exe and product names only: never window titles, screen contents or keystrokes.
+- The tracker records exe and product names only: never window titles, screen contents or keystrokes (a test checks
+  the sources). Nothing about usage goes to a plain file: it waits in memory until the page takes it.
 - Secrets (data key, app token) go to Windows Credential Manager, never plain files.

@@ -7,7 +7,9 @@
 //! (`{id, hours: [{appId, hourStart, seconds}], sessions: [{appId, start, end}], apps: [{appId, name}]}`): it adds
 //! `seconds` to its `usage_hour` row for (its deviceId, appId, hourStart), saves each session (id
 //! `<deviceId>|<appId>|<start>`) and an `app_meta` for a new app (category from its built-in map), then acks. A batch
-//! not acked comes again. Nothing is written to a file: what waits is in memory (bounded) and goes at Quit.
+//! not acked comes again unchanged with the same id, so the page applies each id at most once (it keeps the ids it
+//! applied, in the same transaction); ids start from the clock, so they don't repeat across runs. Nothing is written to
+//! a file: what waits is in memory (bounded) and goes at Quit.
 //!
 //! **Apps to ignore** (exe file names) are kept in Credential Manager like the token (DPAPI, this Windows user;
 //! `com.onelifestack.desktop/settings/ignored-apps`), applied before anything is recorded. The page reads and sets them
@@ -74,6 +76,8 @@ impl Tracking {
     /// Loads the ignore list into a new tracker.
     pub fn start(ignored: IgnoredApps, now: i64, offset: i64) -> Self {
         let mut t = Tracker::new();
+        // batch ids from the clock: an ack the page kept from an earlier run never matches one of this run
+        t.outbox = crate::tracker::Outbox::starting_at(now);
         t.set_ignored(&ignored.load(), now, offset);
         Self { tracker: Mutex::new(t), ignored }
     }

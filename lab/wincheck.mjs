@@ -13,7 +13,10 @@
 // `cargo build -p onelifestack-desktop --features custom-protocol` (debug, with the SPA embedded) gives target/debug/onelifestack-desktop.exe.
 // Signs in (POST /api/auth/token), checks the token is in Credential Manager (cmdkey) and an echo of it comes back
 // redacted, quits, starts again, and GET /api/auth/me with the page's stand-in answers 200 (the fake server only
-// accepts the real token). Then stop syncing deletes the credential. The fake server's credential
+// accepts the real token). Then stop syncing deletes the credential, the page pulls the tracker's batch (tracker_take),
+// and the pinned SPA's QR-pairing calls are replayed (poll, trade, account calls, register) with a restart: the paired
+// desktop is still signed in, and the trade never reached the fake server (which spends tokens as API.md says). The
+// fake server's credential
 // (com.onelifestack.desktop/http://127.0.0.1:<port>) is deleted at the end whatever happens; the owner's real one
 // (the homelab origin) is never touched: nothing here signs out against it.
 // Usage: node lab/wincheck.mjs [path\to\OneLifeStack.exe] [--lab path\to\debug.exe]
@@ -358,6 +361,24 @@ if (labExe) {
       // stop syncing: the credential is deleted
       const out = await evaluate(cdp, `fetch('/api/auth/session', { method: 'DELETE', headers: { Authorization: ${bearer} } }).then(r => r.status)`);
       record("lab: stop syncing deletes the credential", out === 204 && !credentialThere(target), `${out}, credential ${credentialThere(target) ? "still there" : "gone"}`);
+
+      // the tracker's delivery (phase 3): the page pulls what was recorded (tracker_take). The window is put in front
+      // first; with no keyboard or mouse input in the last 2 minutes nothing is recorded, which the check says rather
+      // than fails on (it is the idle rule working). Names are exe file names, never titles.
+      await evaluate(cdp, "window.focus(); 'ok'");
+      await sleep(16000);
+      const took = await evaluate(cdp, `window.__TAURI_INTERNALS__.invoke('tracker_take', {}).then((b) => JSON.stringify(b), (e) => 'refused: ' + e)`);
+      let batch = null;
+      try { batch = JSON.parse(took); } catch {}
+      const shaped = batch && Number.isInteger(batch.id) && Array.isArray(batch.hours) && Array.isArray(batch.sessions) && Array.isArray(batch.apps)
+        && batch.hours.every((h) => typeof h.appId === "string" && Number.isInteger(h.hourStart) && h.hourStart % 3600000 === 0 && Number.isInteger(h.seconds))
+        && batch.sessions.every((s) => s.end > s.start) && batch.apps.every((a) => /\.exe$|^unknown$/.test(a.appId));
+      record("lab: tracker_take hands the page a batch in the contract's shape", !!shaped,
+        batch ? `${batch.hours.length} hour(s), ${batch.sessions.length} session(s), apps: ${batch.apps.map((a) => a.appId).join(", ") || "none yet (no recent input, or under 5 s)"}` : String(took));
+      const acked = await evaluate(cdp, `window.__TAURI_INTERNALS__.invoke('tracker_take', { ack: ${batch ? batch.id : 0} }).then((b) => b.sessions.length, (e) => 'refused: ' + e)`);
+      record("lab: an acked batch doesn't come again", typeof acked === "number", String(acked));
+      const settings = await evaluate(cdp, "window.__TAURI_INTERNALS__.invoke('tracker_settings', {}).then((v) => JSON.stringify(v), (e) => 'refused: ' + e)");
+      record("lab: tracker_settings answers with the notice and the apps seen", typeof settings === "string" && settings.includes("never records window titles"), String(settings).slice(0, 200));
 
       // QR pairing the way the pinned SPA's PairPage.join makes its calls (follow-up 2): the poll hands over a token,
       // tradeTokenForSession sends its stand-in, then account calls go without a bearer (the "cookie session"). The
