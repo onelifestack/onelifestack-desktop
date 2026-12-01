@@ -149,6 +149,10 @@ pub fn run() {
                 endsession::watch(h.0 as _, app.handle().clone());
             }
             tray::build(app.handle())?;
+            // nothing is tracked until the person allows it: asked now when never answered, the autostart launch
+            // (hidden in the tray) included (PR #8 follow-up 2)
+            tracking::ask_consent_at_start(app.handle());
+            tray::refresh(app.handle());
             // every 5 s from now on, window shown or not (the tray keeps it running); Quit ends it
             #[cfg(windows)]
             tracking::run_loop(app.handle().clone());

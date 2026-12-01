@@ -72,11 +72,25 @@ pub fn paused_target() -> String {
     format!("{TARGET_PREFIX}settings/paused-until")
 }
 
+/// The Credential Manager target of the person's answer to "may OneLifeStack track?" ("on" / "off").
+pub fn consent_target() -> String {
+    format!("{TARGET_PREFIX}settings/tracking")
+}
+
+/// The person's answer: nothing is recorded until it is [`Consent::Allowed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Consent {
+    NotAsked,
+    Allowed,
+    Declined,
+}
+
 pub struct Tracking {
     pub tracker: Mutex<Tracker>,
     pub ignored: IgnoredApps,
-    /// the other settings (Credential Manager in the app): the pause's end
+    /// the other settings (Credential Manager in the app): the pause's end, the consent
     settings: Box<dyn Vault>,
+    consent: Mutex<Consent>,
 }
 
 impl Tracking {
@@ -97,7 +111,42 @@ impl Tracking {
             Ok(None) => {}
             Err(e) => eprintln!("settings: reading {}: {e}", paused_target()),
         }
-        Self { tracker: Mutex::new(t), ignored, settings }
+        let consent = match settings.read(&consent_target()) {
+            Ok(Some(s)) if s == "on" => Consent::Allowed,
+            Ok(Some(s)) if s == "off" => Consent::Declined,
+            Ok(_) => Consent::NotAsked,
+            Err(e) => {
+                eprintln!("settings: reading {}: {e}", consent_target());
+                Consent::NotAsked
+            }
+        };
+        Self { tracker: Mutex::new(t), ignored, settings, consent: Mutex::new(consent) }
+    }
+
+    pub fn consent(&self) -> Consent {
+        *self.consent.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The person's answer, kept (Credential Manager) so it holds after a restart.
+    pub fn set_consent(&self, allow: bool) {
+        self.set_consent_for_this_run(allow);
+        if let Err(e) = self.settings.write(&consent_target(), if allow { "on" } else { "off" }) {
+            eprintln!("settings: keeping the answer: {e}; it is asked again at the next start");
+        }
+    }
+
+    /// The answer for this run only (the lab's debug answer: never written over the owner's own).
+    pub fn set_consent_for_this_run(&self, allow: bool) {
+        *self.consent.lock().unwrap_or_else(|p| p.into_inner()) = if allow { Consent::Allowed } else { Consent::Declined };
+    }
+
+    /// One reading, only when the person allowed tracking (PR #8 follow-up 2); false when it was not recorded.
+    pub fn record(&self, s: &crate::tracker::Sample, offset: impl crate::tracker::Offset) -> bool {
+        if self.consent() != Consent::Allowed {
+            return false;
+        }
+        self.lock().sample(s, offset);
+        true
     }
 
     /// Pause until `until` (the session in front ends now), kept across a restart.
@@ -181,6 +230,45 @@ impl Nudger {
         self.unanswered += 1;
         self.last = Some(now);
         true
+    }
+}
+
+/// Asks "may OneLifeStack track?" with exactly the tracker's notice (Allow / Not now), and keeps the answer. One confirm
+/// at a time. Shown from Rust: the window needs no dialog permission. (Until the SPA has its own permission screen.)
+pub fn ask_consent(app: &tauri::AppHandle) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tauri::Manager;
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+    static ASKING: AtomicBool = AtomicBool::new(false);
+    if ASKING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let answer = app.clone();
+    app.dialog()
+        .message(NOTICE)
+        .title("OneLifeStack")
+        .kind(MessageDialogKind::Info)
+        .buttons(MessageDialogButtons::OkCancelCustom("Allow".to_string(), "Not now".to_string()))
+        .show(move |allow| {
+            ASKING.store(false, Ordering::SeqCst);
+            answer.state::<Tracking>().set_consent(allow);
+            crate::tray::refresh(&answer);
+        });
+}
+
+/// At start (the autostart launch hidden in the tray too): asks when the person never answered. Debug builds only (the
+/// window check's lab part): `OLS_TRACKING_CONSENT=allow|decline` answers for this run without a dialog and without
+/// writing over the stored answer.
+pub fn ask_consent_at_start(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    let state = app.state::<Tracking>();
+    #[cfg(debug_assertions)]
+    if let Ok(a) = std::env::var("OLS_TRACKING_CONSENT") {
+        state.set_consent_for_this_run(a == "allow");
+        return;
+    }
+    if state.consent() == Consent::NotAsked {
+        ask_consent(app);
     }
 }
 
@@ -302,16 +390,17 @@ pub fn run_loop(app: tauri::AppHandle) {
                 // the time zone as a function: each piece counts with the offset in force then (DST)
                 let zone = |t: i64| os.local_offset_ms(t);
                 let state = app.state::<Tracking>();
+                // nothing at all until the person allowed it (PR #8 follow-up 2)
+                let recorded = state.record(&sample, &zone);
                 let (label, paused, waiting, takes) = {
                     let mut t = state.lock();
-                    t.sample(&sample, &zone);
                     // once a minute the open session's seconds go to the outbox: a crash loses at most a minute
-                    if flush.due(now) {
+                    if recorded && flush.due(now) {
                         t.settle(&zone);
                     }
                     (today_label(t.today_ms(now, &zone)), t.is_paused(now), t.outbox.waiting(), t.outbox.takes())
                 };
-                crate::tray::show_state(&app, &label, paused);
+                crate::tray::show_state(&app, &label, paused, state.consent() == Consent::Allowed);
                 if nudger.due(now, waiting, takes) {
                     if let Some(w) = app.get_webview_window("main") {
                         let _ = w.eval(NUDGE_JS);
@@ -381,6 +470,47 @@ mod tests {
         // a pause that ended while the app was closed is dropped at start
         start(7_000).pause_until(7_000, 8_000, 0);
         assert!(!start(9_000).lock().is_paused(9_000));
+    }
+
+    #[test]
+    fn nothing_is_recorded_until_the_person_allows_it() {
+        // PR #8 follow-up 2: no stored opt-in, no samples; an opt-in is kept (Credential Manager) and holds after a
+        // restart; "Not now" is kept too, so the confirm doesn't come back at every start
+        use crate::tracker::{App, Sample};
+        let v = FakeVault::default();
+        let start = || Tracking::start(IgnoredApps::new(Box::new(v.clone()), ignored_target()), Box::new(v.clone()), 0, 0);
+        let busy = |t: &Tracking, from: i64| {
+            for i in 0..12 {
+                t.record(&Sample { at: from + i * 5_000, app: Some(App::new("a.exe", "A")), idle_ms: 0 }, 0);
+            }
+            t.record(&Sample { at: from + 60_000, app: None, idle_ms: 0 }, 0);
+        };
+        let t = start();
+        assert_eq!(t.consent(), Consent::NotAsked);
+        busy(&t, 1_000_000);
+        assert!(!t.lock().outbox.waiting(), "recorded with no opt-in");
+        assert!(t.lock().seen().is_empty(), "not even the app names");
+        t.set_consent(true);
+        assert_eq!(v.0.lock().unwrap().get("com.onelifestack.desktop/settings/tracking").map(String::as_str), Some("on"));
+        busy(&t, 2_000_000);
+        assert!(t.lock().outbox.waiting());
+        drop(t);
+        let t = start();
+        assert_eq!(t.consent(), Consent::Allowed);
+        t.set_consent(false);
+        assert_eq!(start().consent(), Consent::Declined);
+        busy(&start(), 3_000_000);
+    }
+
+    #[test]
+    fn the_first_run_confirm_says_exactly_the_notice() {
+        let src = include_str!("tracking.rs");
+        let ask = src.split("pub fn ask_consent").nth(1).expect("ask_consent");
+        assert!(ask.contains(".message(NOTICE)"), "the confirm's words are tracker::NOTICE");
+        // the autostart launch (hidden in the tray) asks too: setup asks whatever the window's state
+        let lib = include_str!("lib.rs");
+        let setup = lib.split(".setup(").nth(1).unwrap();
+        assert!(setup.contains("tracking::ask_consent_at_start("));
     }
 
     #[test]

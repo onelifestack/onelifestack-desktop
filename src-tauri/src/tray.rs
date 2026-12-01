@@ -15,6 +15,8 @@ pub enum Action {
 
 pub const PAUSE: &str = "Pause tracking for 1 hour";
 pub const RESUME: &str = "Resume tracking";
+/// While the person hasn't allowed tracking: asks again (the notice, Allow / Not now).
+pub const TURN_ON: &str = "Turn on tracking…";
 pub const IGNORE: &str = "Apps to ignore…";
 /// One hour, in ms.
 pub const PAUSE_MS: i64 = 3_600_000;
@@ -38,32 +40,58 @@ pub struct TrayItems {
     pause: MenuItem<Wry>,
 }
 
-/// Today's total and whether tracking is paused, on the menu and the tooltip.
-pub fn show_state(app: &AppHandle, today: &str, paused: bool) {
+/// The pause item's words: off until allowed, then pause or resume.
+pub fn pause_label(allowed: bool, paused: bool) -> &'static str {
+    match (allowed, paused) {
+        (false, _) => TURN_ON,
+        (true, true) => RESUME,
+        (true, false) => PAUSE,
+    }
+}
+
+/// Today's total and whether tracking is on or paused, on the menu and the tooltip.
+pub fn show_state(app: &AppHandle, today: &str, paused: bool, allowed: bool) {
     if let Some(items) = app.try_state::<TrayItems>() {
         let _ = items.today.set_text(today);
-        let _ = items.pause.set_text(if paused { RESUME } else { PAUSE });
+        let _ = items.pause.set_text(pause_label(allowed, paused));
     }
     if let Some(tray) = app.tray_by_id("main") {
-        let tip = if paused { format!("OneLifeStack · {today} · paused") } else { format!("OneLifeStack · {today}") };
+        let tip = match (allowed, paused) {
+            (false, _) => "OneLifeStack · tracking is off".to_string(),
+            (true, true) => format!("OneLifeStack · {today} · paused"),
+            (true, false) => format!("OneLifeStack · {today}"),
+        };
         let _ = tray.set_tooltip(Some(tip));
     }
+}
+
+/// The menu and tooltip as they are now (after an answer to the consent confirm).
+pub fn refresh(app: &AppHandle) {
+    let (now, offset) = crate::tracking::now_and_offset();
+    let state = app.state::<crate::tracking::Tracking>();
+    let allowed = state.consent() == crate::tracking::Consent::Allowed;
+    let (label, paused) = {
+        let t = state.lock();
+        (crate::tracker::today_label(t.today_ms(now, offset)), t.is_paused(now))
+    };
+    show_state(app, &label, paused, allowed);
 }
 
 fn pause_or_resume(app: &AppHandle) {
     let (now, offset) = crate::tracking::now_and_offset();
     let state = app.state::<crate::tracking::Tracking>();
+    // not allowed yet: the item asks instead
+    if state.consent() != crate::tracking::Consent::Allowed {
+        crate::tracking::ask_consent(app);
+        return;
+    }
     // kept across a restart (PR #8 follow-up 12)
     if state.lock().is_paused(now) {
         state.resume();
     } else {
         state.pause_until(now, now + PAUSE_MS, offset);
     }
-    let (label, paused) = {
-        let t = state.lock();
-        (crate::tracker::today_label(t.today_ms(now, offset)), t.is_paused(now))
-    };
-    show_state(app, &label, paused);
+    refresh(app);
 }
 
 /// The window, with the "Apps to ignore" panel open (bridge.js draws it).
@@ -125,6 +153,11 @@ mod tests {
         assert_eq!(action("other"), None);
         assert_eq!(PAUSE_MS, 60 * 60 * 1000);
         assert_eq!(RESUME, "Resume tracking");
+        // PR #8 follow-up 2: until tracking is allowed, the item asks for it
+        assert_eq!(pause_label(false, false), "Turn on tracking…");
+        assert_eq!(pause_label(false, true), "Turn on tracking…");
+        assert_eq!(pause_label(true, true), RESUME);
+        assert_eq!(pause_label(true, false), PAUSE);
     }
 
     #[test]
