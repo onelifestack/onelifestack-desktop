@@ -519,6 +519,22 @@ impl Bridge {
         s
     }
 
+    /// The stand-in for a token held in no slot (a refresh the page sent with no token of ours): numbered and unlike any
+    /// slot's (`held-by-the-app-for-nothing-<n>`), so it maps to no slot and gets no token. A JWT keeps its claims as
+    /// usual (its new session id already sets it apart).
+    fn dead_stand_in(&self, token: &str) -> String {
+        let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((_, s)) = seen.iter().find(|(t, _)| t == token) {
+            return s.clone();
+        }
+        let mut s = page_token(token, Slot::Device);
+        if s == crate::tokens::HELD {
+            s = format!("{}-for-nothing-{}", crate::tokens::HELD, self.pairings.fetch_add(1, Ordering::SeqCst) + 1);
+        }
+        seen.push((token.to_string(), s.clone()));
+        s
+    }
+
     fn secrets(&self) -> Vec<(String, String)> {
         for (slot, t) in [(Slot::Device, self.device.get()), (Slot::Pairing, self.pairing.get())] {
             if let Some(t) = t {
@@ -763,7 +779,10 @@ impl Bridge {
                     TokenCall::PairPoll => Some(Slot::Pairing),
                 };
                 // the token stays here; the page gets a stand-in it can hand back as its "bearer"
-                let (page_body, token) = redact_token_answer(&bytes, |t| self.stand_in(t, into.unwrap_or(Slot::Device)));
+                let (page_body, token) = redact_token_answer(&bytes, |t| match into {
+                    Some(s) => self.stand_in(t, s),
+                    None => self.dead_stand_in(t),
+                });
                 bytes = page_body;
                 if let Some(t) = token {
                     // a sign-out that started after this call wins over the token it brings back, and the session
@@ -2034,6 +2053,26 @@ mod tests {
         assert_eq!(seen.len(), 2, "the orphan's session was ended");
         assert!(request_line(&seen[1]).starts_with("DELETE /api/auth/session "));
         assert_eq!(header_of(&seen[1], "authorization").as_deref(), Some("Bearer orphan-secret-5a5a"));
+    }
+
+    #[test]
+    fn a_refresh_with_no_slot_gives_a_stand_in_that_stands_for_nothing() {
+        // PR #8 follow-up 8: the orphan's stand-in must not be one a held token has. With an opaque device token both
+        // were "held-by-the-app", so the orphan's stand-in, sent back as a bearer, carried sync's token.
+        let f = fake(vec![(200, br#"{"token":"orphan-secret-8a8a"}"#.to_vec()), (204, vec![]), (200, b"{}".to_vec())]);
+        let disk = Shared::default();
+        disk.set(Some("device-secret-8b8b".into()));
+        let b = Bridge::with_store(f.base.clone(), Box::new(disk.clone()));
+        b.jar.add_cookie_str("ols_session=browser; Path=/", &f.base);
+        let r = run(b.send(req("POST", "/api/auth/token/refresh", &[], Some(b"{}")))).unwrap();
+        let stand_in = serde_json::from_str::<serde_json::Value>(&text(&r)).unwrap()["token"].as_str().unwrap().to_string();
+        assert_ne!(stand_in, crate::tokens::HELD, "the orphan got the device's stand-in");
+        wait_for(&f, 2);
+        let bearer = format!("Bearer {stand_in}");
+        run(b.send(req("GET", "/api/sync/x", &[("Authorization", bearer.as_str())], None))).unwrap();
+        let seen = f.seen.lock().unwrap();
+        assert_eq!(header_of(&seen[2], "authorization"), None, "the orphan's stand-in carried a token");
+        assert!(!String::from_utf8_lossy(&seen[2]).contains(stand_in.as_str()));
     }
 
     #[test]
