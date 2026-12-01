@@ -53,7 +53,8 @@
     if (!invoke) throw new TypeError("Failed to fetch");
     let res;
     try {
-      res = await invoke("api_fetch", { request: { method: req.method, url, headers, body } });
+      // credentials "omit" (endTokenSession) means no cookies from the native jar either
+      res = await invoke("api_fetch", { request: { method: req.method, url, headers, body, credentials: req.credentials } });
     } catch {
       throw new TypeError("Failed to fetch");
     }
@@ -63,4 +64,74 @@
     const empty = NO_BODY.has(res.status) || req.method === "HEAD";
     return new Response(empty ? null : fromBase64(res.body), { status: res.status, headers: res.headers });
   };
+
+  // Files from the vault open as blob: URLs (window.open(url, "_blank") or a target=_blank link). The window makes no
+  // new windows and the system browser can't read this page's blobs, so they show in the app's own viewer: a frame
+  // over the page with a Close button. Nothing is written to disk. The frame is the same kind the SPA's own previews
+  // use (frame-src blob:), under the page's CSP.
+  const VIEWER = "ols-file-viewer";
+  function isBlob(u) {
+    try {
+      return new URL(String(u), location.href).protocol === "blob:";
+    } catch {
+      return false;
+    }
+  }
+  function view(href) {
+    document.getElementById(VIEWER)?.remove();
+    const wrap = document.createElement("div");
+    wrap.id = VIEWER;
+    wrap.setAttribute("role", "dialog");
+    wrap.setAttribute("aria-modal", "true");
+    wrap.setAttribute("aria-label", "File");
+    Object.assign(wrap.style, {
+      position: "fixed", inset: "0", zIndex: "2147483647", display: "flex", flexDirection: "column",
+      background: "#f2f7f1", color: "#1b2b21", font: "15px/1.4 Figtree, system-ui, sans-serif",
+    });
+    const bar = document.createElement("div");
+    Object.assign(bar.style, { display: "flex", justifyContent: "flex-end", padding: "8px 12px", borderBottom: "1px solid #d5e3d6" });
+    const close = document.createElement("button");
+    close.type = "button";
+    close.textContent = "Close";
+    Object.assign(close.style, {
+      background: "#2f6b4a", color: "#fff", border: "0", borderRadius: "999px", padding: "6px 16px", font: "inherit", cursor: "pointer",
+    });
+    const frame = document.createElement("iframe");
+    frame.src = href;
+    frame.title = "File";
+    Object.assign(frame.style, { flex: "1", border: "0", width: "100%", background: "#fff" });
+    const shut = () => {
+      wrap.remove();
+      document.removeEventListener("keydown", onKey, true);
+    };
+    const onKey = (e) => {
+      if (e.key === "Escape") shut();
+    };
+    close.addEventListener("click", shut);
+    document.addEventListener("keydown", onKey, true);
+    bar.appendChild(close);
+    wrap.append(bar, frame);
+    document.body.appendChild(wrap);
+    close.focus();
+  }
+  const realOpen = window.open.bind(window);
+  window.open = function open(url, target, features) {
+    if (url !== undefined && isBlob(url)) {
+      view(new URL(String(url), location.href).href);
+      return null;
+    }
+    return realOpen(url, target, features);
+  };
+  document.addEventListener(
+    "click",
+    (e) => {
+      const a = e.target instanceof Element ? e.target.closest("a[href]") : null;
+      if (!a || a.hasAttribute("download") || !isBlob(a.href)) return;
+      if (a.target === "_blank" || e.ctrlKey || e.shiftKey || e.metaKey) {
+        e.preventDefault();
+        view(a.href);
+      }
+    },
+    true,
+  );
 })();

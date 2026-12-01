@@ -2,6 +2,8 @@
 //! browser; anything else (file:, javascript:, custom schemes, this computer or the local network) goes nowhere.
 //! New-window requests (target=_blank, window.open) never make a window: web addresses go to the browser the same way.
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use url::{Host, Url};
 
@@ -69,6 +71,38 @@ pub fn decide_new_window(url: &Url) -> Nav {
     }
 }
 
+/// At most one "Open <host> in your browser?" every this long, so a page can't flood the person with prompts.
+pub const PROMPT_EVERY: Duration = Duration::from_secs(2);
+
+/// Whether a new prompt may show: none showing now, and the last one began at least [`PROMPT_EVERY`] ago.
+pub fn may_prompt(last: Option<Instant>, showing: bool, now: Instant) -> bool {
+    !showing && last.is_none_or(|l| now.saturating_duration_since(l) >= PROMPT_EVERY)
+}
+
+/// The words of the confirm: the host only (no path or query, which a page could fill with something misleading).
+pub fn prompt_text(url: &Url) -> String {
+    format!("Open {} in your browser?", url.host_str().unwrap_or("this page"))
+}
+
+/// Opening the system browser needs the person: one confirm at a time, at most one every [`PROMPT_EVERY`].
+#[derive(Default)]
+pub struct OpenGate(Mutex<(Option<Instant>, bool)>);
+
+impl OpenGate {
+    /// True when a prompt may show now (it then counts as showing until [`OpenGate::done`]).
+    pub fn begin(&self, now: Instant) -> bool {
+        let mut g = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if !may_prompt(g.0, g.1, now) {
+            return false;
+        }
+        *g = (Some(now), true);
+        true
+    }
+    pub fn done(&self) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).1 = false;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,5 +160,32 @@ mod tests {
         assert_eq!(decide_new_window(&u("about:blank")), Nav::Block);
         assert_eq!(decide_new_window(&u("file:///c:/x")), Nav::Block);
         assert_eq!(decide_new_window(&u("http://127.0.0.1/")), Nav::Block);
+    }
+
+    #[test]
+    fn one_prompt_at_a_time_and_at_most_one_every_two_seconds() {
+        let t0 = Instant::now();
+        assert!(may_prompt(None, false, t0));
+        assert!(!may_prompt(None, true, t0), "one already showing");
+        assert!(!may_prompt(Some(t0), false, t0 + Duration::from_millis(1999)));
+        assert!(may_prompt(Some(t0), false, t0 + PROMPT_EVERY));
+        assert!(!may_prompt(Some(t0), true, t0 + Duration::from_secs(60)), "still showing");
+
+        let g = OpenGate::default();
+        assert!(g.begin(t0));
+        assert!(!g.begin(t0 + Duration::from_secs(5)), "the first is still open");
+        g.done();
+        assert!(!g.begin(t0 + Duration::from_millis(500)), "answered, but too soon");
+        assert!(g.begin(t0 + Duration::from_secs(5)));
+        g.done();
+        // a burst of opens gets one prompt
+        let shown = (0..50).filter(|i| g.begin(t0 + Duration::from_secs(10) + Duration::from_millis(*i * 10))).count();
+        assert_eq!(shown, 1);
+    }
+
+    #[test]
+    fn the_prompt_names_the_host_only() {
+        assert_eq!(prompt_text(&u("https://example.com/help?x=Click%20Open")), "Open example.com in your browser?");
+        assert_eq!(prompt_text(&u("https://docs.example.org:8443/a")), "Open docs.example.org in your browser?");
     }
 }

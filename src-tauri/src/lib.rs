@@ -2,12 +2,18 @@
 //! calls bridged to the server (bridge.rs), the window kept to the app's own pages (nav.rs), a tray with Open and Quit,
 //! one running copy, and start at login registered (hidden in the tray, `--minimized`) but left off until onboarding
 //! (phase 2) asks.
+//! Phase 2: the bearer token is kept in Windows Credential Manager (tokens.rs), and opening the system browser asks the
+//! person first.
 pub mod bridge;
 pub mod nav;
+pub mod tokens;
 pub mod tray;
+
+use std::time::Instant;
 
 use tauri::webview::NewWindowResponse;
 use tauri::{AppHandle, Manager, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
 
 /// The flag start at login launches with: the app starts hidden in the tray.
@@ -17,8 +23,26 @@ pub fn starts_hidden<S: AsRef<str>>(args: impl IntoIterator<Item = S>) -> bool {
     args.into_iter().skip(1).any(|a| a.as_ref() == MINIMIZED)
 }
 
+/// A public page the window won't show: the person is asked first ("Open <host> in your browser?" Open / Cancel), one
+/// prompt at a time and at most one every 2 seconds (nav::OpenGate); anything over that is dropped. The dialog is shown
+/// from Rust, so the window needs no dialog permission. Never blocks: this runs on the navigation callback.
 fn open_outside(app: &AppHandle, url: &url::Url) {
-    let _ = app.opener().open_url(url.as_str(), None::<&str>);
+    if !app.state::<nav::OpenGate>().begin(Instant::now()) {
+        return;
+    }
+    let answer_app = app.clone();
+    let target = url.to_string();
+    app.dialog()
+        .message(nav::prompt_text(url))
+        .title("OneLifeStack")
+        .kind(MessageDialogKind::Info)
+        .buttons(MessageDialogButtons::OkCancelCustom("Open".to_string(), "Cancel".to_string()))
+        .show(move |open| {
+            answer_app.state::<nav::OpenGate>().done();
+            if open {
+                let _ = answer_app.opener().open_url(target, None::<&str>);
+            }
+        });
 }
 
 /// Shows the main window, restores it if it was minimized and gives it focus.
@@ -41,7 +65,11 @@ pub fn run() {
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec![MINIMIZED])))
         // used from Rust only (the navigation guard below); the window has no opener permission
         .plugin(tauri_plugin_opener::init())
-        .manage(bridge::Bridge::new(base))
+        // the "Open in your browser?" confirm, shown from Rust; the window has no dialog permission
+        .plugin(tauri_plugin_dialog::init())
+        .manage(nav::OpenGate::default())
+        // the device token from Credential Manager (com.onelifestack.desktop/<server origin>), so sync works after a restart
+        .manage(bridge::Bridge::with_store(base.clone(), tokens::device_store(&base)))
         .invoke_handler(tauri::generate_handler![bridge::api_fetch])
         .setup(|app| {
             // the window is declared in tauri.conf.json with "create": false, so the bridge runs before the SPA

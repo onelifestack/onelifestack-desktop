@@ -6,11 +6,14 @@
 //!
 //! Secrets stay on this side: the server's cookies (session, XSRF-TOKEN) live in this process's cookie jar, the XSRF
 //! header is added here, and the bearer token comes from a [`TokenStore`]. A page-supplied `Authorization` is always
-//! dropped; when the page asked for one, the stored token is sent instead. The token is captured from the server's
-//! answer to `POST /api/auth/token` and `/api/auth/token/refresh` (the page gets a stand-in without the signature,
-//! [`page_token`]) and cleared by `DELETE /api/auth/session`. Phase 2
-//! puts the store in Windows Credential Manager. Bodies travel as base64 both ways, so files and form data keep their
-//! bytes.
+//! dropped; when the page asked for one, a stored token is sent instead. Tokens live in two slots (`tokens.rs`): the
+//! device token (sync's `POST /api/auth/token` and its refreshes, kept in Windows Credential Manager) and the pairing
+//! token (`GET /api/pair/{id}`, in memory, made the device token only when the pairing completes: a successful
+//! `POST /api/devices` sent with it). The page gets a stand-in for each ([`page_token`]); the stand-in it sends back
+//! picks the slot. Ending a session (`DELETE /api/auth/session`, `POST /api/auth/logout` with a bearer) or a 401 for a
+//! token forgets that slot, and the device's credential is deleted. Every answer is searched for every token this run
+//! has held, which is replaced with its stand-in before the page sees it. Bodies travel as base64 both ways, so files
+//! and form data keep their bytes.
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -21,6 +24,8 @@ use reqwest::cookie::{CookieStore, Jar};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+pub use crate::tokens::{page_token, MemoryTokenStore, Slot, TokenStore, HELD};
+
 /// Preview builds talk to the homelab snapshot of `develop` (debug builds: unless `OLS_API_BASE` says otherwise).
 pub const DEFAULT_API_BASE: &str = "https://homelab.tail38d2ad.ts.net:8445";
 /// The script the window runs before the SPA; [`bridge_script`] fills in the server's origin.
@@ -30,13 +35,20 @@ const ORIGIN_SLOT: &str = "__OLS_SERVER_ORIGIN__";
 /// Request headers the page may set; everything else (Cookie, Authorization, Host, Origin...) is dropped.
 /// `X-Pair-Secret` is the page's own one-time pairing secret (the new device's poll needs it).
 const PASS_REQUEST: &[&str] = &["accept", "content-type", "x-xsrf-token", "x-pair-secret"];
-/// Response headers the page sees. Set-Cookie never does.
-const PASS_RESPONSE: &[&str] = &["content-type", "cache-control", "retry-after", "location", "content-disposition"];
+/// Response headers the page sees. Set-Cookie never does. `Date` is the server's clock (the SPA's device re-bind uses it).
+const PASS_RESPONSE: &[&str] = &["content-type", "cache-control", "retry-after", "location", "content-disposition", "date"];
 const METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
-/// Answers that carry a new bearer token (`{"token": "..."}`), and the call that ends it.
-const TOKEN_PATHS: &[&str] = &["/api/auth/token", "/api/auth/token/refresh"];
+const SIGN_IN_PATH: &str = "/api/auth/token";
+const REFRESH_PATH: &str = "/api/auth/token/refresh";
 const PAIR_PREFIX: &str = "/api/pair/";
 const SIGN_OUT_PATH: &str = "/api/auth/session";
+const LOGOUT_PATH: &str = "/api/auth/logout";
+/// a browser's trade of its pairing token for a cookie session: the token is spent after it
+const TRADE_PATH: &str = "/api/auth/token/session";
+const DEVICES_PATH: &str = "/api/devices";
+const PAIR_PATH: &str = "/api/pair";
+/// How long the best-effort end of a late session may take.
+const LATE_END_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The path as a server would route it: percent-decoded, without `;` parameters or trailing slashes. Used to
 /// recognise the token calls however the page spells them.
@@ -49,21 +61,154 @@ fn canonical_path(path: &str) -> String {
     p
 }
 
-/// A call whose successful answer carries a bearer token: sign-in for a device (`POST /api/auth/token`), a refresh,
-/// or the new device's side of pairing (`GET /api/pair/{id}`, which mints one once).
-pub fn carries_token(method: &reqwest::Method, path: &str) -> bool {
+/// `/api/pair/{id}`: the new device's poll (the one that mints a token once).
+fn is_pair_poll(canonical: &str) -> bool {
+    canonical.strip_prefix(PAIR_PREFIX).is_some_and(|id| !id.is_empty() && !id.contains('/'))
+}
+
+/// A call whose successful answer carries a bearer token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenCall {
+    /// `POST /api/auth/token`: sync's sign-in, a device token
+    SignIn,
+    /// `POST /api/auth/token/refresh`: a new token for the slot whose token was sent
+    Refresh,
+    /// `GET /api/pair/{id}`: the new device's side of pairing, a pairing token
+    PairPoll,
+}
+
+pub fn token_call(method: &reqwest::Method, path: &str) -> Option<TokenCall> {
     let p = canonical_path(path);
     match *method {
-        reqwest::Method::POST => TOKEN_PATHS.contains(&p.as_str()),
-        // the server answers HEAD with the GET handler: it mints just the same
-        reqwest::Method::GET | reqwest::Method::HEAD => p.strip_prefix(PAIR_PREFIX).is_some_and(|id| !id.is_empty() && !id.contains('/')),
-        _ => false,
+        reqwest::Method::POST if p == SIGN_IN_PATH => Some(TokenCall::SignIn),
+        reqwest::Method::POST if p == REFRESH_PATH => Some(TokenCall::Refresh),
+        reqwest::Method::GET if is_pair_poll(&p) => Some(TokenCall::PairPoll),
+        _ => None,
     }
 }
 
-/// The call that ends the bearer session (the SPA's "stop syncing").
+pub fn carries_token(method: &reqwest::Method, path: &str) -> bool {
+    token_call(method, path).is_some()
+}
+
+/// The server answers HEAD with the GET handler, so a HEAD on the pairing poll would mint the token without a body to
+/// take it from. The bridge answers it itself: 405, never sent.
+pub fn refused_head(method: &reqwest::Method, path: &str) -> bool {
+    *method == reqwest::Method::HEAD && is_pair_poll(&canonical_path(path))
+}
+
+/// A call that ends the session of the bearer it carries: the SPA's "stop syncing" (`DELETE /api/auth/session`) and
+/// `POST /api/auth/logout` (with a bearer: the pairing page's `endTokenSession`).
 pub fn ends_session(method: &reqwest::Method, path: &str) -> bool {
-    *method == reqwest::Method::DELETE && canonical_path(path) == SIGN_OUT_PATH
+    let p = canonical_path(path);
+    (*method == reqwest::Method::DELETE && p == SIGN_OUT_PATH) || (*method == reqwest::Method::POST && p == LOGOUT_PATH)
+}
+
+/// A browser's trade of an app token for a cookie session: a pairing token is spent by it.
+fn spends_token(method: &reqwest::Method, path: &str) -> bool {
+    *method == reqwest::Method::POST && canonical_path(path) == TRADE_PATH
+}
+
+/// `POST /api/devices` (register) and `POST /api/pair` (a new device's pairing) name the device's kind.
+fn names_kind(method: &reqwest::Method, path: &str) -> bool {
+    let p = canonical_path(path);
+    *method == reqwest::Method::POST && (p == DEVICES_PATH || p == PAIR_PATH)
+}
+
+/// The pinned SPA says `kind: "web"` wherever it runs; this is a desktop. Only a JSON object whose `kind` is exactly
+/// `"web"` changes; anything else goes as it came.
+pub fn desktop_kind(body: &[u8]) -> Vec<u8> {
+    match serde_json::from_slice::<serde_json::Value>(body) {
+        Ok(serde_json::Value::Object(mut o)) if o.get("kind").and_then(|k| k.as_str()) == Some("web") => {
+            o.insert("kind".into(), serde_json::Value::String("desktop".into()));
+            serde_json::to_vec(&o).unwrap_or_else(|_| body.to_vec())
+        }
+        _ => body.to_vec(),
+    }
+}
+
+/// The page's own bearer value (`Authorization: Bearer <x>`), which is a stand-in at best.
+fn page_bearer(h: &[(String, String)]) -> Option<String> {
+    h.iter().find(|(k, _)| k.eq_ignore_ascii_case("authorization")).and_then(|(_, v)| {
+        let v = v.trim();
+        v.get(..7).filter(|p| p.eq_ignore_ascii_case("bearer ")).map(|_| v[7..].trim().to_string())
+    })
+}
+
+/// Which slot a page bearer asks for: the pairing slot only for exactly its stand-in; anything else (the device's
+/// stand-in, one from before a restart, or a made-up value) gets the device token, as in phase 1.
+pub fn bearer_slot(page: &str, pairing: Option<&str>) -> Slot {
+    match pairing {
+        Some(p) if page == page_token(p, Slot::Pairing) => Slot::Pairing,
+        _ => Slot::Device,
+    }
+}
+
+fn replace_bytes(hay: &[u8], needle: &[u8], with: &[u8]) -> Vec<u8> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return hay.to_vec();
+    }
+    let mut out = Vec::with_capacity(hay.len());
+    let mut i = 0;
+    while i < hay.len() {
+        if hay[i..].starts_with(needle) {
+            out.extend_from_slice(with);
+            i += needle.len();
+        } else {
+            out.push(hay[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// What to look for in an answer: each token, then a JWT's signature on its own (shorter ones are not looked for).
+fn needles(secrets: &[(String, String)]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut out = Vec::new();
+    for (secret, stand_in) in secrets {
+        if secret.is_empty() {
+            continue;
+        }
+        out.push((secret.as_bytes().to_vec(), stand_in.as_bytes().to_vec()));
+    }
+    for (secret, _) in secrets {
+        let parts: Vec<&str> = secret.split('.').collect();
+        if parts.len() == 3 && parts[2].len() >= 16 {
+            out.push((parts[2].as_bytes().to_vec(), HELD.as_bytes().to_vec()));
+        }
+    }
+    out
+}
+
+/// Every token this run has held, replaced by its stand-in wherever it appears in an answer (body and headers), on
+/// every status. Fails closed: a body that still holds one afterwards reaches the page empty, a header is dropped.
+pub fn redact_values(body: &[u8], headers: Vec<(String, String)>, secrets: &[(String, String)]) -> (Vec<u8>, Vec<(String, String)>) {
+    let n = needles(secrets);
+    let mut b = body.to_vec();
+    for (needle, with) in &n {
+        if contains_bytes(&b, needle) {
+            b = replace_bytes(&b, needle, with);
+        }
+    }
+    if n.iter().any(|(needle, _)| contains_bytes(&b, needle)) {
+        b = Vec::new();
+    }
+    let headers = headers
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let mut v = v.into_bytes();
+            for (needle, with) in &n {
+                v = replace_bytes(&v, needle, with);
+            }
+            let left = n.iter().any(|(needle, _)| contains_bytes(&v, needle));
+            String::from_utf8(v).ok().filter(|_| !left).map(|v| (k, v))
+        })
+        .collect();
+    (b, headers)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -80,26 +225,6 @@ impl std::fmt::Display for BridgeError {
             Self::BadPath(s) => write!(f, "only /api/ paths on the configured server go through the bridge: {s}"),
             Self::BadMethod(s) => write!(f, "method not allowed: {s}"),
             Self::BadBody => write!(f, "request body is not base64"),
-        }
-    }
-}
-
-/// Where the bearer token lives on the native side. In memory for now; Credential Manager in phase 2.
-pub trait TokenStore: Send + Sync {
-    fn get(&self) -> Option<String>;
-    fn set(&self, token: Option<String>);
-}
-
-/// The phase 1 store: the token lasts until Quit.
-#[derive(Default)]
-pub struct MemoryTokenStore(Mutex<Option<String>>);
-impl TokenStore for MemoryTokenStore {
-    fn get(&self) -> Option<String> {
-        self.0.lock().ok().and_then(|t| t.clone())
-    }
-    fn set(&self, token: Option<String>) {
-        if let Ok(mut t) = self.0.lock() {
-            *t = token;
         }
     }
 }
@@ -209,23 +334,10 @@ pub fn xsrf_token(cookie_header: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-const HELD: &str = "held-by-the-app";
-
-/// What the page gets instead of the token. A JWT keeps its header and claims (not secret; the pinned SPA reads the
-/// `sid` claim) and loses its signature, so the page holds nothing the server would accept. Anything else is replaced.
-pub fn page_token(token: &str) -> String {
-    let parts: Vec<&str> = token.split('.').collect();
-    if parts.len() == 3 && parts.iter().all(|p| !p.is_empty()) {
-        format!("{}.{}.{HELD}", parts[0], parts[1])
-    } else {
-        HELD.to_string()
-    }
-}
-
-/// A successful answer to a token call: the body the page may see, and the token to keep. Fails closed: an answer
-/// that isn't a JSON object reaches the page empty; a `token` that isn't a non-empty string becomes null. An object
-/// without `token` (a pairing poll that isn't done yet) passes unchanged.
-pub fn redact_token_answer(body: &[u8]) -> (Vec<u8>, Option<String>) {
+/// A successful answer to a token call: the body the page may see (with the stand-in for `slot`), and the token to
+/// keep. Fails closed: an answer that isn't a JSON object reaches the page empty; a `token` that isn't a non-empty
+/// string becomes null. An object without `token` (a pairing poll that isn't done yet) passes unchanged.
+pub fn redact_token_answer(body: &[u8], slot: Slot) -> (Vec<u8>, Option<String>) {
     let mut v = match serde_json::from_slice::<serde_json::Value>(body) {
         Ok(v @ serde_json::Value::Object(_)) => v,
         _ => return (Vec::new(), None),
@@ -233,7 +345,7 @@ pub fn redact_token_answer(body: &[u8]) -> (Vec<u8>, Option<String>) {
     let Some(t) = v.get("token") else { return (body.to_vec(), None) };
     let token = t.as_str().filter(|t| !t.is_empty()).map(str::to_string);
     v["token"] = match &token {
-        Some(t) => serde_json::Value::String(page_token(t)),
+        Some(t) => serde_json::Value::String(page_token(t, slot)),
         None => serde_json::Value::Null,
     };
     (serde_json::to_vec(&v).unwrap_or_default(), token)
@@ -254,6 +366,9 @@ pub struct ApiRequest {
     pub headers: Vec<(String, String)>,
     /// base64
     pub body: Option<String>,
+    /// the page's `credentials` mode; `"omit"` sends no cookies from the jar and keeps none from the answer
+    #[serde(default)]
+    pub credentials: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -264,12 +379,32 @@ pub struct ApiResponse {
     pub body: String,
 }
 
+fn http_client(jar: Option<Arc<Jar>>) -> reqwest::Client {
+    let mut b = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .user_agent(concat!("OneLifeStack-desktop/", env!("CARGO_PKG_VERSION")));
+    if let Some(jar) = jar {
+        b = b.cookie_provider(jar);
+    }
+    b.build().expect("http client")
+}
+
 pub struct Bridge {
     base: Url,
     jar: Arc<Jar>,
+    /// with the cookie jar
     client: reqwest::Client,
-    tokens: Box<dyn TokenStore>,
-    /// bumped by every sign-out; a token call stores its token only if none happened since it started
+    /// without it: `credentials: "omit"`, and the late sign-out
+    bare: reqwest::Client,
+    /// sync's token: Credential Manager in the app (`tokens::device_store`)
+    device: Box<dyn TokenStore>,
+    /// pairing's token, until the pairing completes
+    pairing: MemoryTokenStore,
+    /// every token this run has held (with its stand-in), so no answer can carry one to the page
+    seen: Mutex<Vec<(String, String)>>,
+    /// bumped by every sign-out of the device slot; a token call stores its token only if none happened since it started
     sign_outs: AtomicU64,
     /// makes "check the count, then store" one step against a sign-out
     signed_out: Mutex<()>,
@@ -279,50 +414,117 @@ impl Bridge {
     pub fn new(base: Url) -> Self {
         Self::with_store(base, Box::new(MemoryTokenStore::default()))
     }
-    pub fn with_store(base: Url, tokens: Box<dyn TokenStore>) -> Self {
+    pub fn with_store(base: Url, device: Box<dyn TokenStore>) -> Self {
         let jar = Arc::new(Jar::default());
-        let client = reqwest::Client::builder()
-            .cookie_provider(jar.clone())
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
-            .user_agent(concat!("OneLifeStack-desktop/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .expect("http client");
-        Self { base, jar, client, tokens, sign_outs: AtomicU64::new(0), signed_out: Mutex::new(()) }
+        let seen = device.get().map(|t| vec![(t.clone(), page_token(&t, Slot::Device))]).unwrap_or_default();
+        Self {
+            base,
+            jar: jar.clone(),
+            client: http_client(Some(jar)),
+            bare: http_client(None),
+            device,
+            pairing: MemoryTokenStore::default(),
+            seen: Mutex::new(seen),
+            sign_outs: AtomicU64::new(0),
+            signed_out: Mutex::new(()),
+        }
     }
     pub fn base(&self) -> &Url {
         &self.base
     }
 
+    fn store(&self, slot: Slot) -> &dyn TokenStore {
+        match slot {
+            Slot::Device => self.device.as_ref(),
+            Slot::Pairing => &self.pairing,
+        }
+    }
+
+    fn remember(&self, token: &str, slot: Slot) {
+        let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
+        if !seen.iter().any(|(t, _)| t == token) {
+            seen.push((token.to_string(), page_token(token, slot)));
+        }
+    }
+
+    fn secrets(&self) -> Vec<(String, String)> {
+        let mut all = self.seen.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        for (slot, t) in [(Slot::Device, self.device.get()), (Slot::Pairing, self.pairing.get())] {
+            if let Some(t) = t {
+                if !all.iter().any(|(s, _)| *s == t) {
+                    all.push((t.clone(), page_token(&t, slot)));
+                }
+            }
+        }
+        all
+    }
+
+    /// Forgets a slot. The device slot's credential is deleted, and a token call already on its way won't store its
+    /// token afterwards.
+    fn forget(&self, slot: Slot) {
+        match slot {
+            Slot::Device => {
+                let _g = self.signed_out.lock().unwrap_or_else(|p| p.into_inner());
+                self.sign_outs.fetch_add(1, Ordering::SeqCst);
+                self.device.set(None);
+            }
+            Slot::Pairing => self.pairing.set(None),
+        }
+    }
+
+    /// Stores a device token unless a sign-out started after `started`; false when it did.
+    fn keep_device_token(&self, token: String, started: u64) -> bool {
+        let _g = self.signed_out.lock().unwrap_or_else(|p| p.into_inner());
+        if self.sign_outs.load(Ordering::SeqCst) != started {
+            return false;
+        }
+        self.device.set(Some(token));
+        true
+    }
+
+    /// A token that arrived after its slot was signed out still stands for a live session on the server: end it (best
+    /// effort; it runs out on its own otherwise). No cookies.
+    async fn end_late_session(&self, token: &str) {
+        let Ok(url) = target_url(&self.base, SIGN_OUT_PATH) else { return };
+        let _ = self.bare.delete(url).header("authorization", format!("Bearer {token}")).timeout(LATE_END_TIMEOUT).send().await;
+    }
+
     pub async fn send(&self, req: ApiRequest) -> Result<ApiResponse, String> {
         let url = resolve_target(&self.base, &req.url).map_err(|e| e.to_string())?;
         let method = check_method(&req.method).map_err(|e| e.to_string())?;
+        let path = url.path().to_string();
+        if refused_head(&method, &path) {
+            return Ok(ApiResponse { status: 405, headers: vec![("allow".into(), "GET".into())], body: String::new() });
+        }
+        let omit = req.credentials.as_deref() == Some("omit");
         let changes = !matches!(method, reqwest::Method::GET | reqwest::Method::HEAD);
         let body = match (changes, req.body.as_deref()) {
-            (true, Some(b)) => Some(B64.decode(b).map_err(|_| BridgeError::BadBody.to_string())?),
+            (true, Some(b)) => {
+                let raw = B64.decode(b).map_err(|_| BridgeError::BadBody.to_string())?;
+                Some(if names_kind(&method, &path) { desktop_kind(&raw) } else { raw })
+            }
             _ => None,
         };
         let mut headers = request_headers(&req.headers);
-        if changes && !headers.iter().any(|(k, _)| k == "x-xsrf-token") {
+        if changes && !omit && !headers.iter().any(|(k, _)| k == "x-xsrf-token") {
             let cookies = self.jar.cookies(&url).and_then(|h| h.to_str().ok().map(str::to_string));
             if let Some(t) = cookies.as_deref().and_then(xsrf_token) {
                 headers.push(("x-xsrf-token".into(), t));
             }
         }
-        let path = url.path().to_string();
-        let bearer = if wants_bearer(&req.headers) { self.tokens.get() } else { None };
-        if let Some(t) = bearer {
+        // the sign-out count before the token: a sign-out between the two then always counts as "after this started"
+        let started = self.sign_outs.load(Ordering::SeqCst);
+        let slot = page_bearer(&req.headers).map(|b| bearer_slot(&b, self.pairing.get().as_deref()));
+        let sent = slot.and_then(|s| self.store(s).get());
+        if let Some(t) = &sent {
             headers.push(("authorization".into(), format!("Bearer {t}")));
         }
-        let started = self.sign_outs.load(Ordering::SeqCst);
         // the page is done with this session whatever the server answers (the SPA forgets its copy on failure too)
-        if ends_session(&method, &path) {
-            let _g = self.signed_out.lock();
-            self.sign_outs.fetch_add(1, Ordering::SeqCst);
-            self.tokens.set(None);
+        if let (true, Some(s)) = (ends_session(&method, &path), slot) {
+            self.forget(s);
         }
-        let mut rb = self.client.request(method.clone(), url);
+        let client = if omit { &self.bare } else { &self.client };
+        let mut rb = client.request(method.clone(), url);
         for (k, v) in headers {
             rb = rb.header(k, v);
         }
@@ -334,17 +536,53 @@ impl Bridge {
         let status = res.status();
         let headers = response_headers(res.headers().iter().filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str(), v))));
         let mut bytes = res.bytes().await.map_err(|_| "network".to_string())?.to_vec();
-        if status.is_success() && carries_token(&method, &path) {
-            // the token stays here; the page gets a stand-in it can hand back as its "bearer"
-            let (page_body, token) = redact_token_answer(&bytes);
-            bytes = page_body;
-            // a sign-out that started after this call wins over the token it brings back
-            if let (Some(t), Ok(_g)) = (token, self.signed_out.lock()) {
-                if self.sign_outs.load(Ordering::SeqCst) == started {
-                    self.tokens.set(Some(t));
+        if status.is_success() {
+            if let Some(call) = token_call(&method, &path) {
+                let into = match call {
+                    TokenCall::SignIn => Slot::Device,
+                    TokenCall::Refresh => slot.unwrap_or(Slot::Device),
+                    TokenCall::PairPoll => Slot::Pairing,
+                };
+                // the token stays here; the page gets a stand-in it can hand back as its "bearer"
+                let (page_body, token) = redact_token_answer(&bytes, into);
+                bytes = page_body;
+                if let Some(t) = token {
+                    self.remember(&t, into);
+                    match into {
+                        Slot::Pairing => self.pairing.set(Some(t)),
+                        // a sign-out that started after this call wins over the token it brings back
+                        Slot::Device => {
+                            if !self.keep_device_token(t.clone(), started) {
+                                self.end_late_session(&t).await;
+                            }
+                        }
+                    }
+                }
+            }
+            if slot == Some(Slot::Pairing) {
+                if spends_token(&method, &path) {
+                    // traded for a cookie session: the pairing token is used up
+                    self.pairing.set(None);
+                } else if *method == reqwest::Method::POST && canonical_path(&path) == DEVICES_PATH {
+                    // this computer registered as a device on the pairing's sign-in: the pairing is complete and its
+                    // token is now the device's
+                    if let Some(t) = sent.clone().filter(|t| self.pairing.get().as_ref() == Some(t)) {
+                        self.pairing.set(None);
+                        if !self.keep_device_token(t.clone(), started) {
+                            self.end_late_session(&t).await;
+                        }
+                    }
+                }
+            }
+        } else if status == reqwest::StatusCode::UNAUTHORIZED {
+            // the token was refused: signed out elsewhere, unlinked or expired. Forget it (unless a newer one came meanwhile).
+            if let (Some(s), Some(t)) = (slot, &sent) {
+                if self.store(s).get().as_ref() == Some(t) {
+                    self.forget(s);
                 }
             }
         }
+        let (bytes, headers) = redact_values(&bytes, headers, &self.secrets());
         Ok(ApiResponse { status: status.as_u16(), headers, body: B64.encode(&bytes) })
     }
 }
@@ -370,7 +608,18 @@ mod tests {
             url: url.into(),
             headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             body: body.map(|b| B64.encode(b)),
+            credentials: None,
         }
+    }
+    fn omitting(mut r: ApiRequest) -> ApiRequest {
+        r.credentials = Some("omit".into());
+        r
+    }
+    fn text(r: &ApiResponse) -> String {
+        String::from_utf8_lossy(&B64.decode(&r.body).unwrap()).into_owned()
+    }
+    fn request_line(raw: &[u8]) -> String {
+        String::from_utf8_lossy(raw).lines().next().unwrap_or("").to_string()
     }
 
     /// One fake server answer per call: records each raw request, answers `status` with `body`.
@@ -608,7 +857,7 @@ mod tests {
     #[test]
     fn a_body_that_is_not_base64_is_refused() {
         let b = Bridge::new(parse_base("http://127.0.0.1:9").unwrap());
-        let r = run(b.send(ApiRequest { method: "POST".into(), url: "/api/x".into(), headers: vec![], body: Some("not base64!".into()) }));
+        let r = run(b.send(ApiRequest { method: "POST".into(), url: "/api/x".into(), headers: vec![], body: Some("not base64!".into()), credentials: None }));
         assert_eq!(r.unwrap_err(), BridgeError::BadBody.to_string());
     }
 
@@ -647,7 +896,7 @@ mod tests {
         for raw in seen.iter() {
             assert!(!String::from_utf8_lossy(raw).contains("page-supplied"), "the page's Authorization reached the server");
         }
-        assert_eq!(b.tokens.get(), None);
+        assert_eq!(b.device.get(), None);
     }
 
     #[test]
@@ -661,7 +910,7 @@ mod tests {
         ]);
         let b = Bridge::new(f.base.clone());
         let r = run(b.send(req("POST", "/api/auth/token/refresh", &[], Some(b"{}")))).unwrap();
-        assert_eq!(b.tokens.get().as_deref(), Some(jwt.as_str()));
+        assert_eq!(b.device.get().as_deref(), Some(jwt.as_str()));
         let body: serde_json::Value = serde_json::from_slice(&B64.decode(&r.body).unwrap()).unwrap();
         assert_eq!(body["token"], "eyJhbGciOiJIUzI1NiJ9.eyJzaWQiOiJzMSJ9.held-by-the-app");
         assert_eq!(body["expiresAt"], "2027-01-01T00:00:00Z");
@@ -683,7 +932,6 @@ mod tests {
             (M::POST, "/api/auth/token/"),
             (M::POST, "/api/auth/token;x=1"),
             (M::GET, "/api/pair/abc123"),
-            (M::HEAD, "/api/pair/abc123"),
             (M::GET, "/api/pair/%61bc"),
         ] {
             assert!(carries_token(&m, p), "{m} {p}");
@@ -701,6 +949,14 @@ mod tests {
         }
         assert!(ends_session(&M::DELETE, "/api/auth/%73ession/"));
         assert!(!ends_session(&M::GET, "/api/auth/session"));
+        assert!(ends_session(&M::POST, "/api/auth/logout"));
+        assert!(!ends_session(&M::POST, "/api/auth/session"));
+        assert_eq!(token_call(&M::POST, "/api/auth/token"), Some(TokenCall::SignIn));
+        assert_eq!(token_call(&M::POST, "/api/auth/token/refresh"), Some(TokenCall::Refresh));
+        assert_eq!(token_call(&M::GET, "/api/pair/x"), Some(TokenCall::PairPoll));
+        assert_eq!(bearer_slot("held-by-the-app-for-pairing", Some("opaque")), Slot::Pairing);
+        assert_eq!(bearer_slot("held-by-the-app", Some("opaque")), Slot::Device);
+        assert_eq!(bearer_slot("held-by-the-app-for-pairing", None), Slot::Device, "no pairing: the device token");
     }
 
     #[test]
@@ -709,7 +965,7 @@ mod tests {
         let b = Bridge::new(f.base.clone());
         let r = run(b.send(req("POST", "/api/auth/%74oken/refresh", &[("Authorization", "Bearer x")], Some(b"{}")))).unwrap();
         assert!(!String::from_utf8(B64.decode(&r.body).unwrap()).unwrap().contains("real-secret"));
-        assert_eq!(b.tokens.get().as_deref(), Some("real-secret"));
+        assert_eq!(b.device.get().as_deref(), Some("real-secret"));
     }
 
     #[test]
@@ -719,11 +975,195 @@ mod tests {
         let r = run(b.send(req("GET", "/api/pair/p1", &[("X-Pair-Secret", "s3")], None))).unwrap();
         assert_eq!(header_of(&f.seen.lock().unwrap()[0], "x-pair-secret").as_deref(), Some("s3"), "the poll needs its secret");
         let v: serde_json::Value = serde_json::from_slice(&B64.decode(&r.body).unwrap()).unwrap();
-        assert_eq!(v["token"], "held-by-the-app");
+        assert_eq!(v["token"], crate::tokens::HELD_PAIRING);
         assert_eq!(v["sealedRoot"], "r");
+        assert_eq!(b.device.get(), None, "a pairing token is not the device's");
         // the trade for a cookie session sends the stand-in as its bearer; the server gets the real one
-        run(b.send(req("POST", "/api/auth/token/session", &[("Authorization", "Bearer held-by-the-app")], None))).unwrap();
+        run(b.send(req("POST", "/api/auth/token/session", &[("Authorization", "Bearer held-by-the-app-for-pairing")], None))).unwrap();
         assert_eq!(header_of(&f.seen.lock().unwrap()[1], "authorization").as_deref(), Some("Bearer paired-secret"));
+        // traded: the token is spent, and it never became the device's
+        assert_eq!(b.pairing.get(), None);
+        assert_eq!(b.device.get(), None);
+    }
+
+    #[test]
+    fn head_on_the_pairing_poll_is_answered_405_without_the_network() {
+        // nothing listens on port 9: had it been sent, this would reject as "network"
+        let b = Bridge::new(parse_base("http://127.0.0.1:9").unwrap());
+        for p in ["/api/pair/p1", "/api/pair/%701/"] {
+            let r = run(b.send(req("HEAD", p, &[("X-Pair-Secret", "s")], None))).unwrap();
+            assert_eq!(r.status, 405, "{p}");
+            assert!(r.headers.contains(&("allow".into(), "GET".into())));
+        }
+        assert!(!carries_token(&reqwest::Method::HEAD, "/api/pair/p1"));
+        assert!(refused_head(&reqwest::Method::HEAD, "/api/pair/p1"));
+        assert!(!refused_head(&reqwest::Method::HEAD, "/api/devices"));
+    }
+
+    /// A store two bridges share: Quit, then start again on the same Credential Manager entry.
+    #[derive(Clone, Default)]
+    struct Shared(Arc<MemoryTokenStore>);
+    impl TokenStore for Shared {
+        fn get(&self) -> Option<String> {
+            self.0.get()
+        }
+        fn set(&self, token: Option<String>) {
+            self.0.set(token)
+        }
+    }
+
+    #[test]
+    fn the_device_token_works_after_a_restart() {
+        const JWT: &str = "eyJhbGciOiJIUzI1NiJ9.eyJzaWQiOiJkZXYifQ.c2lnbmF0dXJlLWRldmljZS0yYjE5";
+        let f = fake(vec![(200, format!(r#"{{"token":"{JWT}"}}"#).into_bytes()), (200, b"{}".to_vec())]);
+        let disk = Shared::default();
+        let first = Bridge::with_store(f.base.clone(), Box::new(disk.clone()));
+        let r = run(first.send(req("POST", "/api/auth/token", &[], Some(b"{}")))).unwrap();
+        let stand_in = serde_json::from_slice::<serde_json::Value>(&B64.decode(&r.body).unwrap()).unwrap()["token"].as_str().unwrap().to_string();
+        drop(first);
+        // a new run: the SPA still has its stand-in, the bridge loads the token again
+        let again = Bridge::with_store(f.base.clone(), Box::new(disk));
+        let bearer = format!("Bearer {stand_in}");
+        run(again.send(req("GET", "/api/auth/me", &[("Authorization", bearer.as_str())], None))).unwrap();
+        assert_eq!(header_of(&f.seen.lock().unwrap()[1], "authorization").as_deref(), Some(format!("Bearer {JWT}").as_str()));
+    }
+
+    #[test]
+    fn a_pairing_token_never_overwrites_the_sync_token() {
+        let f = fake(vec![
+            (200, br#"{"token":"device-secret-0a1b"}"#.to_vec()),
+            (200, br#"{"status":"done","sealedRoot":"r","token":"pairing-secret-9f8e"}"#.to_vec()),
+            (200, b"{}".to_vec()),
+            (204, vec![]),
+            (200, b"{}".to_vec()),
+        ]);
+        let b = Bridge::new(f.base.clone());
+        run(b.send(req("POST", "/api/auth/token", &[], Some(b"{}")))).unwrap();
+        run(b.send(req("GET", "/api/pair/p1", &[("X-Pair-Secret", "s")], None))).unwrap();
+        assert_eq!(b.device.get().as_deref(), Some("device-secret-0a1b"));
+        assert_eq!(b.pairing.get().as_deref(), Some("pairing-secret-9f8e"));
+        // sync with the device's stand-in: the device token
+        run(b.send(req("GET", "/api/sync/pull", &[("Authorization", "Bearer held-by-the-app")], None))).unwrap();
+        // the pairing page's endTokenSession: logout with the pairing stand-in, no cookies. Only the pairing slot ends.
+        run(b.send(omitting(req("POST", "/api/auth/logout", &[("Authorization", "Bearer held-by-the-app-for-pairing")], None)))).unwrap();
+        run(b.send(req("GET", "/api/sync/pull", &[("Authorization", "Bearer held-by-the-app")], None))).unwrap();
+        let seen = f.seen.lock().unwrap();
+        assert_eq!(header_of(&seen[2], "authorization").as_deref(), Some("Bearer device-secret-0a1b"));
+        assert_eq!(header_of(&seen[3], "authorization").as_deref(), Some("Bearer pairing-secret-9f8e"));
+        assert_eq!(header_of(&seen[4], "authorization").as_deref(), Some("Bearer device-secret-0a1b"));
+        assert_eq!(b.pairing.get(), None);
+        assert_eq!(b.device.get().as_deref(), Some("device-secret-0a1b"));
+    }
+
+    #[test]
+    fn a_completed_pairing_makes_its_token_the_devices() {
+        let f = fake(vec![
+            (200, br#"{"status":"done","sealedRoot":"r","token":"pairing-secret-77aa"}"#.to_vec()),
+            (201, br#"{"id":"d1","kind":"desktop"}"#.to_vec()),
+            (200, b"{}".to_vec()),
+        ]);
+        let b = Bridge::new(f.base.clone());
+        run(b.send(req("GET", "/api/pair/p1", &[("X-Pair-Secret", "s")], None))).unwrap();
+        assert_eq!(b.device.get(), None, "not before the pairing completes");
+        let reg = br#"{"name":"Edge on Windows","kind":"web","boxPub":"a","signPub":"b"}"#;
+        run(b.send(req("POST", "/api/devices", &[("Authorization", "Bearer held-by-the-app-for-pairing")], Some(reg)))).unwrap();
+        assert_eq!(b.device.get().as_deref(), Some("pairing-secret-77aa"));
+        assert_eq!(b.pairing.get(), None);
+        // from now on the page's old stand-in finds the device token
+        run(b.send(req("GET", "/api/sync/pull", &[("Authorization", "Bearer held-by-the-app-for-pairing")], None))).unwrap();
+        assert_eq!(header_of(&f.seen.lock().unwrap()[2], "authorization").as_deref(), Some("Bearer pairing-secret-77aa"));
+    }
+
+    #[test]
+    fn a_refused_token_is_forgotten() {
+        // unlinked (or signed out elsewhere): the server answers 401 to the device token, and its credential goes
+        let f = fake(vec![(401, b"{}".to_vec())]);
+        let disk = Shared::default();
+        disk.set(Some("unlinked-device-token".into()));
+        let b = Bridge::with_store(f.base.clone(), Box::new(disk.clone()));
+        run(b.send(req("GET", "/api/sync/pull", &[("Authorization", "Bearer held-by-the-app")], None))).unwrap();
+        assert_eq!(disk.get(), None);
+    }
+
+    #[test]
+    fn a_401_without_the_token_keeps_it() {
+        let f = fake(vec![(401, b"{}".to_vec())]);
+        let disk = Shared::default();
+        disk.set(Some("kept-device-token".into()));
+        let b = Bridge::with_store(f.base.clone(), Box::new(disk.clone()));
+        run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap();
+        assert_eq!(disk.get().as_deref(), Some("kept-device-token"));
+    }
+
+    #[test]
+    fn an_answer_that_echoes_a_token_is_redacted_by_value() {
+        // a fake /api/other that echoes the token in its body, on a success and on an error
+        const SIG: &str = "c2lnbmF0dXJlLWVjaG8tNDRkMQ";
+        let jwt = format!("eyJhbGciOiJIUzI1NiJ9.eyJzaWQiOiJlY2hvIn0.{SIG}");
+        let echo = format!(r#"{{"youSent":"Bearer {jwt}","sigOnly":"{SIG}"}}"#).into_bytes();
+        let f = fake(vec![(200, echo.clone()), (500, echo)]);
+        let disk = Shared::default();
+        disk.set(Some(jwt.clone()));
+        let b = Bridge::with_store(f.base.clone(), Box::new(disk));
+        for _ in 0..2 {
+            let r = run(b.send(req("GET", "/api/other", &[("Authorization", "Bearer x")], None))).unwrap();
+            let body = text(&r);
+            assert!(!body.contains(SIG), "{body}");
+            assert!(body.contains("eyJhbGciOiJIUzI1NiJ9.eyJzaWQiOiJlY2hvIn0.held-by-the-app"), "{body}");
+        }
+    }
+
+    #[test]
+    fn redaction_covers_headers_and_fails_closed() {
+        let secrets = vec![("tok.claims.c2lnbmF0dXJlLWhlYWRlcnM".to_string(), "tok.claims.held-by-the-app".to_string())];
+        let (body, headers) = redact_values(
+            b"plain",
+            vec![("location".into(), "/api/x?t=tok.claims.c2lnbmF0dXJlLWhlYWRlcnM".into()), ("content-type".into(), "text/plain".into())],
+            &secrets,
+        );
+        assert_eq!(body, b"plain");
+        assert_eq!(headers[0], ("location".to_string(), "/api/x?t=tok.claims.held-by-the-app".to_string()));
+        assert_eq!(headers[1].1, "text/plain");
+        // the signature alone is found too
+        let (body, _) = redact_values(b"sig=c2lnbmF0dXJlLWhlYWRlcnM;", vec![], &secrets);
+        assert_eq!(body, b"sig=held-by-the-app;");
+        // binary bodies are searched as bytes
+        let mut bin = vec![0xff, 0x00];
+        bin.extend_from_slice(b"tok.claims.c2lnbmF0dXJlLWhlYWRlcnM");
+        let (body, _) = redact_values(&bin, vec![], &secrets);
+        assert!(!contains_bytes(&body, b"c2lnbmF0dXJlLWhlYWRlcnM"));
+        assert_eq!(&body[..2], &[0xff, 0x00]);
+    }
+
+    #[test]
+    fn credentials_omit_sends_no_cookies() {
+        // every fake answer sets SESSION=s; an "omit" call must not send it (nor an XSRF header from the jar)
+        let f = fake(vec![(200, b"{}".to_vec()), (204, vec![]), (204, vec![])]);
+        let b = Bridge::new(f.base.clone());
+        run(b.send(req("GET", "/api/auth/csrf", &[], None))).unwrap();
+        run(b.send(omitting(req("POST", "/api/auth/logout", &[("Authorization", "Bearer x")], None)))).unwrap();
+        run(b.send(req("POST", "/api/auth/logout", &[], None))).unwrap();
+        let seen = f.seen.lock().unwrap();
+        assert_eq!(header_of(&seen[1], "cookie"), None, "omit sent the jar's cookies");
+        assert_eq!(header_of(&seen[2], "cookie").as_deref(), Some("SESSION=s"), "the jar works otherwise");
+    }
+
+    #[test]
+    fn this_computer_registers_as_a_desktop() {
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&desktop_kind(br#"{"name":"n","kind":"web"}"#)).unwrap()["kind"], "desktop");
+        assert_eq!(desktop_kind(br#"{"kind":"android"}"#), br#"{"kind":"android"}"#.to_vec());
+        assert_eq!(desktop_kind(b"not json"), b"not json".to_vec());
+        let f = fake(vec![(201, b"{}".to_vec()), (200, b"{}".to_vec()), (200, b"{}".to_vec())]);
+        let b = Bridge::new(f.base.clone());
+        run(b.send(req("POST", "/api/devices", &[("Content-Type", "application/json")], Some(br#"{"name":"n","kind":"web","boxPub":"a","signPub":"b"}"#)))).unwrap();
+        run(b.send(req("POST", "/api/pair", &[("Content-Type", "application/json")], Some(br#"{"newPub":"k","name":"n","kind":"web"}"#)))).unwrap();
+        run(b.send(req("POST", "/api/entities", &[("Content-Type", "application/json")], Some(br#"{"kind":"web"}"#)))).unwrap();
+        let seen = f.seen.lock().unwrap();
+        for raw in &seen[..2] {
+            let v: serde_json::Value = serde_json::from_slice(&body_of(raw)).unwrap();
+            assert_eq!(v["kind"], "desktop", "{}", request_line(raw));
+        }
+        assert_eq!(body_of(&seen[2]), br#"{"kind":"web"}"#.to_vec(), "other calls go as they came");
     }
 
     #[test]
@@ -732,15 +1172,15 @@ mod tests {
         store.set(Some("t".into()));
         let b = Bridge::with_store(parse_base("http://127.0.0.1:9").unwrap(), Box::new(store));
         assert_eq!(run(b.send(req("DELETE", "/api/auth/session", &[("Authorization", "Bearer x")], None))).unwrap_err(), "network");
-        assert_eq!(b.tokens.get(), None);
+        assert_eq!(b.device.get(), None);
     }
 
     #[test]
     fn a_token_that_is_not_a_jwt_is_replaced_whole() {
-        assert_eq!(page_token("opaque-secret"), "held-by-the-app");
-        assert_eq!(page_token("a.b.c"), "a.b.held-by-the-app");
-        assert_eq!(page_token("a.b"), "held-by-the-app");
-        let (body, token) = redact_token_answer(br#"{"token":"opaque-secret","x":1}"#);
+        assert_eq!(page_token("opaque-secret", Slot::Device), "held-by-the-app");
+        assert_eq!(page_token("a.b.c", Slot::Device), "a.b.held-by-the-app");
+        assert_eq!(page_token("a.b", Slot::Device), "held-by-the-app");
+        let (body, token) = redact_token_answer(br#"{"token":"opaque-secret","x":1}"#, Slot::Device);
         assert_eq!(token.as_deref(), Some("opaque-secret"));
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v, serde_json::json!({"token": "held-by-the-app", "x": 1}));
@@ -749,13 +1189,13 @@ mod tests {
     #[test]
     fn a_token_answer_that_cannot_be_read_reaches_the_page_empty() {
         // fails closed: never the raw bytes of a token call the bridge can't redact
-        assert_eq!(redact_token_answer(b"token=raw-secret"), (Vec::new(), None));
-        assert_eq!(redact_token_answer(br#"["raw-secret"]"#), (Vec::new(), None));
-        let (body, token) = redact_token_answer(br#"{"token":{"value":"raw-secret"}}"#);
+        assert_eq!(redact_token_answer(b"token=raw-secret", Slot::Device), (Vec::new(), None));
+        assert_eq!(redact_token_answer(br#"["raw-secret"]"#, Slot::Device), (Vec::new(), None));
+        let (body, token) = redact_token_answer(br#"{"token":{"value":"raw-secret"}}"#, Slot::Device);
         assert_eq!(token, None);
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap(), serde_json::json!({"token": null}));
         // a pairing poll that isn't done yet has no token and passes unchanged
-        assert_eq!(redact_token_answer(br#"{"status":"open"}"#), (br#"{"status":"open"}"#.to_vec(), None));
+        assert_eq!(redact_token_answer(br#"{"status":"open"}"#, Slot::Pairing), (br#"{"status":"open"}"#.to_vec(), None));
         let f = fake(vec![(200, b"token=raw-secret".to_vec())]);
         let b = Bridge::new(f.base.clone());
         let r = run(b.send(req("POST", "/api/auth/token", &[], Some(b"{}")))).unwrap();
@@ -772,29 +1212,36 @@ mod tests {
 
     #[test]
     fn a_sign_out_during_a_token_call_wins() {
-        // the refresh's answer is held back; sign-out starts meanwhile; the late token must not come back
-        let f = fake_slow(vec![(200, br#"{"token":"late-secret"}"#.to_vec()), (204, vec![])], Duration::from_millis(800));
+        // the refresh's answer is held back; sign-out starts meanwhile; the late token must not come back, and the
+        // session it stands for is ended too (the third call)
+        let f = fake_slow(vec![(200, br#"{"token":"late-secret-3c4d"}"#.to_vec()), (204, vec![]), (204, vec![])], Duration::from_millis(800));
         let b = Bridge::new(f.base.clone());
         std::thread::scope(|s| {
             let refresh = s.spawn(|| run(b.send(req("POST", "/api/auth/token/refresh", &[("Authorization", "Bearer x")], Some(b"{}")))));
             std::thread::sleep(Duration::from_millis(300));
             let out = s.spawn(|| run(b.send(req("DELETE", "/api/auth/session", &[("Authorization", "Bearer x")], None))));
-            refresh.join().unwrap().unwrap();
+            let r = refresh.join().unwrap().unwrap();
+            assert!(!text(&r).contains("late-secret-3c4d"));
             out.join().unwrap().unwrap();
         });
-        assert_eq!(b.tokens.get(), None);
+        assert_eq!(b.device.get(), None);
+        let seen = f.seen.lock().unwrap();
+        assert_eq!(seen.len(), 3, "the late session was ended");
+        assert!(request_line(&seen[2]).starts_with("DELETE /api/auth/session "), "{}", request_line(&seen[2]));
+        assert_eq!(header_of(&seen[2], "authorization").as_deref(), Some("Bearer late-secret-3c4d"));
+        assert_eq!(header_of(&seen[2], "cookie"), None);
     }
 
     #[test]
     fn a_failed_token_call_keeps_the_old_token() {
-        assert_eq!(redact_token_answer(br#"{"token":"a"}"#).1.as_deref(), Some("a"));
-        assert_eq!(redact_token_answer(br#"{"token":""}"#).1, None);
-        assert_eq!(redact_token_answer(b"\xff").1, None);
+        assert_eq!(redact_token_answer(br#"{"token":"a"}"#, Slot::Device).1.as_deref(), Some("a"));
+        assert_eq!(redact_token_answer(br#"{"token":""}"#, Slot::Device).1, None);
+        assert_eq!(redact_token_answer(b"\xff", Slot::Device).1, None);
         let f = fake(vec![(401, br#"{"token":"nope"}"#.to_vec())]);
         let store = MemoryTokenStore::default();
         store.set(Some("old".into()));
         let b = Bridge::with_store(f.base.clone(), Box::new(store));
         run(b.send(req("POST", "/api/auth/token", &[], Some(b"{}")))).unwrap();
-        assert_eq!(b.tokens.get().as_deref(), Some("old"));
+        assert_eq!(b.device.get().as_deref(), Some("old"));
     }
 }
