@@ -8,6 +8,9 @@ pub mod bridge;
 pub mod files;
 pub mod nav;
 pub mod tokens;
+pub mod tracker;
+#[cfg(windows)]
+pub mod tracker_win;
 pub mod tray;
 
 use std::time::Instant;
