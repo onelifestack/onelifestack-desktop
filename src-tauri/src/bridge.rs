@@ -136,15 +136,16 @@ fn page_bearer(h: &[(String, String)]) -> Option<String> {
     })
 }
 
-/// Which slot a page bearer asks for: the pairing slot only for exactly its stand-in; the stand-in of a pairing token
-/// that ended without becoming the device's (spent, signed out, refused) gets nothing, so the pairing page's clean-up
-/// can never end the sync session; anything else (the device's stand-in, one from before a restart, a made-up value)
-/// gets the device token, as in phase 1.
-pub fn bearer_slot(page: &str, pairing: Option<&str>, retired: &[String]) -> Option<Slot> {
-    match pairing {
-        Some(p) if page == page_token(p, Slot::Pairing) => Some(Slot::Pairing),
-        _ if retired.iter().any(|r| r == page) => None,
-        _ => Some(Slot::Device),
+/// Which slot a page bearer asks for: exactly the stand-in of the token a slot holds now (the device's also answers to
+/// the pairing stand-in it was promoted from). Anything else (a pairing that ended, a made-up value, a stand-in of a
+/// token that is gone) gets no token at all, so a stale stand-in can never act for, or sign out, the sync session.
+pub fn bearer_slot(page: &str, pairing: Option<&str>, device: &[String]) -> Option<Slot> {
+    if pairing == Some(page) {
+        Some(Slot::Pairing)
+    } else if device.iter().any(|d| d == page) {
+        Some(Slot::Device)
+    } else {
+        None
     }
 }
 
@@ -341,7 +342,7 @@ pub fn xsrf_token(cookie_header: &str) -> Option<String> {
 /// A successful answer to a token call: the body the page may see (with the stand-in for `slot`), and the token to
 /// keep. Fails closed: an answer that isn't a JSON object reaches the page empty; a `token` that isn't a non-empty
 /// string becomes null. An object without `token` (a pairing poll that isn't done yet) passes unchanged.
-pub fn redact_token_answer(body: &[u8], slot: Slot) -> (Vec<u8>, Option<String>) {
+pub fn redact_token_answer(body: &[u8], stand_in: impl FnOnce(&str) -> String) -> (Vec<u8>, Option<String>) {
     let mut v = match serde_json::from_slice::<serde_json::Value>(body) {
         Ok(v @ serde_json::Value::Object(_)) => v,
         _ => return (Vec::new(), None),
@@ -349,7 +350,7 @@ pub fn redact_token_answer(body: &[u8], slot: Slot) -> (Vec<u8>, Option<String>)
     let Some(t) = v.get("token") else { return (body.to_vec(), None) };
     let token = t.as_str().filter(|t| !t.is_empty()).map(str::to_string);
     v["token"] = match &token {
-        Some(t) => serde_json::Value::String(page_token(t, slot)),
+        Some(t) => serde_json::Value::String(stand_in(t)),
         None => serde_json::Value::Null,
     };
     (serde_json::to_vec(&v).unwrap_or_default(), token)
@@ -406,8 +407,8 @@ pub struct Bridge {
     device: Box<dyn TokenStore>,
     /// pairing's token, until the pairing completes
     pairing: MemoryTokenStore,
-    /// stand-ins of pairing tokens that ended without becoming the device's: they get no token at all
-    retired: Mutex<Vec<String>>,
+    /// numbers the stand-ins of pairing tokens that are not JWTs, so no two pairings share one
+    pairings: AtomicU64,
     /// bumped whenever the pairing slot ends; a refresh of the pairing token stores only if none happened since
     pairing_ends: AtomicU64,
     /// every token this run has held (with its stand-in), so no answer can carry one to the page
@@ -432,7 +433,7 @@ impl Bridge {
             bare: http_client(None),
             device,
             pairing: MemoryTokenStore::default(),
-            retired: Mutex::new(Vec::new()),
+            pairings: AtomicU64::new(0),
             pairing_ends: AtomicU64::new(0),
             seen: Mutex::new(seen),
             sign_outs: AtomicU64::new(0),
@@ -450,23 +451,35 @@ impl Bridge {
         }
     }
 
-    fn remember(&self, token: &str, slot: Slot) {
+    /// The page's stand-in for `token`: the one it was given before, else a new one. A pairing token that is not a JWT
+    /// gets a numbered one of its own (`held-by-the-app-for-pairing-<n>`); a JWT keeps its claims either way.
+    fn stand_in(&self, token: &str, slot: Slot) -> String {
         let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
-        if !seen.iter().any(|(t, _)| t == token) {
-            seen.push((token.to_string(), page_token(token, slot)));
+        if let Some((_, s)) = seen.iter().find(|(t, _)| t == token) {
+            return s.clone();
         }
+        let mut s = page_token(token, slot);
+        if s == crate::tokens::HELD_PAIRING {
+            s = format!("{s}-{}", self.pairings.fetch_add(1, Ordering::SeqCst) + 1);
+        }
+        seen.push((token.to_string(), s.clone()));
+        s
     }
 
     fn secrets(&self) -> Vec<(String, String)> {
-        let mut all = self.seen.lock().unwrap_or_else(|p| p.into_inner()).clone();
         for (slot, t) in [(Slot::Device, self.device.get()), (Slot::Pairing, self.pairing.get())] {
             if let Some(t) = t {
-                if !all.iter().any(|(s, _)| *s == t) {
-                    all.push((t.clone(), page_token(&t, slot)));
-                }
+                self.stand_in(&t, slot);
             }
         }
-        all
+        self.seen.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// The slot the page's bearer stands for (none when it stands for nothing held now).
+    fn slot_of(&self, page: &str) -> Option<Slot> {
+        let pairing = self.pairing.get().map(|t| self.stand_in(&t, Slot::Pairing));
+        let device: Vec<String> = self.device.get().map(|t| self.stand_in(&t, Slot::Device)).into_iter().collect();
+        bearer_slot(page, pairing.as_deref(), &device)
     }
 
     /// Forgets a slot. The device slot's credential is deleted, and a token call already on its way won't store its
@@ -492,11 +505,6 @@ impl Bridge {
         }
         self.pairing_ends.fetch_add(1, Ordering::SeqCst);
         self.pairing.set(None);
-        let stand_in = page_token(&t, Slot::Pairing);
-        let mut retired = self.retired.lock().unwrap_or_else(|p| p.into_inner());
-        if !retired.contains(&stand_in) {
-            retired.push(stand_in);
-        }
     }
 
     /// The server refused `token` (401): signed out elsewhere, unlinked or expired. Forget it if it is still the one
@@ -597,10 +605,7 @@ impl Bridge {
         // the sign-out count before the token: a sign-out between the two then always counts as "after this started"
         let started = self.sign_outs.load(Ordering::SeqCst);
         let pairing_started = self.pairing_ends.load(Ordering::SeqCst);
-        let slot = page_bearer(&req.headers).and_then(|b| {
-            let retired = self.retired.lock().unwrap_or_else(|p| p.into_inner()).clone();
-            bearer_slot(&b, self.pairing.get().as_deref(), &retired)
-        });
+        let slot = page_bearer(&req.headers).and_then(|b| self.slot_of(&b));
         let sent = slot.and_then(|s| self.store(s).get());
         if let Some(t) = &sent {
             headers.push(("authorization".into(), format!("Bearer {t}")));
@@ -650,10 +655,9 @@ impl Bridge {
                     TokenCall::PairPoll => Some(Slot::Pairing),
                 };
                 // the token stays here; the page gets a stand-in it can hand back as its "bearer"
-                let (page_body, token) = redact_token_answer(&bytes, into.unwrap_or(Slot::Device));
+                let (page_body, token) = redact_token_answer(&bytes, |t| self.stand_in(t, into.unwrap_or(Slot::Device)));
                 bytes = page_body;
                 if let Some(t) = token {
-                    self.remember(&t, into.unwrap_or(Slot::Device));
                     // a sign-out that started after this call wins over the token it brings back, and the session
                     // that token stands for is ended; so is a token that belongs to no slot (nobody would hold it)
                     let kept = match into {
@@ -710,6 +714,10 @@ mod tests {
 
     fn base() -> Url {
         parse_base(DEFAULT_API_BASE).unwrap()
+    }
+    /// the device's stand-in, for redact_token_answer
+    fn dev(t: &str) -> String {
+        page_token(t, Slot::Device)
     }
 
     fn req(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> ApiRequest {
@@ -988,19 +996,20 @@ mod tests {
         // 1. sign in: the page sends no bearer, none is added; the answer's token is kept natively
         let r = run(b.send(req("POST", &abs("/api/auth/token"), &[("Content-Type", "application/json")], Some(b"{}")))).unwrap();
         assert_eq!(r.status, 200);
-        // 2. a sync call with the page's own (stale or forged) bearer: the stored one goes instead
-        run(b.send(req("GET", &abs("/api/sync/pull?limit=500"), &[("Authorization", "Bearer page-supplied")], None))).unwrap();
-        // 3. a call without a bearer gets none
-        run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&B64.decode(&r.body).unwrap()).unwrap()["token"], HELD);
+        // 2. a sync call with the stand-in it was given: the stored token goes instead
+        run(b.send(req("GET", &abs("/api/sync/pull?limit=500"), &[("Authorization", "Bearer held-by-the-app")], None))).unwrap();
+        // 3. a made-up bearer (follow-up 3) gets nothing, and neither does a call without one
+        run(b.send(req("GET", "/api/auth/me", &[("Authorization", "Bearer page-supplied")], None))).unwrap();
         // 4. signing out clears the store
-        run(b.send(req("DELETE", &abs("/api/auth/session"), &[("Authorization", "Bearer page-supplied")], None))).unwrap();
-        // 5. after that, a bearer request carries nothing
-        run(b.send(req("GET", &abs("/api/version"), &[("Authorization", "Bearer page-supplied")], None))).unwrap();
+        run(b.send(req("DELETE", &abs("/api/auth/session"), &[("Authorization", "Bearer held-by-the-app")], None))).unwrap();
+        // 5. after that, the old stand-in carries nothing
+        run(b.send(req("GET", &abs("/api/version"), &[("Authorization", "Bearer held-by-the-app")], None))).unwrap();
 
         let seen = f.seen.lock().unwrap();
         assert_eq!(header_of(&seen[0], "authorization"), None);
         assert_eq!(header_of(&seen[1], "authorization").as_deref(), Some(format!("Bearer {PLANTED}").as_str()));
-        assert_eq!(header_of(&seen[2], "authorization"), None);
+        assert_eq!(header_of(&seen[2], "authorization"), None, "a made-up bearer got the token");
         assert_eq!(header_of(&seen[3], "authorization").as_deref(), Some(format!("Bearer {PLANTED}").as_str()));
         assert_eq!(header_of(&seen[4], "authorization"), None);
         for raw in seen.iter() {
@@ -1064,11 +1073,40 @@ mod tests {
         assert_eq!(token_call(&M::POST, "/api/auth/token"), Some(TokenCall::SignIn));
         assert_eq!(token_call(&M::POST, "/api/auth/token/refresh"), Some(TokenCall::Refresh));
         assert_eq!(token_call(&M::GET, "/api/pair/x"), Some(TokenCall::PairPoll));
-        assert_eq!(bearer_slot("held-by-the-app-for-pairing", Some("opaque"), &[]), Some(Slot::Pairing));
-        assert_eq!(bearer_slot("held-by-the-app", Some("opaque"), &[]), Some(Slot::Device));
-        assert_eq!(bearer_slot("anything", None, &[]), Some(Slot::Device), "no pairing: the device token");
-        let retired = vec!["a.b.held-by-the-app".to_string()];
-        assert_eq!(bearer_slot("a.b.held-by-the-app", None, &retired), None, "an ended pairing's stand-in gets nothing");
+        let device = vec!["held-by-the-app".to_string()];
+        assert_eq!(bearer_slot("held-by-the-app-for-pairing-2", Some("held-by-the-app-for-pairing-2"), &device), Some(Slot::Pairing));
+        assert_eq!(bearer_slot("held-by-the-app-for-pairing-1", Some("held-by-the-app-for-pairing-2"), &device), None, "an older pairing's stand-in");
+        assert_eq!(bearer_slot("held-by-the-app", Some("held-by-the-app-for-pairing-2"), &device), Some(Slot::Device));
+        assert_eq!(bearer_slot("anything", None, &device), None, "follow-up 3: an unknown stand-in gets no token");
+        assert_eq!(bearer_slot("held-by-the-app", None, &[]), None, "nothing held: nothing sent");
+    }
+
+    #[test]
+    fn each_pairing_has_its_own_stand_in_and_an_old_one_gets_nothing() {
+        // follow-up 3: a second pairing poll replaced the first's token; the first's stand-in (a stale page's clean-up)
+        // must get neither the new pairing token nor the sync token
+        let f = fake(vec![
+            (200, br#"{"token":"device-secret-3a3a"}"#.to_vec()),
+            (200, br#"{"status":"done","sealedRoot":"r","token":"pairing-one-3b3b"}"#.to_vec()),
+            (200, br#"{"status":"done","sealedRoot":"r","token":"pairing-two-3c3c"}"#.to_vec()),
+            (204, vec![]),
+            (200, b"{}".to_vec()),
+        ]);
+        let b = Bridge::new(f.base.clone());
+        run(b.send(req("POST", "/api/auth/token", &[], Some(b"{}")))).unwrap();
+        let first = text(&run(b.send(req("GET", "/api/pair/p1", &[("X-Pair-Secret", "s")], None))).unwrap());
+        let second = text(&run(b.send(req("GET", "/api/pair/p2", &[("X-Pair-Secret", "s")], None))).unwrap());
+        let one = serde_json::from_str::<serde_json::Value>(&first).unwrap()["token"].as_str().unwrap().to_string();
+        let two = serde_json::from_str::<serde_json::Value>(&second).unwrap()["token"].as_str().unwrap().to_string();
+        assert_ne!(one, two, "two pairings share a stand-in");
+        let old = format!("Bearer {one}");
+        run(b.send(omitting(req("POST", "/api/auth/logout", &[("Authorization", old.as_str())], None)))).unwrap();
+        let now = format!("Bearer {two}");
+        run(b.send(req("GET", "/api/x", &[("Authorization", now.as_str())], None))).unwrap();
+        let seen = f.seen.lock().unwrap();
+        assert_eq!(header_of(&seen[3], "authorization"), None, "the old pairing's stand-in got a token");
+        assert_eq!(header_of(&seen[4], "authorization").as_deref(), Some("Bearer pairing-two-3c3c"));
+        assert_eq!(b.device.get().as_deref(), Some("device-secret-3a3a"), "the stale clean-up signed sync out");
     }
 
     #[test]
@@ -1090,11 +1128,11 @@ mod tests {
         let r = run(b.send(req("GET", "/api/pair/p1", &[("X-Pair-Secret", "s3")], None))).unwrap();
         assert_eq!(header_of(&f.seen.lock().unwrap()[0], "x-pair-secret").as_deref(), Some("s3"), "the poll needs its secret");
         let v: serde_json::Value = serde_json::from_slice(&B64.decode(&r.body).unwrap()).unwrap();
-        assert_eq!(v["token"], crate::tokens::HELD_PAIRING);
+        assert_eq!(v["token"], "held-by-the-app-for-pairing-1");
         assert_eq!(v["sealedRoot"], "r");
         assert_eq!(b.device.get(), None, "a pairing token is not the device's");
         // the trade for a cookie session sends the stand-in as its bearer; the server gets the real one
-        run(b.send(req("POST", "/api/auth/token/session", &[("Authorization", "Bearer held-by-the-app-for-pairing")], None))).unwrap();
+        run(b.send(req("POST", "/api/auth/token/session", &[("Authorization", "Bearer held-by-the-app-for-pairing-1")], None))).unwrap();
         assert_eq!(header_of(&f.seen.lock().unwrap()[1], "authorization").as_deref(), Some("Bearer paired-secret"));
         // traded: the token is spent, and it never became the device's
         assert_eq!(b.pairing.get(), None);
@@ -1160,7 +1198,7 @@ mod tests {
         // sync with the device's stand-in: the device token
         run(b.send(req("GET", "/api/sync/pull", &[("Authorization", "Bearer held-by-the-app")], None))).unwrap();
         // the pairing page's endTokenSession: logout with the pairing stand-in, no cookies. Only the pairing slot ends.
-        run(b.send(omitting(req("POST", "/api/auth/logout", &[("Authorization", "Bearer held-by-the-app-for-pairing")], None)))).unwrap();
+        run(b.send(omitting(req("POST", "/api/auth/logout", &[("Authorization", "Bearer held-by-the-app-for-pairing-1")], None)))).unwrap();
         run(b.send(req("GET", "/api/sync/pull", &[("Authorization", "Bearer held-by-the-app")], None))).unwrap();
         let seen = f.seen.lock().unwrap();
         assert_eq!(header_of(&seen[2], "authorization").as_deref(), Some("Bearer device-secret-0a1b"));
@@ -1181,11 +1219,11 @@ mod tests {
         run(b.send(req("GET", "/api/pair/p1", &[("X-Pair-Secret", "s")], None))).unwrap();
         assert_eq!(b.device.get(), None, "not before the pairing completes");
         let reg = br#"{"name":"Edge on Windows","kind":"web","boxPub":"a","signPub":"b"}"#;
-        run(b.send(req("POST", "/api/devices", &[("Authorization", "Bearer held-by-the-app-for-pairing")], Some(reg)))).unwrap();
+        run(b.send(req("POST", "/api/devices", &[("Authorization", "Bearer held-by-the-app-for-pairing-1")], Some(reg)))).unwrap();
         assert_eq!(b.device.get().as_deref(), Some("pairing-secret-77aa"));
         assert_eq!(b.pairing.get(), None);
         // from now on the page's old stand-in finds the device token
-        run(b.send(req("GET", "/api/sync/pull", &[("Authorization", "Bearer held-by-the-app-for-pairing")], None))).unwrap();
+        run(b.send(req("GET", "/api/sync/pull", &[("Authorization", "Bearer held-by-the-app-for-pairing-1")], None))).unwrap();
         assert_eq!(header_of(&f.seen.lock().unwrap()[2], "authorization").as_deref(), Some("Bearer pairing-secret-77aa"));
     }
 
@@ -1225,7 +1263,7 @@ mod tests {
         let b = Bridge::new(f.base.clone());
         run(b.send(req("POST", "/api/auth/token", &[], Some(b"{}")))).unwrap();
         run(b.send(req("GET", "/api/pair/p1", &[("X-Pair-Secret", "s")], None))).unwrap();
-        run(b.send(req("POST", "/api/devices", &[("Authorization", "Bearer held-by-the-app-for-pairing")], Some(br#"{"kind":"web"}"#)))).unwrap();
+        run(b.send(req("POST", "/api/devices", &[("Authorization", "Bearer held-by-the-app-for-pairing-1")], Some(br#"{"kind":"web"}"#)))).unwrap();
         assert_eq!(b.device.get().as_deref(), Some("device-secret-3c4d"));
         assert_eq!(b.pairing.get().as_deref(), Some("pairing-secret-5e6f"));
     }
@@ -1302,8 +1340,9 @@ mod tests {
         let disk = Shared::default();
         disk.set(Some(jwt.clone()));
         let b = Bridge::with_store(f.base.clone(), Box::new(disk));
+        let bearer = format!("Bearer {}", page_token(&jwt, Slot::Device));
         for _ in 0..2 {
-            let r = run(b.send(req("GET", "/api/other", &[("Authorization", "Bearer x")], None))).unwrap();
+            let r = run(b.send(req("GET", "/api/other", &[("Authorization", bearer.as_str())], None))).unwrap();
             let body = text(&r);
             assert!(!body.contains(SIG), "{body}");
             assert!(body.contains("eyJhbGciOiJIUzI1NiJ9.eyJzaWQiOiJlY2hvIn0.held-by-the-app"), "{body}");
@@ -1368,7 +1407,7 @@ mod tests {
         let store = MemoryTokenStore::default();
         store.set(Some("t".into()));
         let b = Bridge::with_store(parse_base("http://127.0.0.1:9").unwrap(), Box::new(store));
-        assert_eq!(run(b.send(req("DELETE", "/api/auth/session", &[("Authorization", "Bearer x")], None))).unwrap_err(), "network");
+        assert_eq!(run(b.send(req("DELETE", "/api/auth/session", &[("Authorization", "Bearer held-by-the-app")], None))).unwrap_err(), "network");
         assert_eq!(b.device.get(), None);
     }
 
@@ -1377,7 +1416,7 @@ mod tests {
         assert_eq!(page_token("opaque-secret", Slot::Device), "held-by-the-app");
         assert_eq!(page_token("a.b.c", Slot::Device), "a.b.held-by-the-app");
         assert_eq!(page_token("a.b", Slot::Device), "held-by-the-app");
-        let (body, token) = redact_token_answer(br#"{"token":"opaque-secret","x":1}"#, Slot::Device);
+        let (body, token) = redact_token_answer(br#"{"token":"opaque-secret","x":1}"#, dev);
         assert_eq!(token.as_deref(), Some("opaque-secret"));
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v, serde_json::json!({"token": "held-by-the-app", "x": 1}));
@@ -1386,13 +1425,13 @@ mod tests {
     #[test]
     fn a_token_answer_that_cannot_be_read_reaches_the_page_empty() {
         // fails closed: never the raw bytes of a token call the bridge can't redact
-        assert_eq!(redact_token_answer(b"token=raw-secret", Slot::Device), (Vec::new(), None));
-        assert_eq!(redact_token_answer(br#"["raw-secret"]"#, Slot::Device), (Vec::new(), None));
-        let (body, token) = redact_token_answer(br#"{"token":{"value":"raw-secret"}}"#, Slot::Device);
+        assert_eq!(redact_token_answer(b"token=raw-secret", dev), (Vec::new(), None));
+        assert_eq!(redact_token_answer(br#"["raw-secret"]"#, dev), (Vec::new(), None));
+        let (body, token) = redact_token_answer(br#"{"token":{"value":"raw-secret"}}"#, dev);
         assert_eq!(token, None);
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap(), serde_json::json!({"token": null}));
         // a pairing poll that isn't done yet has no token and passes unchanged
-        assert_eq!(redact_token_answer(br#"{"status":"open"}"#, Slot::Pairing), (br#"{"status":"open"}"#.to_vec(), None));
+        assert_eq!(redact_token_answer(br#"{"status":"open"}"#, dev), (br#"{"status":"open"}"#.to_vec(), None));
         let f = fake(vec![(200, b"token=raw-secret".to_vec())]);
         let b = Bridge::new(f.base.clone());
         let r = run(b.send(req("POST", "/api/auth/token", &[], Some(b"{}")))).unwrap();
@@ -1473,9 +1512,9 @@ mod tests {
 
     #[test]
     fn a_failed_token_call_keeps_the_old_token() {
-        assert_eq!(redact_token_answer(br#"{"token":"a"}"#, Slot::Device).1.as_deref(), Some("a"));
-        assert_eq!(redact_token_answer(br#"{"token":""}"#, Slot::Device).1, None);
-        assert_eq!(redact_token_answer(b"\xff", Slot::Device).1, None);
+        assert_eq!(redact_token_answer(br#"{"token":"a"}"#, dev).1.as_deref(), Some("a"));
+        assert_eq!(redact_token_answer(br#"{"token":""}"#, dev).1, None);
+        assert_eq!(redact_token_answer(b"\xff", dev).1, None);
         let f = fake(vec![(401, br#"{"token":"nope"}"#.to_vec())]);
         let store = MemoryTokenStore::default();
         store.set(Some("old".into()));
