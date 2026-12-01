@@ -53,13 +53,14 @@ pub fn show_state(app: &AppHandle, today: &str, paused: bool) {
 fn pause_or_resume(app: &AppHandle) {
     let (now, offset) = crate::tracking::now_and_offset();
     let state = app.state::<crate::tracking::Tracking>();
+    // kept across a restart (PR #8 follow-up 12)
+    if state.lock().is_paused(now) {
+        state.resume();
+    } else {
+        state.pause_until(now, now + PAUSE_MS, offset);
+    }
     let (label, paused) = {
-        let mut t = state.lock();
-        if t.is_paused(now) {
-            t.resume();
-        } else {
-            t.pause(now, now + PAUSE_MS, offset);
-        }
+        let t = state.lock();
         (crate::tracker::today_label(t.today_ms(now, offset)), t.is_paused(now))
     };
     show_state(app, &label, paused);

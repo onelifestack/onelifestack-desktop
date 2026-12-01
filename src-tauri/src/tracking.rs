@@ -67,19 +67,52 @@ impl IgnoredApps {
     }
 }
 
+/// The Credential Manager target of a pause's end (epoch ms), so a pause survives a restart.
+pub fn paused_target() -> String {
+    format!("{TARGET_PREFIX}settings/paused-until")
+}
+
 pub struct Tracking {
     pub tracker: Mutex<Tracker>,
     pub ignored: IgnoredApps,
+    /// the other settings (Credential Manager in the app): the pause's end
+    settings: Box<dyn Vault>,
 }
 
 impl Tracking {
-    /// Loads the ignore list into a new tracker.
-    pub fn start(ignored: IgnoredApps, now: i64, offset: i64) -> Self {
+    /// Loads the ignore list and a pause still running into a new tracker.
+    pub fn start(ignored: IgnoredApps, settings: Box<dyn Vault>, now: i64, offset: i64) -> Self {
         let mut t = Tracker::new();
         // batch ids from the clock: an ack the page kept from an earlier run never matches one of this run
         t.outbox = crate::tracker::Outbox::starting_at(now);
         t.set_ignored(&ignored.load(), now, offset);
-        Self { tracker: Mutex::new(t), ignored }
+        match settings.read(&paused_target()) {
+            Ok(Some(s)) => match s.parse::<i64>() {
+                Ok(until) if until > now => t.pause(now, until, offset),
+                // over while the app was closed (or unreadable): gone
+                _ => {
+                    let _ = settings.delete(&paused_target());
+                }
+            },
+            Ok(None) => {}
+            Err(e) => eprintln!("settings: reading {}: {e}", paused_target()),
+        }
+        Self { tracker: Mutex::new(t), ignored, settings }
+    }
+
+    /// Pause until `until` (the session in front ends now), kept across a restart.
+    pub fn pause_until(&self, now: i64, until: i64, offset: impl crate::tracker::Offset) {
+        self.lock().pause(now, until, offset);
+        if let Err(e) = self.settings.write(&paused_target(), &until.to_string()) {
+            eprintln!("settings: keeping the pause: {e}; it ends at a restart");
+        }
+    }
+
+    pub fn resume(&self) {
+        self.lock().resume();
+        if let Err(e) = self.settings.delete(&paused_target()) {
+            eprintln!("settings: forgetting the pause: {e}");
+        }
     }
     pub fn lock(&self) -> std::sync::MutexGuard<'_, Tracker> {
         self.tracker.lock().unwrap_or_else(|p| p.into_inner())
@@ -319,12 +352,35 @@ mod tests {
         assert_eq!(list.save(&[" Steam.exe ".into(), "steam.exe".into(), "".into(), "zoom.exe".into()]).unwrap(), vec!["steam.exe", "zoom.exe"]);
         assert_eq!(v.0.lock().unwrap().get("com.onelifestack.desktop/settings/ignored-apps").map(String::as_str), Some(r#"["steam.exe","zoom.exe"]"#));
         // a restart: the tracker starts with it
-        let t = Tracking::start(IgnoredApps::new(Box::new(v.clone()), ignored_target()), 0, 0);
+        let t = Tracking::start(IgnoredApps::new(Box::new(v.clone()), ignored_target()), Box::new(FakeVault::default()), 0, 0);
         assert_eq!(t.lock().ignored(), vec!["steam.exe", "zoom.exe"]);
         assert_eq!(t.view(0).notice, NOTICE);
         // emptied: the credential goes
         list.save(&[]).unwrap();
         assert!(v.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_pause_survives_a_restart_and_a_resume_clears_it() {
+        // PR #8 follow-up 12: the pause's end is kept with the settings (Credential Manager)
+        let v = FakeVault::default();
+        let start = |now| Tracking::start(IgnoredApps::new(Box::new(v.clone()), ignored_target()), Box::new(v.clone()), now, 0);
+        let t = start(1_000);
+        t.pause_until(1_000, 3_601_000, 0);
+        assert!(t.lock().is_paused(2_000));
+        assert_eq!(v.0.lock().unwrap().get("com.onelifestack.desktop/settings/paused-until").map(String::as_str), Some("3601000"));
+        drop(t);
+        // a restart within the hour: still paused, until the same time
+        let t = start(5_000);
+        assert!(t.lock().is_paused(5_000));
+        assert_eq!(t.lock().paused_until(), Some(3_601_000));
+        // resumed: nothing kept; a restart isn't paused
+        t.resume();
+        assert!(v.0.lock().unwrap().is_empty());
+        assert!(!start(6_000).lock().is_paused(6_000));
+        // a pause that ended while the app was closed is dropped at start
+        start(7_000).pause_until(7_000, 8_000, 0);
+        assert!(!start(9_000).lock().is_paused(9_000));
     }
 
     #[test]

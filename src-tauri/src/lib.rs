@@ -109,7 +109,7 @@ pub fn run() {
             app.manage(files::OpenFiles::start(&local));
             // the tracker, with the apps to ignore from Credential Manager
             let (now, offset) = tracking::now_and_offset();
-            app.manage(tracking::Tracking::start(tracking::IgnoredApps::new(settings_vault(), tracking::ignored_target()), now, offset));
+            app.manage(tracking::Tracking::start(tracking::IgnoredApps::new(settings_vault(), tracking::ignored_target()), settings_vault(), now, offset));
             // the window is declared in tauri.conf.json with "create": false, so the bridge runs before the SPA
             let conf = app.config().app.windows.iter().find(|w| w.label == "main").expect("main window in tauri.conf.json").clone();
             let script = bridge::bridge_script(app.state::<bridge::Bridge>().base());
