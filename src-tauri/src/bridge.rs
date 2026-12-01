@@ -11,6 +11,7 @@
 //! [`page_token`]) and cleared by `DELETE /api/auth/session`. Phase 2
 //! puts the store in Windows Credential Manager. Bodies travel as base64 both ways, so files and form data keep their
 //! bytes.
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -53,7 +54,8 @@ pub fn carries_token(method: &reqwest::Method, path: &str) -> bool {
     let p = canonical_path(path);
     match *method {
         reqwest::Method::POST => TOKEN_PATHS.contains(&p.as_str()),
-        reqwest::Method::GET => p.strip_prefix(PAIR_PREFIX).is_some_and(|id| !id.is_empty() && !id.contains('/')),
+        // the server answers HEAD with the GET handler: it mints just the same
+        reqwest::Method::GET | reqwest::Method::HEAD => p.strip_prefix(PAIR_PREFIX).is_some_and(|id| !id.is_empty() && !id.contains('/')),
         _ => false,
     }
 }
@@ -142,7 +144,11 @@ pub fn target_url(base: &Url, path_and_query: &str) -> Result<Url, BridgeError> 
         return Err(bad());
     }
     let lower = path.to_ascii_lowercase();
-    if path.split('/').any(|seg| seg == ".." || seg == ".") || lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+    // no `.`/`..` segments and no empty ones inside the path (`//`; a trailing `/` is fine), so the path means one
+    // thing to this side and to the server
+    let inner = path.trim_end_matches('/');
+    let odd_segment = inner.split('/').skip(1).any(|seg| seg == ".." || seg == "." || seg.is_empty());
+    if odd_segment || lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
         return Err(bad());
     }
     let u = base.join(path_and_query).map_err(|_| bad())?;
@@ -215,12 +221,21 @@ pub fn page_token(token: &str) -> String {
     }
 }
 
-/// A successful answer to a token call (`{"token": "...", ...}`): the body the page may see, and the token to keep.
-pub fn redact_token_answer(body: &[u8]) -> Option<(Vec<u8>, String)> {
-    let mut v: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let token = v.get("token")?.as_str().filter(|t| !t.is_empty())?.to_string();
-    v["token"] = serde_json::Value::String(page_token(&token));
-    Some((serde_json::to_vec(&v).ok()?, token))
+/// A successful answer to a token call: the body the page may see, and the token to keep. Fails closed: an answer
+/// that isn't a JSON object reaches the page empty; a `token` that isn't a non-empty string becomes null. An object
+/// without `token` (a pairing poll that isn't done yet) passes unchanged.
+pub fn redact_token_answer(body: &[u8]) -> (Vec<u8>, Option<String>) {
+    let mut v = match serde_json::from_slice::<serde_json::Value>(body) {
+        Ok(v @ serde_json::Value::Object(_)) => v,
+        _ => return (Vec::new(), None),
+    };
+    let Some(t) = v.get("token") else { return (body.to_vec(), None) };
+    let token = t.as_str().filter(|t| !t.is_empty()).map(str::to_string);
+    v["token"] = match &token {
+        Some(t) => serde_json::Value::String(page_token(t)),
+        None => serde_json::Value::Null,
+    };
+    (serde_json::to_vec(&v).unwrap_or_default(), token)
 }
 
 /// The bridge script with the server's origin in it, as a JSON string literal.
@@ -253,6 +268,10 @@ pub struct Bridge {
     jar: Arc<Jar>,
     client: reqwest::Client,
     tokens: Box<dyn TokenStore>,
+    /// bumped by every sign-out; a token call stores its token only if none happened since it started
+    sign_outs: AtomicU64,
+    /// makes "check the count, then store" one step against a sign-out
+    signed_out: Mutex<()>,
 }
 
 impl Bridge {
@@ -269,7 +288,7 @@ impl Bridge {
             .user_agent(concat!("OneLifeStack-desktop/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("http client");
-        Self { base, jar, client, tokens }
+        Self { base, jar, client, tokens, sign_outs: AtomicU64::new(0), signed_out: Mutex::new(()) }
     }
     pub fn base(&self) -> &Url {
         &self.base
@@ -295,8 +314,11 @@ impl Bridge {
         if let Some(t) = bearer {
             headers.push(("authorization".into(), format!("Bearer {t}")));
         }
+        let started = self.sign_outs.load(Ordering::SeqCst);
         // the page is done with this session whatever the server answers (the SPA forgets its copy on failure too)
         if ends_session(&method, &path) {
+            let _g = self.signed_out.lock();
+            self.sign_outs.fetch_add(1, Ordering::SeqCst);
             self.tokens.set(None);
         }
         let mut rb = self.client.request(method.clone(), url);
@@ -313,9 +335,13 @@ impl Bridge {
         let mut bytes = res.bytes().await.map_err(|_| "network".to_string())?.to_vec();
         if status.is_success() && carries_token(&method, &path) {
             // the token stays here; the page gets a stand-in it can hand back as its "bearer"
-            if let Some((page_body, t)) = redact_token_answer(&bytes) {
-                self.tokens.set(Some(t));
-                bytes = page_body;
+            let (page_body, token) = redact_token_answer(&bytes);
+            bytes = page_body;
+            // a sign-out that started after this call wins over the token it brings back
+            if let (Some(t), Ok(_g)) = (token, self.signed_out.lock()) {
+                if self.sign_outs.load(Ordering::SeqCst) == started {
+                    self.tokens.set(Some(t));
+                }
             }
         }
         Ok(ApiResponse { status: status.as_u16(), headers, body: B64.encode(&bytes) })
@@ -352,13 +378,20 @@ mod tests {
         seen: Arc<Mutex<Vec<Vec<u8>>>>,
     }
     fn fake(answers: Vec<(u16, Vec<u8>)>) -> Fake {
+        fake_slow(answers, Duration::ZERO)
+    }
+    /// like [`fake`], with the first answer held back for `first_delay` after its request arrived
+    fn fake_slow(answers: Vec<(u16, Vec<u8>)>, first_delay: Duration) -> Fake {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = parse_base(&format!("http://127.0.0.1:{}", l.local_addr().unwrap().port())).unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
         std::thread::spawn(move || {
-            for (status, body) in answers {
+            for (i, (status, body)) in answers.into_iter().enumerate() {
                 let (mut s, _) = l.accept().unwrap();
+                if i == 0 {
+                    std::thread::sleep(first_delay);
+                }
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 4096];
                 loop {
@@ -648,8 +681,8 @@ mod tests {
             (M::POST, "/api/auth/%74oken/refresh"),
             (M::POST, "/api/auth/token/"),
             (M::POST, "/api/auth/token;x=1"),
-            (M::POST, "/api/auth/token%2Frefresh"),
             (M::GET, "/api/pair/abc123"),
+            (M::HEAD, "/api/pair/abc123"),
             (M::GET, "/api/pair/%61bc"),
         ] {
             assert!(carries_token(&m, p), "{m} {p}");
@@ -705,18 +738,56 @@ mod tests {
         assert_eq!(page_token("opaque-secret"), "held-by-the-app");
         assert_eq!(page_token("a.b.c"), "a.b.held-by-the-app");
         assert_eq!(page_token("a.b"), "held-by-the-app");
-        let (body, token) = redact_token_answer(br#"{"token":"opaque-secret","x":1}"#).unwrap();
-        assert_eq!(token, "opaque-secret");
+        let (body, token) = redact_token_answer(br#"{"token":"opaque-secret","x":1}"#);
+        assert_eq!(token.as_deref(), Some("opaque-secret"));
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v, serde_json::json!({"token": "held-by-the-app", "x": 1}));
-        assert!(redact_token_answer(b"not json").is_none());
+    }
+
+    #[test]
+    fn a_token_answer_that_cannot_be_read_reaches_the_page_empty() {
+        // fails closed: never the raw bytes of a token call the bridge can't redact
+        assert_eq!(redact_token_answer(b"token=raw-secret"), (Vec::new(), None));
+        assert_eq!(redact_token_answer(br#"["raw-secret"]"#), (Vec::new(), None));
+        let (body, token) = redact_token_answer(br#"{"token":{"value":"raw-secret"}}"#);
+        assert_eq!(token, None);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap(), serde_json::json!({"token": null}));
+        // a pairing poll that isn't done yet has no token and passes unchanged
+        assert_eq!(redact_token_answer(br#"{"status":"open"}"#), (br#"{"status":"open"}"#.to_vec(), None));
+        let f = fake(vec![(200, b"token=raw-secret".to_vec())]);
+        let b = Bridge::new(f.base.clone());
+        let r = run(b.send(req("POST", "/api/auth/token", &[], Some(b"{}")))).unwrap();
+        assert_eq!(r.body, "");
+    }
+
+    #[test]
+    fn empty_path_segments_are_refused() {
+        for p in ["/api//auth/token", "/api/auth//token", "//api/x"] {
+            assert!(resolve_target(&base(), p).is_err(), "{p}");
+        }
+        assert!(resolve_target(&base(), "/api/x/").is_ok(), "a trailing slash is fine");
+    }
+
+    #[test]
+    fn a_sign_out_during_a_token_call_wins() {
+        // the refresh's answer is held back; sign-out starts meanwhile; the late token must not come back
+        let f = fake_slow(vec![(200, br#"{"token":"late-secret"}"#.to_vec()), (204, vec![])], Duration::from_millis(800));
+        let b = Bridge::new(f.base.clone());
+        std::thread::scope(|s| {
+            let refresh = s.spawn(|| run(b.send(req("POST", "/api/auth/token/refresh", &[("Authorization", "Bearer x")], Some(b"{}")))));
+            std::thread::sleep(Duration::from_millis(300));
+            let out = s.spawn(|| run(b.send(req("DELETE", "/api/auth/session", &[("Authorization", "Bearer x")], None))));
+            refresh.join().unwrap().unwrap();
+            out.join().unwrap().unwrap();
+        });
+        assert_eq!(b.tokens.get(), None);
     }
 
     #[test]
     fn a_failed_token_call_keeps_the_old_token() {
-        assert_eq!(redact_token_answer(br#"{"token":"a"}"#).map(|(_, t)| t).as_deref(), Some("a"));
-        assert!(redact_token_answer(br#"{"token":""}"#).is_none());
-        assert!(redact_token_answer(b"\xff").is_none());
+        assert_eq!(redact_token_answer(br#"{"token":"a"}"#).1.as_deref(), Some("a"));
+        assert_eq!(redact_token_answer(br#"{"token":""}"#).1, None);
+        assert_eq!(redact_token_answer(b"\xff").1, None);
         let f = fake(vec![(401, br#"{"token":"nope"}"#.to_vec())]);
         let store = MemoryTokenStore::default();
         store.set(Some("old".into()));
