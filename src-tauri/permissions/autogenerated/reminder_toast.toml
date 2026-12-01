@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-reminder-toast"
+description = "Enables the reminder_toast command without any pre-configured scope."
+commands.allow = ["reminder_toast"]
+
+[[permission]]
+identifier = "deny-reminder-toast"
+description = "Denies the reminder_toast command without any pre-configured scope."
+commands.deny = ["reminder_toast"]

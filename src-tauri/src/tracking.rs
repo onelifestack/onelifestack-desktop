@@ -1,0 +1,680 @@
+//! The tracker at run time: the 5 s loop, the "Apps to ignore" setting, and the two commands the page uses.
+//!
+//! **Delivery to the page.** The pinned SPA has no way yet to take usage from a native side (nothing in it listens for a
+//! Tauri event, and its store writes `usage_hour`/`session` only from sync). So the narrowest thing is offered, and
+//! nothing more: the page *pulls*. While records wait, the window gets a DOM event `olsscreentime` (at most once a
+//! minute); the page calls `tracker_take { ack }` with the id of the batch it stored last, and gets the next batch
+//! (`{id, hours: [{appId, hourStart, seconds}], sessions: [{appId, start, end}], apps: [{appId, name}]}`): it adds
+//! `seconds` to its `usage_hour` row for (its deviceId, appId, hourStart), saves each session (id
+//! `<deviceId>|<appId>|<start>`) and an `app_meta` for a new app (category from its built-in map), then acks. A batch
+//! not acked comes again unchanged with the same id, so the page applies each id at most once (it keeps the ids it
+//! applied, in the same transaction); ids start from the clock, so they don't repeat across runs. Nothing is written to
+//! a file: what waits is in memory (bounded) and goes at Quit.
+//!
+//! **Apps to ignore** (exe file names) are kept in Credential Manager like the token (DPAPI, this Windows user;
+//! `com.onelifestack.desktop/settings/ignored-apps`), applied before anything is recorded. The page reads and sets them
+//! with `tracker_settings`; until the SPA's Settings has a place for it, the tray's "Apps to ignore…" shows a small panel
+//! (`bridge.js`).
+use std::sync::Mutex;
+
+use serde::Serialize;
+
+use crate::tokens::{Vault, TARGET_PREFIX};
+use crate::tracker::{AppName, Batch, Tracker, NOTICE};
+
+/// The Credential Manager target of the ignore list.
+pub fn ignored_target() -> String {
+    format!("{TARGET_PREFIX}settings/ignored-apps")
+}
+/// Credential Manager holds at most 2560 bytes per credential: the list must fit.
+pub const MAX_IGNORED_BYTES: usize = 2560;
+
+/// The ignore list, kept in a vault (Credential Manager in the app).
+pub struct IgnoredApps {
+    vault: Box<dyn Vault>,
+    target: String,
+}
+
+impl IgnoredApps {
+    pub fn new(vault: Box<dyn Vault>, target: String) -> Self {
+        Self { vault, target }
+    }
+    pub fn load(&self) -> Vec<String> {
+        match self.vault.read(&self.target) {
+            Ok(Some(s)) => serde_json::from_str(&s).unwrap_or_default(),
+            Ok(None) => Vec::new(),
+            Err(e) => {
+                eprintln!("settings: reading {}: {e}", self.target);
+                Vec::new()
+            }
+        }
+    }
+    /// Stores the list (exe names, lower case, sorted, no duplicates); an empty list deletes the credential.
+    pub fn save(&self, ids: &[String]) -> Result<Vec<String>, String> {
+        let mut v: Vec<String> = ids.iter().map(|i| i.trim().to_ascii_lowercase()).filter(|i| !i.is_empty() && i.len() <= 260).collect();
+        v.sort();
+        v.dedup();
+        if v.is_empty() {
+            self.vault.delete(&self.target)?;
+            return Ok(v);
+        }
+        let json = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+        if json.len() > MAX_IGNORED_BYTES {
+            return Err("That's more apps than can be kept: remove a few first.".into());
+        }
+        self.vault.write(&self.target, &json)?;
+        Ok(v)
+    }
+}
+
+/// The Credential Manager target of a pause's end (epoch ms), so a pause survives a restart.
+pub fn paused_target() -> String {
+    format!("{TARGET_PREFIX}settings/paused-until")
+}
+
+/// The Credential Manager target of the person's answer to "may OneLifeStack track?" ("on" / "off").
+pub fn consent_target() -> String {
+    format!("{TARGET_PREFIX}settings/tracking")
+}
+
+/// The person's answer: nothing is recorded until it is [`Consent::Allowed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Consent {
+    NotAsked,
+    Allowed,
+    Declined,
+}
+
+pub struct Tracking {
+    pub tracker: Mutex<Tracker>,
+    pub ignored: IgnoredApps,
+    /// the other settings (Credential Manager in the app): the pause's end, the consent
+    settings: Box<dyn Vault>,
+    consent: Mutex<Consent>,
+}
+
+impl Tracking {
+    /// Loads the ignore list and a pause still running into a new tracker.
+    pub fn start(ignored: IgnoredApps, settings: Box<dyn Vault>, now: i64, offset: i64) -> Self {
+        let mut t = Tracker::new();
+        // batch ids from the clock: an ack the page kept from an earlier run never matches one of this run
+        t.outbox = crate::tracker::Outbox::starting_at(now);
+        t.set_ignored(&ignored.load(), now, offset);
+        match settings.read(&paused_target()) {
+            Ok(Some(s)) => match s.parse::<i64>() {
+                Ok(until) if until > now => t.pause(now, until, offset),
+                // over while the app was closed (or unreadable): gone
+                _ => {
+                    let _ = settings.delete(&paused_target());
+                }
+            },
+            Ok(None) => {}
+            Err(e) => eprintln!("settings: reading {}: {e}", paused_target()),
+        }
+        let consent = match settings.read(&consent_target()) {
+            Ok(Some(s)) if s == "on" => Consent::Allowed,
+            Ok(Some(s)) if s == "off" => Consent::Declined,
+            Ok(_) => Consent::NotAsked,
+            Err(e) => {
+                eprintln!("settings: reading {}: {e}", consent_target());
+                Consent::NotAsked
+            }
+        };
+        Self { tracker: Mutex::new(t), ignored, settings, consent: Mutex::new(consent) }
+    }
+
+    pub fn consent(&self) -> Consent {
+        *self.consent.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The person's answer, kept (Credential Manager) so it holds after a restart.
+    pub fn set_consent(&self, allow: bool) {
+        self.set_consent_for_this_run(allow);
+        if let Err(e) = self.settings.write(&consent_target(), if allow { "on" } else { "off" }) {
+            eprintln!("settings: keeping the answer: {e}; it is asked again at the next start");
+        }
+    }
+
+    /// The answer for this run only (the lab's debug answer: never written over the owner's own).
+    pub fn set_consent_for_this_run(&self, allow: bool) {
+        *self.consent.lock().unwrap_or_else(|p| p.into_inner()) = if allow { Consent::Allowed } else { Consent::Declined };
+    }
+
+    /// One reading, only when the person allowed tracking (PR #8 follow-up 2); false when it was not recorded.
+    pub fn record(&self, s: &crate::tracker::Sample, offset: impl crate::tracker::Offset) -> bool {
+        if self.consent() != Consent::Allowed {
+            return false;
+        }
+        self.lock().sample(s, offset);
+        true
+    }
+
+    /// Revoked (revoke.rs): what waits for the page, the open session, the ignore list, a pause and the answer go;
+    /// tracking is off until asked again. With `keep_stored`, the settings in Credential Manager stay (the lab's fake
+    /// server shares this Windows user's settings with the real app: they are never the lab's to delete).
+    pub fn reset(&self, now: i64, keep_stored: bool) {
+        let mut fresh = Tracker::new();
+        fresh.outbox = crate::tracker::Outbox::starting_at(now);
+        *self.lock() = fresh;
+        *self.consent.lock().unwrap_or_else(|p| p.into_inner()) = Consent::NotAsked;
+        if keep_stored {
+            return;
+        }
+        for target in [ignored_target(), paused_target(), consent_target()] {
+            if let Err(e) = self.settings.delete(&target) {
+                // an empty value reads as none (not asked, nothing ignored, no pause), as tokens.rs's tombstone does
+                eprintln!("settings: deleting {target}: {e}; writing it empty");
+                if let Err(e) = self.settings.write(&target, "") {
+                    eprintln!("settings: emptying {target} failed too: {e}");
+                }
+            }
+        }
+    }
+
+    /// Pause until `until` (the session in front ends now), kept across a restart.
+    pub fn pause_until(&self, now: i64, until: i64, offset: impl crate::tracker::Offset) {
+        self.lock().pause(now, until, offset);
+        if let Err(e) = self.settings.write(&paused_target(), &until.to_string()) {
+            eprintln!("settings: keeping the pause: {e}; it ends at a restart");
+        }
+    }
+
+    pub fn resume(&self) {
+        self.lock().resume();
+        if let Err(e) = self.settings.delete(&paused_target()) {
+            eprintln!("settings: forgetting the pause: {e}");
+        }
+    }
+    pub fn lock(&self) -> std::sync::MutexGuard<'_, Tracker> {
+        self.tracker.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    pub fn view(&self, now: i64) -> TrackerView {
+        let t = self.lock();
+        TrackerView { ignored: t.ignored(), seen: t.seen(), paused_until: t.paused_until().filter(|u| *u > now), notice: NOTICE }
+    }
+}
+
+/// What the "Apps to ignore" panel shows.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackerView {
+    pub ignored: Vec<String>,
+    /// apps seen in front this run
+    pub seen: Vec<AppName>,
+    pub paused_until: Option<i64>,
+    pub notice: &'static str,
+}
+
+/// The clock and time zone the commands use (the loop's own OS side reads the window and idle time).
+pub fn now_and_offset() -> (i64, i64) {
+    #[cfg(windows)]
+    {
+        use crate::tracker::Os;
+        let w = crate::tracker_win::Windows::default();
+        let now = w.now_ms();
+        (now, w.local_offset_ms(now))
+    }
+    #[cfg(not(windows))]
+    {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+        (now, 0)
+    }
+}
+
+/// Nudges without a pull before the nudging stops (until the page pulls, or records wait afresh).
+pub const MAX_UNANSWERED_NUDGES: u32 = 3;
+
+/// When to nudge the page: while records wait, at most once a minute, and not after [`MAX_UNANSWERED_NUDGES`] with no
+/// pull in between (an SPA that doesn't pull isn't poked for ever). A pull, or the outbox emptying and filling again,
+/// starts the count afresh.
+#[derive(Debug, Default)]
+pub struct Nudger {
+    last: Option<i64>,
+    unanswered: u32,
+    takes: u64,
+}
+
+impl Nudger {
+    /// `takes`: how many takes the page made so far (the outbox counts them).
+    pub fn due(&mut self, now: i64, waiting: bool, takes: u64) -> bool {
+        if takes != self.takes {
+            self.takes = takes;
+            self.unanswered = 0;
+        }
+        if !waiting {
+            self.unanswered = 0;
+            self.last = None;
+            return false;
+        }
+        if self.unanswered >= MAX_UNANSWERED_NUDGES || self.last.is_some_and(|l| now >= l && now - l < 60_000) {
+            return false;
+        }
+        self.unanswered += 1;
+        self.last = Some(now);
+        true
+    }
+}
+
+/// Asks "may OneLifeStack track?" with exactly the tracker's notice (Allow / Not now), and keeps the answer. One confirm
+/// at a time. Shown from Rust: the window needs no dialog permission. (Until the SPA has its own permission screen.)
+pub fn ask_consent(app: &tauri::AppHandle) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tauri::Manager;
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+    static ASKING: AtomicBool = AtomicBool::new(false);
+    if ASKING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let answer = app.clone();
+    app.dialog()
+        .message(NOTICE)
+        .title("OneLifeStack")
+        .kind(MessageDialogKind::Info)
+        .buttons(MessageDialogButtons::OkCancelCustom("Allow".to_string(), "Not now".to_string()))
+        .show(move |allow| {
+            ASKING.store(false, Ordering::SeqCst);
+            answer.state::<Tracking>().set_consent(allow);
+            crate::tray::refresh(&answer);
+        });
+}
+
+/// At start (the autostart launch hidden in the tray too): asks when the person never answered. Debug builds only (the
+/// window check's lab part): `OLS_TRACKING_CONSENT=allow|decline` answers for this run without a dialog and without
+/// writing over the stored answer.
+pub fn ask_consent_at_start(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    let state = app.state::<Tracking>();
+    #[cfg(debug_assertions)]
+    if let Ok(a) = std::env::var("OLS_TRACKING_CONSENT") {
+        state.set_consent_for_this_run(a == "allow");
+        return;
+    }
+    if state.consent() == Consent::NotAsked {
+        ask_consent(app);
+    }
+}
+
+/// How long Quit and a Windows shutdown wait for the page to take the last records.
+pub const LAST_TAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The page's nudge: records wait (it calls `tracker_take`).
+pub const NUDGE_JS: &str = "window.dispatchEvent(new Event('olsscreentime'))";
+
+/// Windows asks whether it may end the session (it can still be cancelled): the open session's seconds so far go to
+/// the outbox and the page is nudged; tracking goes on.
+pub fn flush_now(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    if let Some(t) = app.try_state::<Tracking>() {
+        t.lock().settle(&zone);
+    }
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.eval(NUDGE_JS);
+    }
+}
+
+/// Quit or Windows shutting down: the open session ends into the outbox, and the page is nudged to take it.
+pub fn finish(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    let (now, _) = now_and_offset();
+    if let Some(t) = app.try_state::<Tracking>() {
+        t.lock().quit(now, &zone);
+    }
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.eval(NUDGE_JS);
+    }
+}
+
+/// Whether records still wait for the page (taken and acked: no).
+pub fn waiting(app: &tauri::AppHandle) -> bool {
+    use tauri::Manager;
+    app.try_state::<Tracking>().is_some_and(|t| t.lock().outbox.waiting())
+}
+
+/// The page takes what waits (and acks the batch it stored last).
+#[tauri::command]
+pub fn tracker_take(state: tauri::State<'_, Tracking>, ack: Option<u64>) -> Batch {
+    state.lock().take(ack, &zone)
+}
+
+/// This computer's time zone, as a function of the instant (for [`crate::tracker::Offset`]).
+pub fn zone(t: i64) -> i64 {
+    #[cfg(windows)]
+    {
+        use crate::tracker::Os;
+        crate::tracker_win::Windows::default().local_offset_ms(t)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = t;
+        0
+    }
+}
+
+/// The "Apps to ignore" list: read it, or (with `ignored`) replace it.
+#[tauri::command]
+pub fn tracker_settings(state: tauri::State<'_, Tracking>, ignored: Option<Vec<String>>) -> Result<TrackerView, String> {
+    let (now, offset) = now_and_offset();
+    if let Some(list) = ignored {
+        let kept = state.ignored.save(&list)?;
+        state.lock().set_ignored(&kept, now, offset);
+    }
+    Ok(state.view(now))
+}
+
+/// Debug builds only (the window check's lab part, like `OLS_API_BASE`): `OLS_TRACKER_SCRIPT=a.exe,b.exe` plays those
+/// apps in front, two samples each in turn, with input at every sample, so a headless run records real sessions.
+/// A release build never reads it.
+pub struct Scripted {
+    apps: Vec<String>,
+    n: usize,
+}
+
+impl Scripted {
+    pub fn from_env() -> Option<Self> {
+        #[cfg(debug_assertions)]
+        {
+            let s = std::env::var("OLS_TRACKER_SCRIPT").ok()?;
+            let apps: Vec<String> = s.split(',').map(|a| a.trim().to_ascii_lowercase()).filter(|a| !a.is_empty()).collect();
+            (!apps.is_empty()).then_some(Self { apps, n: 0 })
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            None
+        }
+    }
+}
+
+impl crate::tracker::Os for Scripted {
+    fn now_ms(&self) -> i64 {
+        now_and_offset().0
+    }
+    fn foreground(&mut self) -> Option<crate::tracker::App> {
+        let id = &self.apps[(self.n / 2) % self.apps.len()];
+        self.n += 1;
+        Some(crate::tracker::App::new(id, &format!("{} (scripted)", id.trim_end_matches(".exe"))))
+    }
+    fn idle_ms(&self) -> u64 {
+        0
+    }
+    fn local_offset_ms(&self, _at: i64) -> i64 {
+        now_and_offset().1
+    }
+}
+
+/// One reading of the OS. Which app is in front is asked only when the person allowed tracking (PR #8 follow-up 2); the
+/// idle time is read always (presence, `presence.rs`: nothing is recorded from it).
+pub fn read_os(os: &mut dyn crate::tracker::Os, allowed: bool) -> crate::tracker::Sample {
+    let at = os.now_ms();
+    let app = if allowed { os.foreground() } else { None };
+    crate::tracker::Sample { at, app, idle_ms: os.idle_ms() }
+}
+
+/// Every 5 s: a sample, the tray's line, and a nudge to the page when records wait (at most once a minute).
+#[cfg(windows)]
+pub fn run_loop(app: tauri::AppHandle) {
+    use std::time::Duration;
+    use tauri::Manager;
+
+    use crate::tracker::{today_label, MinuteFlush, Os, POLL_MS};
+
+    std::thread::Builder::new()
+        .name("tracker".into())
+        .spawn(move || {
+            let mut os: Box<dyn Os> = match Scripted::from_env() {
+                Some(s) => Box::new(s),
+                None => Box::new(crate::tracker_win::Windows::default()),
+            };
+            let mut nudger = Nudger::default();
+            let mut flush = MinuteFlush::default();
+            let mut input = crate::presence::InputFeed::default();
+            loop {
+                let state = app.state::<Tracking>();
+                // nothing at all about the app in front until the person allowed it (PR #8 follow-up 2)
+                let sample = read_os(os.as_mut(), state.consent() == Consent::Allowed);
+                let now = sample.at;
+                // the time zone as a function: each piece counts with the offset in force then (DST)
+                let zone = |t: i64| os.local_offset_ms(t);
+                // nothing at all until the person allowed it (PR #8 follow-up 2)
+                let recorded = state.record(&sample, &zone);
+                let (label, paused, waiting, takes) = {
+                    let mut t = state.lock();
+                    // once a minute the open session's seconds go to the outbox: a crash loses at most a minute
+                    if recorded && flush.due(now) {
+                        t.settle(&zone);
+                    }
+                    (today_label(t.today_ms(now, &zone)), t.is_paused(now), t.outbox.waiting(), t.outbox.takes())
+                };
+                crate::tray::show_state(&app, &label, paused, state.consent() == Consent::Allowed);
+                // presence: input anywhere on this computer since the last reading counts for the page (presence.rs);
+                // the same idle reading, nothing recorded, whether tracking is allowed or not
+                if input.reading(now, sample.idle_ms) {
+                    if let Some(w) = app.get_webview_window("main") {
+                        let _ = w.eval(crate::presence::INPUT_JS);
+                    }
+                }
+                if nudger.due(now, waiting, takes) {
+                    if let Some(w) = app.get_webview_window("main") {
+                        let _ = w.eval(NUDGE_JS);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(POLL_MS));
+            }
+        })
+        .expect("tracker thread");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    #[derive(Clone, Default)]
+    struct FakeVault(Arc<Mutex<HashMap<String, String>>>);
+    impl Vault for FakeVault {
+        fn read(&self, t: &str) -> Result<Option<String>, String> {
+            Ok(self.0.lock().unwrap().get(t).cloned())
+        }
+        fn write(&self, t: &str, s: &str) -> Result<(), String> {
+            self.0.lock().unwrap().insert(t.into(), s.into());
+            Ok(())
+        }
+        fn delete(&self, t: &str) -> Result<(), String> {
+            self.0.lock().unwrap().remove(t);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_ignore_list_is_kept_in_the_vault_and_applied_at_start() {
+        let v = FakeVault::default();
+        let list = IgnoredApps::new(Box::new(v.clone()), ignored_target());
+        assert_eq!(list.save(&[" Steam.exe ".into(), "steam.exe".into(), "".into(), "zoom.exe".into()]).unwrap(), vec!["steam.exe", "zoom.exe"]);
+        assert_eq!(v.0.lock().unwrap().get("com.onelifestack.desktop/settings/ignored-apps").map(String::as_str), Some(r#"["steam.exe","zoom.exe"]"#));
+        // a restart: the tracker starts with it
+        let t = Tracking::start(IgnoredApps::new(Box::new(v.clone()), ignored_target()), Box::new(FakeVault::default()), 0, 0);
+        assert_eq!(t.lock().ignored(), vec!["steam.exe", "zoom.exe"]);
+        assert_eq!(t.view(0).notice, NOTICE);
+        // emptied: the credential goes
+        list.save(&[]).unwrap();
+        assert!(v.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_pause_survives_a_restart_and_a_resume_clears_it() {
+        // PR #8 follow-up 12: the pause's end is kept with the settings (Credential Manager)
+        let v = FakeVault::default();
+        let start = |now| Tracking::start(IgnoredApps::new(Box::new(v.clone()), ignored_target()), Box::new(v.clone()), now, 0);
+        let t = start(1_000);
+        t.pause_until(1_000, 3_601_000, 0);
+        assert!(t.lock().is_paused(2_000));
+        assert_eq!(v.0.lock().unwrap().get("com.onelifestack.desktop/settings/paused-until").map(String::as_str), Some("3601000"));
+        drop(t);
+        // a restart within the hour: still paused, until the same time
+        let t = start(5_000);
+        assert!(t.lock().is_paused(5_000));
+        assert_eq!(t.lock().paused_until(), Some(3_601_000));
+        // resumed: nothing kept; a restart isn't paused
+        t.resume();
+        assert!(v.0.lock().unwrap().is_empty());
+        assert!(!start(6_000).lock().is_paused(6_000));
+        // a pause that ended while the app was closed is dropped at start
+        start(7_000).pause_until(7_000, 8_000, 0);
+        assert!(!start(9_000).lock().is_paused(9_000));
+    }
+
+    #[test]
+    fn nothing_is_recorded_until_the_person_allows_it() {
+        // PR #8 follow-up 2: no stored opt-in, no samples; an opt-in is kept (Credential Manager) and holds after a
+        // restart; "Not now" is kept too, so the confirm doesn't come back at every start
+        use crate::tracker::{App, Sample};
+        let v = FakeVault::default();
+        let start = || Tracking::start(IgnoredApps::new(Box::new(v.clone()), ignored_target()), Box::new(v.clone()), 0, 0);
+        let busy = |t: &Tracking, from: i64| {
+            for i in 0..12 {
+                t.record(&Sample { at: from + i * 5_000, app: Some(App::new("a.exe", "A")), idle_ms: 0 }, 0);
+            }
+            t.record(&Sample { at: from + 60_000, app: None, idle_ms: 0 }, 0);
+        };
+        let t = start();
+        assert_eq!(t.consent(), Consent::NotAsked);
+        busy(&t, 1_000_000);
+        assert!(!t.lock().outbox.waiting(), "recorded with no opt-in");
+        assert!(t.lock().seen().is_empty(), "not even the app names");
+        t.set_consent(true);
+        assert_eq!(v.0.lock().unwrap().get("com.onelifestack.desktop/settings/tracking").map(String::as_str), Some("on"));
+        busy(&t, 2_000_000);
+        assert!(t.lock().outbox.waiting());
+        drop(t);
+        let t = start();
+        assert_eq!(t.consent(), Consent::Allowed);
+        t.set_consent(false);
+        assert_eq!(start().consent(), Consent::Declined);
+        busy(&start(), 3_000_000);
+    }
+
+    #[test]
+    fn without_consent_the_app_in_front_is_never_asked_for() {
+        // follow-up 2 at the loop's level: the OS side isn't asked which app is in front until tracking is allowed;
+        // the idle time (presence) still is
+        use crate::tracker::{App, Os};
+        #[derive(Default)]
+        struct Counting {
+            fronts: u32,
+            idles: std::cell::Cell<u32>,
+        }
+        impl Os for Counting {
+            fn now_ms(&self) -> i64 {
+                1_000
+            }
+            fn foreground(&mut self) -> Option<App> {
+                self.fronts += 1;
+                Some(App::new("a.exe", "A"))
+            }
+            fn idle_ms(&self) -> u64 {
+                self.idles.set(self.idles.get() + 1);
+                0
+            }
+            fn local_offset_ms(&self, _: i64) -> i64 {
+                0
+            }
+        }
+        let mut os = Counting::default();
+        let s = read_os(&mut os, false);
+        assert_eq!((os.fronts, s.app.is_none()), (0, true), "asked which app is in front without consent");
+        assert_eq!(os.idles.get(), 1);
+        let s = read_os(&mut os, true);
+        assert_eq!((os.fronts, s.app.map(|a| a.id)), (1, Some("a.exe".to_string())));
+        assert!(include_str!("tracking.rs").contains("read_os(os.as_mut(), state.consent() == Consent::Allowed)"), "the loop reads through it");
+    }
+
+    #[test]
+    fn the_first_run_confirm_says_exactly_the_notice() {
+        let src = include_str!("tracking.rs");
+        let ask = src.split("pub fn ask_consent").nth(1).expect("ask_consent");
+        assert!(ask.contains(".message(NOTICE)"), "the confirm's words are tracker::NOTICE");
+        // the autostart launch (hidden in the tray) asks too: setup asks whatever the window's state
+        let lib = include_str!("lib.rs");
+        let setup = lib.split(".setup(").nth(1).unwrap();
+        assert!(setup.contains("tracking::ask_consent_at_start("));
+    }
+
+    #[test]
+    fn a_reset_whose_deletes_fail_still_asks_again_after_a_restart() {
+        // review: the answer must not come back as "on" after a revoke because Credential Manager refused the delete
+        #[derive(Clone, Default)]
+        struct NoDelete(FakeVault);
+        impl Vault for NoDelete {
+            fn read(&self, t: &str) -> Result<Option<String>, String> {
+                self.0.read(t)
+            }
+            fn write(&self, t: &str, s: &str) -> Result<(), String> {
+                self.0.write(t, s)
+            }
+            fn delete(&self, _: &str) -> Result<(), String> {
+                Err("Windows error 5".into())
+            }
+        }
+        let v = NoDelete::default();
+        let start = || Tracking::start(IgnoredApps::new(Box::new(v.clone()), ignored_target()), Box::new(v.clone()), 0, 0);
+        let t = start();
+        t.set_consent(true);
+        t.ignored.save(&["steam.exe".into()]).unwrap();
+        t.pause_until(0, 9_000_000, 0);
+        t.reset(1_000, false);
+        let again = start();
+        assert_eq!(again.consent(), Consent::NotAsked);
+        assert!(again.lock().ignored().is_empty());
+        assert!(!again.lock().is_paused(2_000));
+    }
+
+    #[test]
+    fn a_list_too_long_for_credential_manager_is_refused() {
+        let list = IgnoredApps::new(Box::new(FakeVault::default()), ignored_target());
+        let many: Vec<String> = (0..200).map(|i| format!("some-long-program-name-{i}.exe")).collect();
+        assert!(list.save(&many).is_err());
+    }
+
+    #[test]
+    fn the_scripted_source_plays_each_app_for_two_samples_and_only_in_debug_builds() {
+        use crate::tracker::Os;
+        std::env::set_var("OLS_TRACKER_SCRIPT", "Lab-One.exe, lab-two.exe");
+        let s = Scripted::from_env();
+        std::env::remove_var("OLS_TRACKER_SCRIPT");
+        if !cfg!(debug_assertions) {
+            assert!(s.is_none());
+            return;
+        }
+        let mut s = s.unwrap();
+        let ids: Vec<String> = (0..6).map(|_| s.foreground().unwrap().id).collect();
+        assert_eq!(ids, ["lab-one.exe", "lab-one.exe", "lab-two.exe", "lab-two.exe", "lab-one.exe", "lab-one.exe"]);
+        assert_eq!(s.idle_ms(), 0);
+        assert!(include_str!("tracking.rs").contains("#[cfg(not(debug_assertions))]"), "release builds never read it");
+    }
+
+    #[test]
+    fn nudges_stop_after_three_with_no_pull_until_records_wait_afresh() {
+        // PR #8 ruling: an old SPA that never pulls isn't poked once a minute for ever
+        const M: i64 = 60_000;
+        let mut n = Nudger::default();
+        let mut takes = 0;
+        let sent: Vec<bool> = (0..6).map(|i| n.due(i * M, true, takes)).collect();
+        assert_eq!(sent, [true, true, true, false, false, false]);
+        // the page pulls (a new SPA): nudges again
+        takes += 1;
+        assert!(n.due(6 * M, true, takes));
+        // under a minute since the last: no
+        assert!(!n.due(6 * M + 30_000, true, takes));
+        // three more without a pull, then quiet; nothing waits for a while, then records wait again: nudged again
+        assert!(n.due(7 * M, true, takes) && n.due(8 * M, true, takes));
+        assert!(!n.due(9 * M, true, takes));
+        assert!(!n.due(10 * M, false, takes));
+        assert!(n.due(11 * M, true, takes));
+    }
+
+    #[test]
+    fn the_notice_says_what_is_recorded_and_what_never_is() {
+        assert!(NOTICE.contains("file name") && NOTICE.contains("product name"));
+        assert!(NOTICE.contains("never records window titles, what is on your screen or what you type"));
+    }
+}

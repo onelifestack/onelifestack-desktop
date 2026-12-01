@@ -13,7 +13,10 @@
 // `cargo build -p onelifestack-desktop --features custom-protocol` (debug, with the SPA embedded) gives target/debug/onelifestack-desktop.exe.
 // Signs in (POST /api/auth/token), checks the token is in Credential Manager (cmdkey) and an echo of it comes back
 // redacted, quits, starts again, and GET /api/auth/me with the page's stand-in answers 200 (the fake server only
-// accepts the real token). Then stop syncing deletes the credential. The fake server's credential
+// accepts the real token). Then stop syncing deletes the credential, the page pulls the tracker's batch (tracker_take),
+// and the pinned SPA's QR-pairing calls are replayed (poll, trade, account calls, register) with a restart: the paired
+// desktop is still signed in, and the trade never reached the fake server (which spends tokens as API.md says). The
+// fake server's credential
 // (com.onelifestack.desktop/http://127.0.0.1:<port>) is deleted at the end whatever happens; the owner's real one
 // (the homelab origin) is never touched: nothing here signs out against it.
 // Usage: node lab/wincheck.mjs [path\to\OneLifeStack.exe] [--lab path\to\debug.exe]
@@ -29,6 +32,8 @@ const args = process.argv.slice(2);
 const labAt = args.indexOf("--lab");
 const labExe = labAt >= 0 ? resolve(args[labAt + 1] ?? "") : null;
 const positional = args.filter((a, i) => !a.startsWith("--") && (labAt < 0 || i !== labAt + 1));
+// --phase4: only the phase 4 lab part (needs --lab); for working on it, never for a result
+const only4 = args.includes("--phase4");
 const exe = resolve(positional[0] ?? join(root, "target/release/onelifestack-desktop.exe"));
 const port = 9333;
 const scratch = join(root, ".desk/wincheck");
@@ -44,14 +49,32 @@ function record(name, ok, detail = "") {
   console.log(`${ok ? "PASS" : "FAIL"} ${name}${d ? ` - ${d}` : ""}`);
 }
 
-function launch(path = exe, extra = {}) {
+// `lines`: an array that gets the app's stderr lines (the lab reads its "toast:" and "revoked:" lines; they name no
+// reminder words)
+function launch(path = exe, extra = {}, lines = null) {
   const env = {
     ...process.env,
     ...extra,
     WEBVIEW2_USER_DATA_FOLDER: join(scratch, "webview"),
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`,
   };
-  return spawn(path, [], { env, stdio: "ignore" });
+  const child = spawn(path, [], { env, stdio: ["ignore", "ignore", lines ? "pipe" : "ignore"] });
+  if (lines) {
+    let rest = "";
+    child.stderr.on("data", (d) => {
+      const parts = (rest + d.toString()).split(/\r?\n/);
+      rest = parts.pop();
+      for (const l of parts) lines.push({ at: Date.now(), line: l });
+    });
+  }
+  return child;
+}
+
+// closes the window the way its X button does (WM_CLOSE; taskkill without /F): the app hides in the tray
+function closeWindow(child) {
+  try {
+    execFileSync("taskkill", ["/PID", String(child.pid)], { stdio: "ignore" });
+  } catch {}
 }
 
 async function pageTarget(timeoutMs = 60000) {
@@ -125,9 +148,11 @@ async function run(label, child) {
     const me = await evaluate(cdp, "fetch('/api/auth/me').then(r => r.status, e => 'rejected: ' + e)");
     record(`${label}: /api reaches the server (GET /api/auth/me)`, me === 401, String(me));
     // a state-changing call the way the SPA makes one (csrf first, then POST): the bridge adds the XSRF header from its
-    // cookie jar, so the server must not refuse it with 403. Logging out with no session changes nothing.
-    const post = await evaluate(cdp, "fetch('/api/auth/csrf').then(() => fetch('/api/auth/logout', { method: 'POST', headers: { Accept: 'application/json' } })).then(r => r.status, e => 'rejected: ' + e)");
-    record(`${label}: POST through the bridge passes CSRF (POST /api/auth/logout)`, typeof post === "number" && post !== 403 && post < 500, String(post));
+    // cookie jar, so the server must not refuse it with 403. An empty sign-in changes nothing (400/401). Not a logout:
+    // with no cookie session the bridge sends this computer's token as the account session, so a bare logout here
+    // would sign a stored desktop out (follow-up 2).
+    const post = await evaluate(cdp, "fetch('/api/auth/csrf').then(() => fetch('/api/auth/login', { method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/json' }, body: '{}' })).then(r => r.status, e => 'rejected: ' + e)");
+    record(`${label}: POST through the bridge passes CSRF (POST /api/auth/login, empty)`, typeof post === "number" && post !== 403 && post < 500, String(post));
     // the device vault is sql.js (WebAssembly): the CSP must let the page compile wasm ('wasm-unsafe-eval')
     const wasm = await evaluate(cdp, "WebAssembly.compile(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])).then(() => 'compiled', e => 'refused: ' + e.message)");
     record(`${label}: WebAssembly compiles (the sql.js vault)`, wasm === "compiled", String(wasm));
@@ -175,25 +200,55 @@ async function run(label, child) {
       setTimeout(() => ok("timeout"), 5000);
     })`);
     record(`${label}: window.open(blob:) shows the in-app viewer (sandboxed), Close closes it`, viewer === "sandboxed", String(viewer));
+    // a PDF gets the viewer, unsandboxed (the PDF viewer won't run sandboxed)
+    const pdf = await evaluate(cdp, `new Promise((ok) => {
+      window.open(URL.createObjectURL(new Blob(["%PDF-1.4\\n%%EOF"], { type: "application/pdf" })), "_blank");
+      const v = document.getElementById("ols-file-viewer");
+      const f = v && v.querySelector("iframe");
+      const r = !f ? "no viewer" : f.hasAttribute("sandbox") ? "sandboxed" : "unsandboxed";
+      if (v) v.querySelector("button").click();
+      ok(r);
+    })`);
+    record(`${label}: window.open(PDF blob) shows the viewer, unsandboxed`, pdf === "unsandboxed", String(pdf));
+    // a plain link to a blob (no target) goes to the viewer too (the window never navigates to a blob:)
+    const link = await evaluate(cdp, `new Promise((ok) => {
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob(["link ok"], { type: "text/plain" }));
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      const v = document.getElementById("ols-file-viewer");
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      ok((v ? "viewer" : "no viewer") + (document.getElementById("ols-file-viewer") ? ", Esc left it open" : ""));
+    })`);
+    record(`${label}: a plain blob: link shows the viewer, Esc closes it`, link === "viewer", String(link));
     // HEAD on the pairing poll would mint a token with no body to take it from: the bridge answers 405 itself
     const head = await evaluate(cdp, "fetch('/api/pair/wincheck', { method: 'HEAD' }).then(r => r.status, e => 'rejected: ' + e)");
     record(`${label}: HEAD on the pairing poll is refused (405)`, head === 405, String(head));
     const title = await evaluate(cdp, "document.title");
     record(`${label}: page title`, typeof title === "string" && title.length > 0, title);
     record(`${label}: picture`, true, await shot(cdp, `${label}-welcome.png`));
+    // last (it leaves a native "Open ... in <app>?" showing, which nothing here answers): a Word file is not shown in
+    // the viewer (WebView2 would show an empty frame); it goes to open_file, which asks first and writes nothing yet
+    const docx = await evaluate(cdp, `new Promise((ok) => {
+      const t = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+      window.open(URL.createObjectURL(new Blob(["PK"], { type: t })), "_blank");
+      setTimeout(() => ok(document.getElementById("ols-file-viewer") ? "viewer (blank frame)" : "handed to the app"), 1500);
+    })`);
+    record(`${label}: window.open(docx blob) goes to its app, not the viewer`, docx === "handed to the app", String(docx));
   } finally {
     cdp.close();
   }
   return child;
 }
 
-if (!existsSync(exe)) { console.error(`no app at ${exe}: build it first`); process.exit(2); }
+if (!only4 && !existsSync(exe)) { console.error(`no app at ${exe}: build it first`); process.exit(2); }
 rmSync(scratch, { recursive: true, force: true });
 mkdirSync(scratch, { recursive: true });
 mkdirSync(shots, { recursive: true });
 
 let first;
-try {
+if (!only4) try {
   first = launch();
   await run("start", first);
 
@@ -217,34 +272,66 @@ try {
 }
 
 // ---- the token across a restart, against a local fake server (--lab) ----
+const b64u = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
 function fakeServer() {
-  const b64u = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
   const sig = randomBytes(24).toString("base64url");
   const jwt = `${b64u({ alg: "HS256" })}.${b64u({ sid: "wincheck" })}.${sig}`;
   const seen = [];
+  // app tokens as API.md has them: live, and whether a device is registered on it. The pairing poll mints one; the
+  // trade (POST /api/auth/token/session) spends a token with no device (its session ends, a cookie session starts),
+  // answers 409 has_device for one with a device and 401 for a spent one.
+  const paired = `${b64u({ alg: "HS256" })}.${b64u({ sid: "wincheck-paired" })}.${randomBytes(24).toString("base64url")}`;
+  const tokens = new Map([[jwt, { live: true, device: false }]]);
+  const state = { trades: 0, browser: 0 };
   const server = createServer((req, res) => {
     const auth = req.headers.authorization ?? "";
-    seen.push(`${req.method} ${req.url} ${auth === `Bearer ${jwt}` ? "real-token" : auth ? "other-bearer" : "no-bearer"}`);
+    const bearer = auth.startsWith("Bearer ") ? auth.slice(7) : null;
+    const name = bearer === jwt ? "real-token" : bearer === paired ? "paired-token" : auth ? "other-bearer" : "no-bearer";
+    seen.push(`${req.method} ${req.url} ${name}`);
     req.resume();
     req.on("end", () => {
-      const json = (status, o) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(o === undefined ? undefined : JSON.stringify(o)); };
+      const json = (status, o, extra = {}) => { res.writeHead(status, { "Content-Type": "application/json", ...extra }); res.end(o === undefined ? undefined : JSON.stringify(o)); };
       const path = req.url.split("?")[0];
+      const live = bearer !== null && tokens.get(bearer)?.live === true;
+      const browser = /(?:^|; )ols_session=browser-/.test(req.headers.cookie ?? "");
       if (req.method === "POST" && path === "/api/auth/token") return json(200, { token: jwt, expiresAt: "2099-01-01T00:00:00Z", user: { id: "u" } });
-      if (req.method === "GET" && path === "/api/auth/me") return auth === `Bearer ${jwt}` ? json(200, { id: "u", email: "wincheck@example.invalid" }) : json(401, { code: "unauthorized" });
+      if (req.method === "GET" && path === "/api/pair/wincheck-pair") {
+        tokens.set(paired, { live: true, device: false });
+        return json(200, { status: "done", sealedRoot: "cm9vdA", token: paired, expiresAt: "2099-01-01T00:00:00Z" });
+      }
+      if (req.method === "POST" && path === "/api/auth/token/session") {
+        state.trades++;
+        if (live && tokens.get(bearer).device) return json(409, { code: "has_device" });
+        if (!live) return json(401, { code: "unauthorized" });
+        tokens.get(bearer).live = false;
+        state.browser++;
+        return json(204, undefined, { "Set-Cookie": `ols_session=browser-${state.browser}; Path=/; HttpOnly` });
+      }
+      if (req.method === "POST" && path === "/api/devices") {
+        if (!live && !browser) return json(401, { code: "unauthorized" });
+        if (live) tokens.get(bearer).device = true;
+        return json(201, { id: "wincheck-device", kind: "desktop" });
+      }
+      // the SPA's vault gate lists the account's devices once signed in
+      if (req.method === "GET" && path === "/api/devices") return live || browser ? json(200, []) : json(401, { code: "unauthorized" });
+      if (req.method === "GET" && path === "/api/auth/me") return live || browser ? json(200, { id: "u", email: "wincheck@example.invalid" }) : json(401, { code: "unauthorized" });
       // echoes what it was sent: the bridge must not let the token through
       if (path === "/api/other") return json(200, { youSent: auth, signatureAlone: auth.split(".")[2] ?? "" });
       if (req.method === "DELETE" && path === "/api/auth/session") return json(204);
       return json(404, { code: "not_found" });
     });
   });
-  return new Promise((ok) => server.listen(0, "127.0.0.1", () => ok({ server, origin: `http://127.0.0.1:${server.address().port}`, jwt, sig, seen })));
+  return new Promise((ok) => server.listen(0, "127.0.0.1", () => ok({ server, origin: `http://127.0.0.1:${server.address().port}`, jwt, sig, seen, paired, tokens, state })));
 }
 
 // Credential Manager through cmdkey: whether a generic credential with this target exists (never its secret)
 function credentialThere(target) {
   try {
-    // the header line names the target even when nothing is stored ("* NONE *"); an entry has "Target: ...target=<name>"
-    return execFileSync("cmdkey", [`/list:${target}`], { encoding: "utf8" }).includes(`target=${target}`);
+    // the whole list (names only, never secrets; it stays in this process): `/list:<filter>` didn't match a generic
+    // credential's name here (it showed as missing while the restart check proved it was stored). An entry reads
+    // "Target: LegacyGeneric:target=<name>"; the line must end with the name, so a longer one doesn't count.
+    const out = execFileSync("cmdkey", ["/list"], { encoding: "utf8" });
+    return out.split(/\r?\n/).some((l) => l.trim().endsWith(`target=${target}`));
   } catch {
     return false;
   }
@@ -262,13 +349,16 @@ async function labPage() {
   return cdp;
 }
 
-if (labExe) {
+if (labExe && !only4) {
   if (!existsSync(labExe)) {
     record("lab build", false, `no app at ${labExe}: cargo build -p onelifestack-desktop --features custom-protocol`);
   } else {
     const fake = await fakeServer();
     const target = `com.onelifestack.desktop/${fake.origin}`;
-    const env = { OLS_API_BASE: fake.origin };
+    // the debug build plays these two apps in front (two 5 s samples each, with input), so the tracker records real
+    // sessions in a headless run (OLS_TRACKER_SCRIPT, debug builds only)
+    // tracking is off until allowed (PR #8 follow-up 2): the debug answer for this run, never stored
+    const env = { OLS_API_BASE: fake.origin, OLS_TRACKER_SCRIPT: "lab-one.exe,lab-two.exe", OLS_TRACKING_CONSENT: "allow" };
     deleteCredential(target);
     let app;
     try {
@@ -299,6 +389,59 @@ if (labExe) {
       // stop syncing: the credential is deleted
       const out = await evaluate(cdp, `fetch('/api/auth/session', { method: 'DELETE', headers: { Authorization: ${bearer} } }).then(r => r.status)`);
       record("lab: stop syncing deletes the credential", out === 204 && !credentialThere(target), `${out}, credential ${credentialThere(target) ? "still there" : "gone"}`);
+
+      // the tracker's delivery (phase 3): the page pulls what was recorded (tracker_take). Scripted apps: lab-one for
+      // two samples, lab-two for two, ...; after 25 s both have a closed session (a session is recorded when it ends
+      // or its hour turns)
+      await sleep(25000);
+      const took = await evaluate(cdp, `window.__TAURI_INTERNALS__.invoke('tracker_take', {}).then((b) => JSON.stringify(b), (e) => 'refused: ' + e)`);
+      let batch = null;
+      try { batch = JSON.parse(took); } catch {}
+      const ids = batch ? batch.apps.map((a) => a.appId).sort().join(",") : "";
+      const shaped = batch && Number.isInteger(batch.id) && batch.hours.length >= 1 && batch.sessions.length >= 2 && ids === "lab-one.exe,lab-two.exe"
+        && batch.hours.every((h) => ["lab-one.exe", "lab-two.exe"].includes(h.appId) && Number.isInteger(h.hourStart) && h.hourStart % 3600000 === 0 && Number.isInteger(h.seconds) && h.seconds > 0)
+        && batch.sessions.every((s) => s.end - s.start >= 5000 && Object.keys(s).sort().join() === "appId,end,start");
+      record("lab: tracker_take delivers recorded hours, sessions and apps in the contract's shape", !!shaped,
+        batch ? `${batch.hours.map((h) => `${h.appId} ${h.seconds}s`).join(", ")}; ${batch.sessions.length} session(s); apps ${ids}` : String(took));
+      const again = await evaluate(cdp, `window.__TAURI_INTERNALS__.invoke('tracker_take', {}).then((b) => b.id, (e) => 'refused: ' + e)`);
+      record("lab: an unacked batch comes again with the same id", batch && again === batch.id, `${again} vs ${batch && batch.id}`);
+      const next = await evaluate(cdp, `window.__TAURI_INTERNALS__.invoke('tracker_take', { ack: ${batch ? batch.id : 0} }).then((b) => JSON.stringify({ id: b.id, s: b.sessions.map((x) => x.start) }), (e) => 'refused: ' + e)`);
+      const nextB = (() => { try { return JSON.parse(next); } catch { return null; } })();
+      record("lab: once acked, the next batch is new", !!nextB && nextB.id !== batch?.id && !nextB.s.some((s) => batch?.sessions.some((x) => x.start === s)), String(next));
+      const settings = await evaluate(cdp, "window.__TAURI_INTERNALS__.invoke('tracker_settings', {}).then((v) => JSON.stringify(v), (e) => 'refused: ' + e)");
+      record("lab: tracker_settings answers with the notice and the apps seen", typeof settings === "string" && settings.includes("never records window titles") && settings.includes("lab-two.exe"), String(settings).slice(0, 200));
+      // the "Apps to ignore" panel the tray opens (drawn by bridge.js): looked at, then closed without saving (Save would
+      // write the ignore list, which is one per Windows user, not per server)
+      await evaluate(cdp, "window.dispatchEvent(new Event('ols-ignore-apps')); 'ok'");
+      await sleep(1500);
+      const panel = await evaluate(cdp, "(document.getElementById('ols-ignore-apps') || {}).innerText || 'no panel'");
+      record("lab: the Apps to ignore panel shows the notice and the apps seen", typeof panel === "string" && panel.includes("never records window titles") && panel.includes("lab-one.exe"), String(panel).slice(0, 160));
+      record("lab: picture of the Apps to ignore panel", true, await shot(cdp, "lab-ignore-apps.png"));
+      await evaluate(cdp, "[...document.querySelectorAll('#ols-ignore-apps button')].find((b) => b.textContent === 'Close')?.click(); 'ok'");
+
+      // QR pairing the way the pinned SPA's PairPage.join makes its calls (follow-up 2): the poll hands over a token,
+      // tradeTokenForSession sends its stand-in, then account calls go without a bearer (the "cookie session"). The
+      // fake server spends a traded token as API.md says, so a trade that reached it would fail the restart check.
+      // (The pairing screens themselves aren't driven: approving needs a claiming device's crypto, which the fake
+      // server doesn't have.)
+      const poll = await evaluate(cdp, "fetch('/api/pair/wincheck-pair', { headers: { 'X-Pair-Secret': 'wincheck' } }).then(r => r.text())");
+      const pairStandIn = (() => { try { return JSON.parse(poll).token; } catch { return null; } })();
+      record("lab: pairing poll gives the page a stand-in", typeof pairStandIn === "string" && !poll.includes(fake.paired.split(".")[2]), String(pairStandIn));
+      const trade = await evaluate(cdp, `fetch('/api/auth/token/session', { method: 'POST', headers: { Authorization: ${JSON.stringify(`Bearer ${pairStandIn}`)}, Accept: 'application/json' }, credentials: 'same-origin' }).then(r => r.status)`);
+      record("lab: the trade is answered by the app, not spent on the server", trade === 204 && fake.state.trades === 0, `${trade}, ${fake.state.trades} trade(s) reached the server`);
+      record("lab: the paired token is in Credential Manager", credentialThere(target), target);
+      const meNow = await evaluate(cdp, "fetch('/api/auth/me').then(r => r.status)");
+      record("lab: account call after pairing (200)", meNow === 200, String(meNow));
+      const reg = await evaluate(cdp, "fetch('/api/devices', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Wincheck', kind: 'web', boxPub: 'a', signPub: 'b' }) }).then(r => r.status)");
+      record("lab: this computer registers on the paired token", reg === 201 && fake.tokens.get(fake.paired)?.device === true, String(reg));
+      cdp.close();
+      await stop(app);
+      await sleep(2000);
+      app = launch(labExe, env);
+      cdp = await labPage();
+      const meAfter = await evaluate(cdp, "fetch('/api/auth/me').then(r => r.status)");
+      const lastMe = fake.seen.filter((l) => l.startsWith("GET /api/auth/me ")).at(-1) ?? "";
+      record("lab: after a restart, a QR-paired desktop is still signed in (GET /api/auth/me 200)", meAfter === 200 && lastMe.endsWith("paired-token"), `${meAfter}, ${lastMe}`);
       cdp.close();
     } catch (e) {
       record("lab journey", false, e.message);
@@ -309,6 +452,279 @@ if (labExe) {
       await sleep(2000);
       rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 1000 });
     }
+  }
+}
+
+// ---- phase 4 (--lab): sync, presence and reminders against a fake server, the window hidden in the tray ----
+// The fake server answers the calls the pinned SPA makes as onelifestack-app docs/API.md says (an accounts-only server:
+// accounts, the vault check, devices, the relay and presence); everything else is 404 not_here. It can't open what the
+// relay carries (sealed with the account's data key), so it records who sent what and when.
+function syncServer() {
+  const log = []; // { at, method, path, session }
+  const sessions = new Map(); // cookie value -> { live, device }
+  const devices = new Map(); // id -> DeviceView (+ unlinked)
+  let check = null;
+  let n = 0;
+  const user = (u) => ({
+    id: "u-lab", email: u.email, displayName: u.displayName, emailVerified: true, onboardingCompleted: true, profile: {},
+    settings: {}, createdAt: new Date().toISOString(), role: "owner", selfPersonId: null,
+  });
+  let account = { email: "lab@example.invalid", displayName: "Lab" };
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const path = req.url.split("?")[0];
+      const cookie = (/(?:^|; )ols_session=([^;]+)/.exec(req.headers.cookie ?? "") ?? [])[1] ?? null;
+      const s = cookie ? sessions.get(cookie) : null;
+      const live = !!s?.live;
+      log.push({ at: Date.now(), method: req.method, path, session: cookie, live });
+      let body = {};
+      try { body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {}; } catch {}
+      const json = (status, o, extra = {}) => { res.writeHead(status, { "Content-Type": "application/json", ...extra }); res.end(o === undefined ? undefined : JSON.stringify(o)); };
+      const signedIn = (status = 201) => {
+        const id = `s-${++n}-${randomBytes(6).toString("hex")}`;
+        sessions.set(id, { live: true, device: null });
+        return json(status, user(account), { "Set-Cookie": `ols_session=${id}; Path=/; HttpOnly` });
+      };
+      const view = (d) => ({ id: d.id, name: d.name, kind: d.kind, boxPub: d.boxPub, signPub: d.signPub, sync: true, lastSeenAt: new Date().toISOString(), current: d.id === s?.device, live: !d.unlinked });
+      if (req.method === "GET" && path === "/api/auth/csrf") return json(200, { headerName: "X-XSRF-TOKEN", token: "lab-xsrf" }, { "Set-Cookie": "XSRF-TOKEN=lab-xsrf; Path=/" });
+      if (req.method === "GET" && path === "/api/auth/registration") return json(200, { mode: "open", ownerSetup: false });
+      if (req.method === "POST" && path === "/api/auth/register") {
+        account = { email: String(body.email ?? account.email), displayName: String(body.displayName ?? account.displayName) };
+        return signedIn(201);
+      }
+      if (req.method === "POST" && path === "/api/auth/login") return signedIn(200);
+      if (req.method === "POST" && path === "/api/auth/logout") { if (s) s.live = false; return json(204); }
+      if (req.method === "GET" && path === "/api/version") return json(200, { version: "lab" });
+      if (!live) return json(401, { code: "unauthorized" });
+      if (req.method === "GET" && (path === "/api/auth/me" || path === "/api/me")) return json(200, user(account));
+      if (req.method === "PATCH" && path.startsWith("/api/me/")) return json(200, user(account));
+      if (req.method === "POST" && path === "/api/me/onboarding") return json(200, user(account));
+      if (path === "/api/account/vault-check") {
+        if (req.method === "GET") return json(200, check ? { check } : {});
+        if (req.method === "PUT") { if (check) return json(409, { code: "exists" }); check = body.check; return json(204); }
+      }
+      if (path === "/api/devices" && (req.method === "GET" || req.method === "HEAD")) return json(200, [...devices.values()].filter((d) => !d.unlinked).map(view));
+      if (path === "/api/devices" && req.method === "POST") {
+        if (s.device) return json(409, { code: "already_registered" });
+        const d = { id: `dev-${++n}`, name: String(body.name ?? ""), kind: String(body.kind ?? ""), boxPub: body.boxPub, signPub: body.signPub, unlinked: false };
+        devices.set(d.id, d);
+        s.device = d.id;
+        return json(201, view(d));
+      }
+      if (req.method === "PATCH" && path.startsWith("/api/devices/")) {
+        const d = devices.get(path.slice("/api/devices/".length));
+        if (!d || d.unlinked) return json(404, { code: "not_found" });
+        if (typeof body.name === "string") d.name = body.name;
+        return json(200, view(d));
+      }
+      if (path.startsWith("/api/relay/")) {
+        if (!s.device) return json(409, { code: "no_device" });
+        if (req.method === "POST" && path === "/api/relay/batches") return json(202, { delivered: [] });
+        if (req.method === "GET" && path === "/api/relay/batches") return json(200, { items: [], more: false });
+        if (req.method === "POST" && path === "/api/relay/ack") return json(204);
+        if (req.method === "PUT" && path === "/api/relay/presence") return json(204);
+        if (req.method === "GET" && path === "/api/relay/presence") return json(200, []);
+      }
+      return json(404, { code: "not_here", detail: "This server only keeps accounts. Your records live on your devices." });
+    });
+  });
+  // the device is unlinked from another device: it is marked unlinked and its session ends (its calls get 401)
+  const unlink = (id) => {
+    const d = devices.get(id);
+    if (d) d.unlinked = true;
+    for (const s of sessions.values()) if (s.device === id) s.live = false;
+  };
+  return new Promise((ok) => server.listen(0, "127.0.0.1", () => ok({ server, origin: `http://127.0.0.1:${server.address().port}`, log, devices, unlink })));
+}
+
+const pageState = (cdp) => evaluate(cdp, "JSON.stringify({ path: location.pathname, text: document.body ? document.body.innerText : '' })").then((s) => (s ? JSON.parse(s) : { path: "", text: "" }));
+async function waitFor(cdp, test, what, timeoutMs = 60000) {
+  const end = Date.now() + timeoutMs;
+  let v;
+  while (Date.now() < end) {
+    try { v = await pageState(cdp); } catch { v = null; }
+    if (v && test(v)) return v;
+    await sleep(500);
+  }
+  throw new Error(`waited for ${what}; page ${v?.path}: ${(v?.text ?? "").slice(0, 300).replace(/\s+/g, " ")}`);
+}
+// a click on the button or link whose own text is exactly `label` (false when there is none)
+const clickIf = (cdp, label) => evaluate(cdp, `(() => {
+  const el = [...document.querySelectorAll("button, a")].find((b) => b.innerText.trim() === ${JSON.stringify(label)} && !b.disabled);
+  if (!el) return false;
+  el.click();
+  return true;
+})()`);
+async function click(cdp, label) {
+  if (!(await clickIf(cdp, label))) throw new Error(`no "${label}" to click`);
+}
+// types into the field labelled `label` the way React notices (the native setter, then input and change events)
+async function fill(cdp, label, value) {
+  const ok = await evaluate(cdp, `(() => {
+    const l = [...document.querySelectorAll("label")].find((x) => x.innerText.trim().startsWith(${JSON.stringify(label)}));
+    const el = l && (l.htmlFor ? document.getElementById(l.htmlFor) : l.querySelector("input, textarea, select"));
+    if (!el) return false;
+    const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : el instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, "value").set.call(el, ${JSON.stringify(value)});
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    return true;
+  })()`);
+  if (!ok) throw new Error(`no field "${label}"`);
+}
+// the SPA's own router, without a reload (a reload locks the vault)
+const go = (cdp, path) => evaluate(cdp, `history.pushState({}, "", ${JSON.stringify(path)}); dispatchEvent(new PopStateEvent("popstate")); "ok"`);
+
+if (labExe && existsSync(labExe)) {
+  const sync = await syncServer();
+  const target = `com.onelifestack.desktop/${sync.origin}`;
+  const lines = [];
+  const after = (t, re) => lines.find((l) => l.at >= t && re.test(l.line));
+  const env = {
+    OLS_API_BASE: sync.origin,
+    OLS_TRACKER_SCRIPT: "lab-one.exe,lab-two.exe", // two apps in front by turns, with input (debug builds only)
+    OLS_TRACKING_CONSENT: "allow", // this run's answer to "may OneLifeStack track?", never stored
+    OLS_TOAST_ANSWER: "done", // presses Done on each toast after a few seconds, through the toast's own path
+  };
+  deleteCredential(target);
+  let app;
+  let cdp;
+  try {
+    rmSync(scratch, { recursive: true, force: true });
+    mkdirSync(scratch, { recursive: true });
+    app = launch(labExe, env, lines);
+    cdp = await connect((await pageTarget()).webSocketDebuggerUrl);
+
+    // ---- in: a new account, the vault's set-up (recovery words), screen time's onboarding ----
+    await waitFor(cdp, (v) => v.text.includes(WELCOME), "Welcome");
+    await click(cdp, "Create account");
+    await waitFor(cdp, (v) => v.text.includes("Password"), "the sign-up form");
+    await fill(cdp, "Your name", "Lab Check");
+    await fill(cdp, "Email address", "lab@example.invalid");
+    await fill(cdp, "Password", `Lab-${randomBytes(12).toString("base64url")}!9`);
+    await click(cdp, "Create account");
+    await waitFor(cdp, (v) => /Continue/.test(v.text), "the vault set-up", 90000);
+    await click(cdp, "Continue");
+    await waitFor(cdp, (v) => v.text.includes("I've written them down"), "the recovery words");
+    const words = JSON.parse(await evaluate(cdp, `JSON.stringify([...document.querySelectorAll('ol[aria-label="Recovery words"] li')].map((li) => li.innerText.trim().split(/\\s+/).pop()))`));
+    await click(cdp, "I've written them down");
+    await waitFor(cdp, (v) => v.text.includes("Word "), "the words check");
+    const asked = JSON.parse(await evaluate(cdp, `JSON.stringify([...document.querySelectorAll("label")].map((l) => l.innerText.trim()).filter((t) => /^Word \\d+/.test(t)).map((t) => +t.match(/\\d+/)[0]))`));
+    for (const k of asked) await fill(cdp, `Word ${k}`, words[k - 1]);
+    await click(cdp, "Continue");
+    // the screens after it (a passkey offer, screen time's onboarding), each answered the way a person in a hurry
+    // would; "Allow notifications" is the SPA's own question, answered yes
+    const passed = [];
+    const end = Date.now() + 180000;
+    for (;;) {
+      if (Date.now() > end) throw new Error(`stuck after the words: ${passed.join(" > ")}`);
+      const v = await pageState(cdp).catch(() => null);
+      if (!v) { await sleep(500); continue; }
+      if (sync.devices.size && /(^\/$|^\/home)/.test(v.path) && !/Continue|Skip for now|Go to Home/.test(v.text)) break;
+      if (v.text.includes("Allow notifications") && (await clickIf(cdp, "Allow notifications"))) { passed.push("allowed notifications"); await sleep(500); continue; }
+      let did = null;
+      for (const label of ["Not now", "Skip for now", "Go to Home", "Continue", "Maybe later", "Skip"]) {
+        if (await clickIf(cdp, label)) { did = label; break; }
+      }
+      if (did) passed.push(`${v.path} ${did}`);
+      await sleep(did ? 1200 : 500);
+    }
+    const dev = [...sync.devices.values()].at(-1);
+    record("phase 4: signed up, vault set up, this computer registered as a desktop", dev?.kind === "desktop", `${dev?.kind} ${dev?.name}; ${passed.join(" > ")}`);
+    const allowed = await evaluate(cdp, "Notification.permission");
+    record("phase 4: notifications allowed through the SPA's own question", allowed === "granted", String(allowed));
+    record("phase 4: the vault's idle lock is never on this computer", (await evaluate(cdp, "localStorage.getItem('ols.vault.lockAfter')")) === "never");
+
+    // ---- tracked minutes reach the page's store (the SPA pulls tracker_take: on the nudge, at start, every 5 min) ----
+    const home = await waitFor(cdp, (v) => /lab-one|lab-two/.test(v.text), "the scripted apps on Home", 240000).catch((e) => ({ text: e.message }));
+    record("phase 4: tracked minutes reach the page's store (Home lists the tracked apps)", /lab-one|lab-two/.test(home.text), `${(home.text.match(/lab-(one|two)[^\n]*/g) ?? []).slice(0, 3).join(" | ")} ${await shot(cdp, "lab-home.png")}`);
+
+    // ---- the window closes to the tray; sync and presence go on ----
+    closeWindow(app);
+    const hidAt = Date.now();
+    await sleep(75000);
+    const hidden = sync.log.filter((l) => l.at >= hidAt);
+    const rounds = hidden.filter((l) => l.method === "GET" && l.path === "/api/relay/batches").length;
+    const pings = hidden.filter((l) => l.method === "PUT" && l.path === "/api/relay/presence").length;
+    record("phase 4: closed to the tray, the app runs on", app.exitCode === null);
+    record("phase 4: sync goes on with the window hidden (relay rounds in 75 s)", rounds >= 2, `${rounds} round(s), ${pings} presence ping(s), ${hidden.length} call(s)`);
+    record("phase 4: presence goes on with the window hidden (this computer's input, pings every 60 s)", pings >= 1, `${pings} ping(s)`);
+
+    // ---- a "break after N min" reminder, made in the SPA's own form while the window is hidden ----
+    await go(cdp, "/reminders/new");
+    await waitFor(cdp, (v) => v.text.includes("New reminder"), "the reminder form");
+    await fill(cdp, "Title", "Lab break");
+    await fill(cdp, "Message", "Stand up and stretch.");
+    await click(cdp, "After screen use");
+    await sleep(300);
+    // the form offers 30, 50, 60 or 90 minutes; the lab adds 1 to the same select (same field, same engine rule)
+    await evaluate(cdp, `(() => {
+      const l = [...document.querySelectorAll("label")].find((x) => x.innerText.trim().startsWith("After this long on screens"));
+      const sel = document.getElementById(l.htmlFor);
+      const o = document.createElement("option"); o.value = "1"; o.textContent = "1 minutes"; sel.appendChild(o);
+      return "ok";
+    })()`);
+    await fill(cdp, "After this long on screens", "1");
+    await fill(cdp, "From", "00:00");
+    await fill(cdp, "Until", "00:00");
+    const savedAt = Date.now();
+    await click(cdp, "Save");
+    await waitFor(cdp, (v) => v.path === "/reminders" && v.text.includes("Lab break"), "the reminder saved", 20000);
+    const shown = await (async () => {
+      const until = Date.now() + 150000;
+      while (Date.now() < until) { const l = after(savedAt, /^toast: shown /); if (l) return l; await sleep(500); }
+      return null;
+    })();
+    record("phase 4: the reminder fires as a Windows toast with the window hidden", !!shown && /\[Done, Snooze 10 min, Skip\]/.test(shown.line), shown?.line ?? "no toast within 150 s");
+    const popup = await evaluate(cdp, "(document.querySelector('[aria-live=\"polite\"]') || {}).innerText || ''");
+    record("phase 4: picture of the page's own pop-up", true, `${popup.replace(/\s+/g, " ").slice(0, 80)} ${await shot(cdp, "lab-reminder.png")}`);
+    const answered = shown ? await (async () => {
+      const until = Date.now() + 30000;
+      while (Date.now() < until) { const l = after(shown.at, /^toast: answered /); if (l) return l; await sleep(300); }
+      return null;
+    })() : null;
+    await sleep(12000);
+    const posted = answered ? sync.log.filter((l) => l.at >= answered.at && l.method === "POST" && l.path === "/api/relay/batches") : [];
+    const gone = !/Lab break/.test(await evaluate(cdp, "(document.querySelector('[aria-live=\"polite\"]') || {}).innerText || ''"));
+    record("phase 4: the toast's Done is the page's Done (its pop-up is answered)", !!answered && gone, `${answered?.line ?? "not answered"}; pop-up ${gone ? "gone" : "still there"}`);
+    record("phase 4: Done reaches the fake server (a sealed batch from this device after it)", posted.length >= 1, `${posted.length} batch(es) in 12 s after Done`);
+
+    // ---- unlinked from another device: sync's 401 wipes this computer and brings back Welcome ----
+    const unlinkedAt = Date.now();
+    sync.unlink(dev.id);
+    const wiped = await waitFor(cdp, (v) => v.text.includes(WELCOME), "Welcome after the unlink", 90000).catch((e) => ({ path: "", text: e.message }));
+    const revokedLine = after(unlinkedAt, /^revoked: /);
+    record("phase 4: an unlinked device is wiped and back at Welcome", wiped.text.includes(WELCOME) && !!revokedLine, `${wiped.path}; ${revokedLine?.line ?? "no revoke"} ${await shot(cdp, "lab-revoked.png")}`);
+    // what the page kept is gone: the notifications answer is back to "default"; what is there now is only what a
+    // fresh start writes (desktop.js's lock default, the SPA's look defaults)
+    const fresh = ["ols.vault.lockAfter", "ols.look", "ols.accent", "ols.textSize", "ols.theme"];
+    const lsLeft = JSON.parse(await evaluate(cdp, "JSON.stringify(Object.keys(localStorage))")).filter((k) => !fresh.includes(k));
+    const perm = await evaluate(cdp, "Notification.permission");
+    record("phase 4: the page's storage was cleared (the notifications answer is gone)", lsLeft.length === 0 && perm === "default", `${perm}; left: ${lsLeft.join(",") || "only a fresh start's"}`);
+    record("phase 4: no Credential Manager entry for this server", !credentialThere(target), target);
+    await sleep(35000);
+    const late = sync.log.filter((l) => l.at >= Date.now() - 30000 && l.path.startsWith("/api/relay/")).length;
+    record("phase 4: nothing syncs after the wipe", late === 0, `${late} relay call(s) in the last 30 s`);
+    // after a restart: Welcome again (no vault, no session came back)
+    cdp.close();
+    await stop(app);
+    await sleep(2000);
+    app = launch(labExe, env, lines);
+    cdp = await connect((await pageTarget()).webSocketDebuggerUrl);
+    const again = await waitFor(cdp, (v) => v.text.includes(WELCOME), "Welcome after a restart", 60000).catch((e) => ({ text: e.message }));
+    record("phase 4: after a restart, still Welcome (nothing came back)", again.text.includes(WELCOME));
+  } catch (e) {
+    record("phase 4 journey", false, e.message);
+    if (cdp) await shot(cdp, "lab-phase4-fail.png").catch(() => {});
+  } finally {
+    cdp?.close();
+    if (app) await stop(app);
+    deleteCredential(target);
+    sync.server.close();
+    await sleep(2000);
+    rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 1000 });
   }
 }
 

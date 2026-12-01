@@ -1,76 +1,79 @@
 # Status (2026-12-01)
 ## Owner, read first
-- **Nothing on this branch's phase 2 commits was compiled, tested or run.** The session that wrote them could not run
-  `cargo`, `npm` or the fetch script (each needed approval it could not get). `cargo test`, clippy, the release build
-  and `lab/wincheck.mjs` are all **not run**. Run them on the Predator before merging (commands under "Checks to run").
-- The homelab snapshot's owner mix-up (2026-12-01) is the owner's to undo; `lab/accountcheck.mjs` stops at an ownerless
-  server unless `--may-own`. No sign-up was made on the snapshot for phase 2; live pairing is **not proven live**.
-## Resume here
-Phase 2 (sign in and device, issue #5) on `feat/issue-5`, on top of `feat/issue-3` (PR #4, merged in here; this branch
-supersedes it). Next: run the checks below, then the onboarding screens (waiting on the SPA and canvas wording).
-## What phase 2 changed
-- **Token in Credential Manager** (`src-tauri/src/tokens.rs`): the device (sync) token is a generic credential,
-  target `com.onelifestack.desktop/<server origin>` (DPAPI, this Windows user), via `windows-sys` CredWriteW/CredReadW/
-  CredDeleteW. Loaded at start, written through on change; a failing vault keeps the token for the run. Unit tests
-  cover store, load after a "restart", delete, one credential per server, a failing vault; one test uses the real
-  Credential Manager under a test-only target (`com.onelifestack.desktop.test/...`, never the app's name).
-- **Two slots.** The pairing token (`GET /api/pair/{id}`) lives in memory with its own stand-in
-  (`held-by-the-app-for-pairing` for an opaque token; a JWT keeps its claims, so the two differ anyway). It becomes the
-  device token only when this computer registers with it (`POST /api/devices` sent with the pairing stand-in, 2xx).
-  A trade for a cookie (`POST /api/auth/token/session`) spends it. A pairing never overwrites the sync token.
-- **Forgetting:** `DELETE /api/auth/session` (stop syncing), `POST /api/auth/logout` with a bearer, and a 401 to a
-  token that was sent forget that slot; for the device slot the credential is deleted (unlinked = 401). The account's
-  Sign out (the pinned SPA's cookie logout, no bearer) deletes it too and ends sync's session, but only when the jar
-  holds `ols_session`, so the window check's bare logout never deletes a stored credential.
-- **Review follow-ups (PR #4):** 1. every answer (any status, body bytes and headers) is searched for every token this
-  run has held and for a JWT signature alone, replaced by the stand-in; a leftover empties the body / drops the header.
-  Tested with a fake `/api/other` that echoes the token. 2. Opening the system browser asks first: "Open <host> in your
-  browser?" Open / Cancel, shown from Rust with the dialog plugin, so the window gets **no** dialog permission (narrower
-  than any plugin permission); one prompt at a time, at most one every 2 s (`nav::OpenGate`, tested). 3. Sign-out race:
-  the sign-out count is read before the token; a token call that comes back after a sign-out started doesn't store its
-  token and ends that session (best-effort `DELETE /api/auth/session`, no cookies; tested). 4. `credentials: "omit"`
-  goes to the native side and uses a client with no cookie jar (no XSRF from the jar either; tested). 5. `blob:` opens
-  (`window.open`, `target=_blank` links): **the app's own viewer**, a frame over the page with Close (and Esc). Chosen
-  over a temp file because a temp file would put decrypted vault files on disk in plain form. The frame is sandboxed
-  (an HTML/SVG file can't reach the page or the bridge); only a Blob typed `application/pdf` gets an unsandboxed frame
-  (the PDF viewer won't run sandboxed). 6. HEAD on
-  `/api/pair/{id}` is answered 405 by the bridge without reaching the server (the old test that HEAD carries a token
-  changed with the requirement).
-- **Device kind `desktop`:** the pinned SPA sends `kind: "web"` everywhere; the bridge rewrites exactly `"web"` to
-  `"desktop"` in `POST /api/devices` and `POST /api/pair` bodies (kind is not part of the 6-digit check). The SPA's own
-  local copy (`runtime.ts`) still says web.
-- `Date` now passes to the page (the SPA's re-bind reads the server's clock from it).
-- **Independent review** (diff 3c132e4..4e4595a, by reading; it could not compile either). It found no compile error,
-  but one (`*method` on an owned value) was found afterwards and fixed, so more may show on the first build. The
-  fixes after it (1e5d96d and later) were not reviewed again. Taken: a stale pairing stand-in no longer falls back to the sync token (the pairing page's clean-up could have
-  signed sync out); a pairing never replaces a sync token already present; the viewer frame is sandboxed; a 401 is not
-  a sign-out (it no longer throws away a refresh on its way); a pairing refresh racing its sign-out isn't kept; a
-  confirm that never answers stops blocking after 60 s. Left: redaction matches exact bytes (a JSON- or
-  percent-escaped opaque token would pass; JWTs have nothing to escape); a 401 forgets the token without ending its
-  session; the dialog has no parent window; `OkCancelCustom` needs a recent tauri-plugin-dialog 2.x.
+- Phase 4 (sync, presence, reminders; issue #9) on `feat/issue-9`, on top of `feat/issue-7` (PR #8, merged in here;
+  this branch supersedes it). PR #8's review follow-ups 1–12, the web side's take follow-up and the nudge ruling come
+  first, each in its own commit with a test. SPA pin moved to onelifestack-app `develop` `28e651b3` (#767: the page
+  pulls `tracker_take`, registers as `desktop`, sets `usageUntil` on an empty take).
+- **Your call: the vault's idle lock is "never" on this computer by default** (`desktop.js`, only when no choice was
+  made; Settings still changes it). A locked vault stops sync, presence and reminders until someone unlocks it, so with
+  the SPA's 5-minute default the tray would go quiet 5 minutes after the window closed. Windows' own lock screen still
+  guards the computer. Say if you'd rather keep 5 minutes.
+- **Your call: a revoked token wipes, as the issue says, though the SPA's own rule is softer.** The SPA treats a 401 as
+  "sign in again" and erases only an unlink it has confirmed (`screentime/runtime.ts`). Here a 401 on sync with this
+  computer's sign-in wipes at once: an unlink, but also "sign out everywhere", a password change or an ended session,
+  unsynced changes included. Races are closed (no wipe for a token a refresh replaced, or during a sign-out). Say if
+  it should first confirm the unlink (sign in again, then check the device list).
+- **"The snapshot's browser sees the minutes / the Done": not proven against the snapshot (unowned).** Proven against
+  the fake server: Home lists the tracked apps (`lab/shots/lab-home.png`), the sealed batches arrive. Checks below
+  (run here on 2026-12-01, Predator, worker session, real SPA `28e651b3` in `dist/`).
+## Phase 4: what runs where
+- **Hidden in the tray.** Closing the window hides it (as before); the page goes on running. Measured with
+  `lab/probe-hidden.mjs` (WM_CLOSE, like the X button): the hidden page stays `visibilityState: visible` with full-rate
+  timers past 7 minutes, so the SPA's own loop (sync every 30 s, presence every 60 s, reminders every 15 s) runs on with
+  no visibility override and no WebView2 flags. Quit ends the process (after the tracker's last take), so all of it stops.
+- **Presence.** In use = input in the last 2 min, anywhere on the computer: the tracker's 5 s idle reading
+  (`presence.rs`) tells the page when there was input (`window.__olsInput` → a window `mousemove`, which the SPA's
+  activity counts and its vault lock doesn't). Runs whether tracking is allowed or not; nothing is recorded.
+- **Reminders as toasts.** The SPA's engine decides (unchanged). `desktop.js` stands in for `Notification`: permission
+  is the answer to the SPA's own "Allow notifications" (onboarding, Settings), kept in the page's storage; a reminder
+  becomes a Windows toast (`toast.rs`, scenario "reminder": it stays until answered) with the page pop-up's buttons
+  (Done only when it counts). A press presses the same button on the page's pop-up, so the SPA records it and syncs it
+  like a click. A click on the toast opens the window. A notification with no pop-up (Focus) is a plain toast.
+- **Revoked.** A 401 on a sync call (`/api/relay/…`, `/api/devices…`) carrying this computer's token or session cookie
+  (`revoke.rs`): the token, the cookie jar, the tracker's records and the settings in Credential Manager go, the page
+  goes to `about:blank`, WebView2 clears its data (vault, storage, cookies), then the start page: Welcome. The same 401
+  comes after "sign out everywhere" or a password change: those wipe this computer too (unsynced changes included).
+  The lab's fake server never deletes the settings (this Windows user shares them with the real app).
+- **New capability:** `allow-reminder-toast` only (the page asks for a toast). `tauri-winrt-notification` (the Windows
+  half of tauri-plugin-notification, which has no action buttons on desktop) is used from Rust; no plugin permission.
+## PR #8 follow-ups (what changed)
+1 Sign-out keeps the token only on a 4xx. 2 Tracking off until allowed (Credential Manager `settings/tracking`; native
+confirm with exactly `NOTICE`, also on the `--minimized` start; tray "Turn on tracking…"). 3 Quit and Windows
+end-session close the open session, nudge and wait ≤ 3 s for the last take; the open session is flushed every minute.
+4 One-sample sessions dropped (the test fails without the filter). 5 An hour or midnight split is one session record.
+6 Sleep and the lock screen end a session at the last input. 7 Per-piece UTC offset (DST). 8 A refresh with no slot gets
+a stand-in that maps to no slot. 9 A failed Credential Manager delete leaves a tombstone, deleted at the next start.
+10 Copies get `Zone.Identifier` ZoneId=3; a type with no app here stays in the viewer. 11 The titles test covers
+`tracking.rs` and titles asked for by message. 12 A pause survives a restart. Web: a take hands out the open session's
+seconds up to the last input (option 1, not `recordedUntil`). Ruling: the nudge stops after 3 with no pull.
+## Checks
+- `cargo test --workspace` 141 passed; `cargo clippy --workspace --all-targets -- -D warnings` clean; `npm run test:js`
+  9/9 (desktop.js: the toast's buttons and presses, ids across reloads, permission, lock default, and input into the
+  pinned SPA's own `activity.ts`: idle 2 min after the last input).
+- Independent review (by reading): fixed its four Important findings (a cancelled shutdown stopped tracking; a late
+  401 after a refresh or a sign-out wiped; the start page loaded before WebView2's clear was done; the wipe trigger,
+  narrowed by the races and put to you above) and minors (toast ids per page load, ≤ 6 toasts a minute, a debug build
+  never clears the real profile, settings tombstone, file copies deleted at shutdown, presence test on real code).
+- Release build (`npm run tauri build`, unsigned NSIS) + debug build with `--lab`: `npm run wincheck -- --lab
+  target/debug/onelifestack-desktop.exe` **71/71**, including phase 4 on the fake server: signed up, vault set up,
+  registered as `desktop`; tracked apps on Home; closed to the tray, 8 relay rounds and a presence ping in 75 s; a
+  "break after 1 min" reminder (the lab adds 1 to the form's 30/50/60/90) fires a toast with the window hidden, its Done
+  answers the page's pop-up and a sealed batch reaches the server; an unlink wipes (no credential, storage cleared, no
+  sync after) and Welcome, still Welcome after a restart. Run again after the review fixes: 71/71. Console: the old lab
+  part's fake has no vault check (2 errors); the viewer's sandbox blocks a frame's script (the check); the revoke's
+  navigation drops an in-flight call (2 Tauri warnings). Pictures looked at: `lab/shots/lab-*.png`.
 ## Not done (and why)
-- **Onboarding for a device added by QR** (name, then start at login + notifications): needs screens in the SPA and the
-  canvas's wording, neither of which is in this repo or onelifestack-app's docs. Start at login stays off.
-- **Paired desktop after a restart:** the pinned SPA trades the pairing token for a cookie session; the jar is in memory,
-  so the account session ends at Quit (sync's own token survives). Needs an SPA change (the desktop keeps the app
-  token) and a new pin. Cookies are deliberately not written to a file.
-- Live pairing with a browser on the snapshot: needs credentials or an invite from the owner (issue comment).
-## Checks to run (not run)
-1. `scripts/fetch-spa.sh --placeholder`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`.
-   New crates (`tauri-plugin-dialog`, `windows-sys` features) update Cargo.lock on first build; commit it.
-   `credential_manager_stores_loads_and_deletes` writes the real Credential Manager (test target): on a runner that
-   runs as a service account without a loaded profile, CredWriteW can fail (Windows error 1312); read a red `rust` job
-   with that in mind.
-2. Release build (`npm run tauri build`), then `node lab/wincheck.mjs` (adds: blob viewer, HEAD 405).
-3. `cargo build -p onelifestack-desktop --features custom-protocol` (debug, reads `OLS_API_BASE`), then `node lab/wincheck.mjs --lab
-   target/debug/onelifestack-desktop.exe`: sign in against a local fake server, token in Credential Manager (cmdkey),
-   echo redacted, Quit, start, `/api/auth/me` through the bridge 200 with the real token, stop syncing deletes it.
-   The release build can't do this part: it always talks to its built-in server, by design.
+- Snapshot proof (unowned, see above). Clicking a real toast: nobody at the keyboard; the lab answers through the same
+  path a press takes (`OLS_TOAST_ANSWER`, debug builds only) and the Rust/JS tests cover the mapping.
+- Toasts from the installed app (its identifier as AppUserModelID, as tauri-plugin-notification relies on): not seen
+  on an installed build here (phase 5). `desk gate --no-build`: needs approval in this worker session; not run.
 ## Known limits
-- The bridge patches `fetch` only (not XHR, EventSource, beacons or `/api` links); 30 s timeout; abort does not cancel
-  the native request; no body size cap. The local-host check in nav.rs goes by name, not DNS.
-- Unknown page bearers get the device token (as in phase 1); only the exact pairing stand-in gets the pairing token.
-- A wincheck on a machine where the owner has a stored homelab token sees 200 instead of 401 on the bearer checks.
+- Every start still needs the vault unlocked (words or passkey: the SPA's rule; the data key is not stored by the shell,
+  that needs an SPA hook). Until then a `--minimized` start runs no sync, presence or reminders.
+- A native toast answered in the window stays in Action Center; its buttons then do nothing. Two reminders due at once
+  with the same title and message: a toast's press goes to the first pop-up.
+- Bridge: `fetch` only, 30 s timeout, abort doesn't cancel, no body cap; its fake-server tests run one at a time.
+  Credential Manager is per Windows user (wincheck's scratch profile doesn't isolate it). UWP apps count as their host.
 ## Waiting on the owner
-- CI secret `OLS_SPA_TOKEN` (the installer job fails until it is set; expected); code signing (builds are unsigned).
-- Credentials or an invite for a live pairing check on the snapshot; the canvas wording for onboarding.
+- CI secret `OLS_SPA_TOKEN` (installer job fails until set; expected); code signing; the two calls at the top; a
+  snapshot account or invite.

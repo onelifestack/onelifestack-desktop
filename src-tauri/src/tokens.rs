@@ -69,8 +69,9 @@ pub trait Vault: Send + Sync {
     fn delete(&self, target: &str) -> Result<(), String>;
 }
 
-/// The device slot: loaded from the vault once at start, written through on every change. A vault failure is logged and
-/// the token is still kept for this run (sync works until Quit, as before).
+/// The device slot: loaded from the vault once at start, written through on every change. A vault failure is logged
+/// with the target name and leaves the slot empty (sync asks to sign in again), so what is used and what a restart
+/// loads never differ.
 pub struct PersistentTokenStore<V: Vault> {
     vault: V,
     target: String,
@@ -78,12 +79,33 @@ pub struct PersistentTokenStore<V: Vault> {
 }
 
 impl<V: Vault> PersistentTokenStore<V> {
+    /// An empty secret is a tombstone (a delete that failed): it counts as none, and the delete is tried again now.
     pub fn load(vault: V, target: String) -> Self {
-        let token = vault.read(&target).unwrap_or_else(|e| {
-            eprintln!("token store: reading {target}: {e}");
-            None
-        });
+        let token = match vault.read(&target) {
+            Ok(Some(t)) if t.is_empty() => {
+                if let Err(e) = vault.delete(&target) {
+                    eprintln!("token store: deleting the tombstone {target}: {e}");
+                }
+                None
+            }
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("token store: reading {target}: {e}");
+                None
+            }
+        };
         Self { vault, target, cache: Mutex::new(token) }
+    }
+
+    /// Deletes the credential; when Windows refuses, writes an empty one over it (a tombstone, deleted at the next
+    /// start), so a restart never loads a token that was signed out.
+    fn erase(&self) {
+        if let Err(e) = self.vault.delete(&self.target) {
+            eprintln!("token store: deleting {}: {e}; writing a tombstone", self.target);
+            if let Err(e) = self.vault.write(&self.target, "") {
+                eprintln!("token store: the tombstone for {} failed too: {e}", self.target);
+            }
+        }
     }
 }
 
@@ -91,17 +113,26 @@ impl<V: Vault> TokenStore for PersistentTokenStore<V> {
     fn get(&self) -> Option<String> {
         self.cache.lock().map(|t| t.clone()).unwrap_or_else(|p| p.into_inner().clone())
     }
+    /// A failed write leaves the slot empty and deletes what the vault held before (else a restart would bring back an
+    /// older token than the one in use); a failed delete is logged with the target, and the slot is empty all the same.
     fn set(&self, token: Option<String>) {
         // the lock is held across the write, so the vault ends up with the last value set
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        let r = match &token {
-            Some(t) => self.vault.write(&self.target, t),
-            None => self.vault.delete(&self.target),
+        let kept = match &token {
+            Some(t) => match self.vault.write(&self.target, t) {
+                Ok(()) => token,
+                Err(e) => {
+                    eprintln!("token store: writing {}: {e}; the token is not kept", self.target);
+                    self.erase();
+                    None
+                }
+            },
+            None => {
+                self.erase();
+                None
+            }
         };
-        if let Err(e) = r {
-            eprintln!("token store: {} {}: {e}", if token.is_some() { "writing" } else { "deleting" }, self.target);
-        }
-        *cache = token;
+        *cache = kept;
     }
 }
 
@@ -183,9 +214,7 @@ mod wincred {
             CredFree(found as *const _);
             b
         };
-        if bytes.is_empty() {
-            return Ok(None);
-        }
+        // an empty secret is a tombstone (PersistentTokenStore::erase): handed back as "", so the store deletes it
         String::from_utf8(bytes).map(Some).map_err(|_| "the stored token is not text".to_string())
     }
 
@@ -304,13 +333,77 @@ mod tests {
     }
 
     #[test]
-    fn a_vault_that_fails_still_keeps_the_token_for_this_run() {
+    fn a_vault_that_fails_keeps_no_token() {
+        // follow-up 10 (replaces "still keeps the token for this run"): a token Credential Manager didn't take is not
+        // used either, so what is in use and what comes back after a restart can't differ
         let s = PersistentTokenStore::load(BrokenVault, "t".into());
         assert_eq!(s.get(), None);
         s.set(Some("k".into()));
-        assert_eq!(s.get().as_deref(), Some("k"));
+        assert_eq!(s.get(), None);
         s.set(None);
         assert_eq!(s.get(), None);
+    }
+
+    /// Writes fail, reads and deletes work: the old credential is there from before.
+    #[derive(Clone, Default)]
+    struct WriteFails(FakeVault);
+    impl Vault for WriteFails {
+        fn read(&self, target: &str) -> Result<Option<String>, String> {
+            self.0.read(target)
+        }
+        fn write(&self, _: &str, _: &str) -> Result<(), String> {
+            Err("Windows error 1312".into())
+        }
+        fn delete(&self, target: &str) -> Result<(), String> {
+            self.0.delete(target)
+        }
+    }
+
+    #[test]
+    fn a_failed_write_clears_the_slot_and_deletes_the_old_credential() {
+        let v = WriteFails::default();
+        v.0.write("t/w", "old-token").unwrap();
+        let s = PersistentTokenStore::load(v.clone(), "t/w".into());
+        assert_eq!(s.get().as_deref(), Some("old-token"));
+        s.set(Some("new-token".into()));
+        assert_eq!(s.get(), None, "a token the vault didn't take is not used");
+        assert_eq!(v.read("t/w"), Ok(None), "the old token would come back after a restart");
+        assert_eq!(PersistentTokenStore::load(v, "t/w".into()).get(), None);
+    }
+
+    /// Deletes fail while `failing` is set; reads and writes work.
+    #[derive(Clone, Default)]
+    struct DeleteFails(FakeVault, Arc<std::sync::atomic::AtomicBool>);
+    impl Vault for DeleteFails {
+        fn read(&self, target: &str) -> Result<Option<String>, String> {
+            self.0.read(target)
+        }
+        fn write(&self, target: &str, secret: &str) -> Result<(), String> {
+            self.0.write(target, secret)
+        }
+        fn delete(&self, target: &str) -> Result<(), String> {
+            if self.1.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("Windows error 5".into());
+            }
+            self.0.delete(target)
+        }
+    }
+
+    #[test]
+    fn a_failed_delete_does_not_bring_the_token_back_after_a_restart() {
+        // PR #8 follow-up 9: the delete failed, so a tombstone (an empty secret) is written over it, and the next start
+        // treats it as none and deletes it then
+        let v = DeleteFails::default();
+        v.1.store(true, std::sync::atomic::Ordering::SeqCst);
+        let s = PersistentTokenStore::load(v.clone(), "t/d".into());
+        s.set(Some("signed-out-token-9d9d".into()));
+        s.set(None);
+        assert_eq!(s.get(), None);
+        assert_eq!(PersistentTokenStore::load(v.clone(), "t/d".into()).get(), None, "the token came back after a restart");
+        // the next start, deletes work again: the tombstone goes
+        v.1.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(PersistentTokenStore::load(v.clone(), "t/d".into()).get(), None);
+        assert!(v.0 .0.lock().unwrap().is_empty(), "the tombstone was left");
     }
 
     #[test]
@@ -336,5 +429,10 @@ mod tests {
         s.set(None);
         assert_eq!(wincred::read(&target), Ok(None));
         assert_eq!(wincred::delete(&target), Ok(()), "deleting what isn't there is fine");
+        // a tombstone (follow-up 9): read back as "", none to the store, and gone after the load
+        wincred::write(&target, "").unwrap();
+        assert_eq!(wincred::read(&target).unwrap().as_deref(), Some(""));
+        assert_eq!(PersistentTokenStore::load(CredentialManager, target.clone()).get(), None);
+        assert_eq!(wincred::read(&target), Ok(None));
     }
 }
