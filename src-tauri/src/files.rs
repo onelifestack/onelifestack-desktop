@@ -5,7 +5,8 @@
 //! The copy is decrypted data in a plain file, so it is kept short-lived: one folder per run under the app's local data
 //! folder (`open-files/<process id>`), written only after the person said Open, and the whole `open-files` folder is
 //! deleted when the app quits and again when it starts (a file an app still holds open is left for the next start).
-//! Only types with a known extension open; none of them runs code by itself.
+//! Only types with a known extension and a default app on this computer open (any other stays in the in-app viewer);
+//! none of them runs code by itself, and the copy carries Mark of the Web (`Zone.Identifier`, ZoneId=3).
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -95,11 +96,33 @@ pub fn clear(dir: &Path) {
     }
 }
 
-/// Writes the copy into `dir` (made if missing).
+/// Whether a vault file of this type opens outside, and with which app: its extension and this computer's default app
+/// for it. Errs for a type the viewer shows, one this never opens, and one with no app here (the page then shows its own
+/// viewer, rather than Windows asking which app to use).
+pub fn opens_outside(kind: &str, app_for: impl Fn(&str) -> Option<String>) -> Result<(&'static str, String), String> {
+    let ext = extension_for(kind).filter(|_| !shows_inline(kind)).ok_or_else(|| "no app for this type".to_string())?;
+    let app = app_for(ext).ok_or_else(|| "no app for this type here".to_string())?;
+    Ok((ext, app))
+}
+
+/// What marks a file as from the internet (zone 3), as a browser's download is: Office opens it in Protected View and
+/// SmartScreen checks it.
+pub const ZONE_IDENTIFIER: &str = "[ZoneTransfer]\r\nZoneId=3\r\n";
+
+/// Writes the copy into `dir` (made if missing), with its Zone.Identifier stream on Windows.
 pub fn write_copy(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let path = dir.join(name);
     std::fs::write(&path, bytes)?;
+    #[cfg(windows)]
+    {
+        // NTFS alternate data stream; a volume without streams (FAT) can't hold it: then the copy isn't opened
+        let zone = PathBuf::from(format!("{}:Zone.Identifier", path.display()));
+        if let Err(e) = std::fs::write(&zone, ZONE_IDENTIFIER) {
+            let _ = std::fs::remove_file(&path);
+            return Err(e);
+        }
+    }
     Ok(path)
 }
 
@@ -158,7 +181,7 @@ pub struct FileToOpen {
 /// own viewer instead) when the type is one this doesn't open; a prompt the gate holds back is dropped quietly.
 #[tauri::command]
 pub async fn open_file(app: AppHandle, file: FileToOpen) -> Result<(), String> {
-    let ext = extension_for(&file.kind).filter(|_| !shows_inline(&file.kind)).ok_or_else(|| "no app for this type".to_string())?;
+    let (ext, app_name) = opens_outside(&file.kind, default_app)?;
     let bytes = base64::engine::general_purpose::STANDARD.decode(&file.bytes).map_err(|_| "not base64".to_string())?;
     if bytes.len() > MAX_BYTES {
         return Err("too large".into());
@@ -169,7 +192,7 @@ pub async fn open_file(app: AppHandle, file: FileToOpen) -> Result<(), String> {
     let name = app.state::<OpenFiles>().next_name(ext);
     let answer = app.clone();
     app.dialog()
-        .message(prompt_text(&name, default_app(ext).as_deref()))
+        .message(prompt_text(&name, Some(&app_name)))
         .title("OneLifeStack")
         .kind(MessageDialogKind::Info)
         .buttons(MessageDialogButtons::OkCancelCustom("Open".to_string(), "Cancel".to_string()))
@@ -240,6 +263,28 @@ mod tests {
         write_copy(&again.dir, "x.zip", b"z").unwrap();
         clear(&again.root);
         assert!(!again.root.exists());
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    #[test]
+    fn a_type_with_no_app_here_stays_in_the_viewer() {
+        // PR #8 follow-up 10: no default app for the type → an error, so the page shows its own viewer (bridge.js)
+        let docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+        assert_eq!(opens_outside(docx, |_| Some("Word".into())), Ok(("docx", "Word".to_string())));
+        assert!(opens_outside(docx, |_| None).is_err());
+        assert!(opens_outside("image/png", |_| Some("Photos".into())).is_err(), "the viewer shows it");
+        assert!(opens_outside("application/x-msdownload", |_| Some("x".into())).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_copy_is_marked_as_from_the_internet() {
+        // PR #8 follow-up 10: Mark of the Web (ZoneId=3), so Office opens it in Protected View and SmartScreen asks
+        let local = std::env::temp_dir().join(format!("ols-open-files-zone-{}", std::process::id()));
+        let path = write_copy(&local, "OneLifeStack file.docx", b"planted-file-bytes").unwrap();
+        let zone = std::fs::read_to_string(format!("{}:Zone.Identifier", path.display())).unwrap();
+        assert!(zone.contains("[ZoneTransfer]") && zone.contains("ZoneId=3"), "{zone}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"planted-file-bytes");
         let _ = std::fs::remove_dir_all(&local);
     }
 
