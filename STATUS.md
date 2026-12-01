@@ -22,6 +22,10 @@ Phase 1 (shell and the SPA) done on `feat/shell`. Next: phase 2, sign in and dev
 - Tray menu by hand (Open, Quit), close-to-tray, installing the setup, dark mode, scaling.
 - The canvas "Screen time · Desktop": not opened (the Docs connector was not permitted in this session). The look
   comes from the plan, the SPA's mark and the brief.
+- Second pass (2026-12-01, later): `desk gate --no-build`, `rustup component add clippy` and the Docs connector (for the
+  canvas) all needed approval this session and were not run. `cargo test` then failed before compiling: `rustc` "not
+  applicable to the stable-x86_64-pc-windows-msvc toolchain" (the local toolchain is broken or mid-update; not
+  repaired). The 19/19 and 12/12 above are from the first pass on this same code.
 ## Known limits (phase 1)
 - The bridge patches `fetch` only (not XHR, EventSource, beacons or `/api` links), carries text bodies only (no file
   uploads or downloads) and has a 30 s timeout. The cookie session is in memory: signing in lasts until Quit.
