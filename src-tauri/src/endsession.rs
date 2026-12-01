@@ -1,10 +1,10 @@
 //! Windows signing out, restarting or shutting down (PR #8 follow-up 3). The main window (hidden or not: every top-level
 //! window gets these) is subclassed for two messages:
-//! - `WM_QUERYENDSESSION`: the tracker's open session ends into the outbox and the page is nudged to take it; the
-//!   answer is always "go ahead" (nothing here holds Windows up);
-//! - `WM_ENDSESSION` (the session really ends): this thread keeps pumping messages, so the page's `tracker_take` still
-//!   gets answered, until the records are taken or [`crate::tracking::LAST_TAKE_WAIT`] is over. Windows ends the
-//!   process after this returns.
+//! - `WM_QUERYENDSESSION` (asked; it can still be cancelled): the open session's seconds so far go to the outbox and
+//!   the page is nudged; tracking goes on. The answer is always "go ahead" (nothing here holds Windows up);
+//! - `WM_ENDSESSION` with yes (the session really ends): the open session ends, the temporary file copies go, and this
+//!   thread keeps pumping messages, so the page's `tracker_take` still gets answered, until the records are taken or
+//!   [`crate::tracking::LAST_TAKE_WAIT`] is over. Windows ends the process after this returns.
 use tauri::AppHandle;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
@@ -30,12 +30,17 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _i
     // SAFETY: `data` is the AppHandle leaked in `watch`, alive for the whole run.
     let app = unsafe { &*(data as *const AppHandle) };
     match msg {
+        // only asked: the person can still cancel the shutdown, so tracking goes on (the open session is flushed)
         WM_QUERYENDSESSION => {
-            crate::tracking::finish(app);
+            crate::tracking::flush_now(app);
             1
         }
         WM_ENDSESSION if wp != 0 => {
             crate::tracking::finish(app);
+            // RunEvent::Exit never comes after this: the temporary file copies go now
+            if let Some(f) = tauri::Manager::try_state::<crate::files::OpenFiles>(app) {
+                crate::files::clear(&f.root);
+            }
             let until = std::time::Instant::now() + crate::tracking::LAST_TAKE_WAIT;
             while crate::tracking::waiting(app) && std::time::Instant::now() < until {
                 let mut m: MSG = unsafe { std::mem::zeroed() };

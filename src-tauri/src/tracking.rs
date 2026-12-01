@@ -296,6 +296,18 @@ pub const LAST_TAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(3
 /// The page's nudge: records wait (it calls `tracker_take`).
 pub const NUDGE_JS: &str = "window.dispatchEvent(new Event('olsscreentime'))";
 
+/// Windows asks whether it may end the session (it can still be cancelled): the open session's seconds so far go to
+/// the outbox and the page is nudged; tracking goes on.
+pub fn flush_now(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    if let Some(t) = app.try_state::<Tracking>() {
+        t.lock().settle(&zone);
+    }
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.eval(NUDGE_JS);
+    }
+}
+
 /// Quit or Windows shutting down: the open session ends into the outbox, and the page is nudged to take it.
 pub fn finish(app: &tauri::AppHandle) {
     use tauri::Manager;

@@ -272,7 +272,11 @@ mod tests {
         for msg in ["WM_QUERYENDSESSION =>", "WM_ENDSESSION if wp != 0 =>"] {
             assert!(end.contains(msg), "{msg}");
         }
-        assert!(end.matches("crate::tracking::finish(app)").count() >= 2);
+        // review: only the real end stops tracking; the ask (cancellable) only flushes
+        let ask = end.split("WM_QUERYENDSESSION =>").nth(1).unwrap().split("WM_ENDSESSION").next().unwrap();
+        assert!(ask.contains("flush_now(app)") && !ask.contains("finish(app)"));
+        let real = end.split("WM_ENDSESSION if wp != 0 =>").nth(1).unwrap();
+        assert!(real.contains("crate::tracking::finish(app)") && real.contains("files::clear"));
         assert!(lib.contains("endsession::watch("));
     }
 

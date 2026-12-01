@@ -790,6 +790,24 @@ mod tests {
     }
 
     #[test]
+    fn a_shutdown_that_is_cancelled_keeps_tracking() {
+        // review: Windows asks (WM_QUERYENDSESSION) before it ends the session, and the person can still cancel. The ask
+        // only flushes (settle); tracking stops at the real end (quit, WM_ENDSESSION with a yes)
+        let mut t = Tracker::new();
+        let s = DAY0 + 9 * 60 * MIN;
+        run(&mut t, s, s + 2 * MIN, app("code.exe"), |_| 0);
+        t.settle(IST);
+        let b = t.outbox.take(None);
+        assert_eq!(hours(&b), vec![("code.exe".into(), 9 * 60 * MIN, 115)]);
+        // cancelled: the app stays, and tracking goes on
+        run(&mut t, s + 2 * MIN, s + 3 * MIN, app("code.exe"), |_| 0);
+        t.sample(&Sample { at: s + 3 * MIN, app: None, idle_ms: 0 }, IST);
+        let b2 = t.take(Some(b.id), IST);
+        assert_eq!(hours(&b2), vec![("code.exe".into(), 9 * 60 * MIN, 65)]);
+        assert_eq!(sessions(&b2), vec![("code.exe".into(), 9 * 60 * MIN, 9 * 60 * MIN + 3 * MIN)]);
+    }
+
+    #[test]
     fn the_open_session_is_flushed_every_minute() {
         // PR #8 follow-up 3: a crash loses at most a minute. The loop settles the open session once a minute: the
         // outbox holds its seconds up to then, even with no take
