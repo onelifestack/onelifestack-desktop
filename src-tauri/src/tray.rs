@@ -1,5 +1,7 @@
 //! The tray icon: today's total (a line, not a button), "Pause tracking for 1 hour" / "Resume tracking", "Apps to
-//! ignore…", Open and Quit. A left click opens too. The tracker's loop keeps the first two current (`show_state`).
+//! ignore…", "Check for updates…" (it says "Update to <version>…" once a check found one), "About OneLifeStack…" (the
+//! version and "Unsigned preview build"), Open and Quit. A left click opens too. The tracker's loop keeps the first two
+//! current (`show_state`).
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, Wry};
@@ -11,6 +13,9 @@ pub enum Action {
     /// pause for an hour, or resume when paused
     PauseOrResume,
     IgnoreApps,
+    /// check for updates, or offer the one a check found
+    Update,
+    About,
 }
 
 pub const PAUSE: &str = "Pause tracking for 1 hour";
@@ -18,11 +23,21 @@ pub const RESUME: &str = "Resume tracking";
 /// While the person hasn't allowed tracking: asks again (the notice, Allow / Not now).
 pub const TURN_ON: &str = "Turn on tracking…";
 pub const IGNORE: &str = "Apps to ignore…";
+pub const CHECK: &str = "Check for updates…";
+pub const ABOUT: &str = "About OneLifeStack…";
 /// One hour, in ms.
 pub const PAUSE_MS: i64 = 3_600_000;
 
 /// The menu, top to bottom (id, label); "today" is not clickable.
-pub const ITEMS: &[(&str, &str)] = &[("today", "Today: 0 min"), ("pause", PAUSE), ("ignore", IGNORE), ("open", "Open"), ("quit", "Quit")];
+pub const ITEMS: &[(&str, &str)] = &[
+    ("today", "Today: 0 min"),
+    ("pause", PAUSE),
+    ("ignore", IGNORE),
+    ("update", CHECK),
+    ("about", ABOUT),
+    ("open", "Open"),
+    ("quit", "Quit"),
+];
 
 pub fn action(id: &str) -> Option<Action> {
     match id {
@@ -30,7 +45,17 @@ pub fn action(id: &str) -> Option<Action> {
         "quit" => Some(Action::Quit),
         "pause" => Some(Action::PauseOrResume),
         "ignore" => Some(Action::IgnoreApps),
+        "update" => Some(Action::Update),
+        "about" => Some(Action::About),
         _ => None,
+    }
+}
+
+/// The update item's words: check, or the version a check found.
+pub fn update_label(found: Option<&str>) -> String {
+    match found {
+        Some(v) => format!("Update to {v}…"),
+        None => CHECK.to_string(),
     }
 }
 
@@ -38,6 +63,23 @@ pub fn action(id: &str) -> Option<Action> {
 pub struct TrayItems {
     today: MenuItem<Wry>,
     pause: MenuItem<Wry>,
+    update: MenuItem<Wry>,
+}
+
+/// The update item after a check.
+pub fn show_update(app: &AppHandle, found: Option<&str>) {
+    if let Some(items) = app.try_state::<TrayItems>() {
+        let _ = items.update.set_text(update_label(found));
+    }
+}
+
+/// The update item: offer the update a check found, else check now (the answer is shown).
+fn update(app: &AppHandle) {
+    let found = app.state::<crate::update::Found>().0.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    match found {
+        Some(u) => crate::update::offer(app, u),
+        None => crate::update::check(app, true),
+    }
 }
 
 /// The pause item's words: off until allowed, then pause or resume.
@@ -112,12 +154,15 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
     let today = MenuItem::with_id(app, "today", ITEMS[0].1, false, None::<&str>)?;
     let pause = MenuItem::with_id(app, "pause", PAUSE, true, None::<&str>)?;
     let ignore = MenuItem::with_id(app, "ignore", IGNORE, true, None::<&str>)?;
+    let update = MenuItem::with_id(app, "update", CHECK, true, None::<&str>)?;
+    let about = MenuItem::with_id(app, "about", ABOUT, true, None::<&str>)?;
     let open = MenuItem::with_id(app, "open", "Open", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let line = PredefinedMenuItem::separator(app)?;
     let line2 = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&today, &line, &pause, &ignore, &line2, &open, &quit])?;
-    app.manage(TrayItems { today, pause });
+    let line3 = PredefinedMenuItem::separator(app)?;
+    let menu = Menu::with_items(app, &[&today, &line, &pause, &ignore, &line2, &update, &about, &line3, &open, &quit])?;
+    app.manage(TrayItems { today, pause, update });
     let mut tray = TrayIconBuilder::with_id("main")
         .tooltip("OneLifeStack")
         .menu(&menu)
@@ -127,6 +172,8 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
             Some(Action::Quit) => self::quit(app),
             Some(Action::PauseOrResume) => pause_or_resume(app),
             Some(Action::IgnoreApps) => ignore_apps(app),
+            Some(Action::Update) => self::update(app),
+            Some(Action::About) => crate::update::about(app),
             None => {}
         })
         .on_tray_icon_event(|tray, e| {
@@ -146,11 +193,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn menu_is_today_pause_ignore_open_quit() {
+    fn menu_is_today_pause_ignore_update_about_open_quit() {
         assert_eq!(
             ITEMS.iter().map(|(_, l)| *l).collect::<Vec<_>>(),
-            ["Today: 0 min", "Pause tracking for 1 hour", "Apps to ignore…", "Open", "Quit"]
+            ["Today: 0 min", "Pause tracking for 1 hour", "Apps to ignore…", "Check for updates…", "About OneLifeStack…", "Open", "Quit"]
         );
+        // phase 5: the update check and About (version, "Unsigned preview build")
+        assert_eq!(action("update"), Some(Action::Update));
+        assert_eq!(action("about"), Some(Action::About));
+        assert_eq!(update_label(None), "Check for updates…");
+        assert_eq!(update_label(Some("0.2.0")), "Update to 0.2.0…");
         assert_eq!(action("open"), Some(Action::Open));
         assert_eq!(action("quit"), Some(Action::Quit));
         assert_eq!(action("pause"), Some(Action::PauseOrResume));

@@ -18,6 +18,7 @@ pub mod tracker;
 pub mod tracker_win;
 pub mod tracking;
 pub mod tray;
+pub mod update;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -107,6 +108,8 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             if lab_quit(&args) {
                 tray::quit(app);
+            } else if update::lab_update(&args) {
+                update::check(app, true);
             } else {
                 focus_main(app)
             }
@@ -118,7 +121,8 @@ pub fn run() {
         // the "Open in your browser?" confirm, shown from Rust; the window has no dialog permission
         .plugin(tauri_plugin_dialog::init())
         .manage(nav::OpenGate::default())
-        .manage(std::sync::Mutex::new(toast::ToastGate::default()))        // the device token from Credential Manager (com.onelifestack.desktop/<server origin>), so sync works after a restart
+        .manage(std::sync::Mutex::new(toast::ToastGate::default()))
+        .manage(update::Found::default())        // the device token from Credential Manager (com.onelifestack.desktop/<server origin>), so sync works after a restart
         // and this computer's device id (com.onelifestack.desktop/device-id/<server origin>), so an unlink can be confirmed
         .manage(bridge::Bridge::with_stores(base.clone(), tokens::device_store(&base), tokens::device_id_store(&base)))
         .invoke_handler(tauri::generate_handler![
@@ -185,7 +189,9 @@ pub fn run() {
             // nothing is tracked until the person allows it: asked now when never answered, the autostart launch
             // (hidden in the tray) included (PR #8 follow-up 2)
             tracking::ask_consent_at_start(app.handle());
-            tray::refresh(app.handle());            // every 5 s from now on, window shown or not (the tray keeps it running); Quit ends it
+            tray::refresh(app.handle());
+            // the repo's releases, quietly: a newer version only shows on the tray ("Update to …"); phase 5
+            update::check(app.handle(), false);            // every 5 s from now on, window shown or not (the tray keeps it running); Quit ends it
             #[cfg(windows)]
             tracking::run_loop(app.handle().clone());
             Ok(())
@@ -209,6 +215,8 @@ pub fn run() {
                         // the window check's Quit (lab/wincheck.mjs --lab) reads this line
                         let taken = !tracking::waiting(&app);
                         eprintln!("quit: last take {} after {} ms", if taken { "taken" } else { "not taken" }, started.elapsed().as_millis());
+                        // an update to install (update.rs): its installer starts now, after the last take
+                        update::run_pending();
                         app.exit(0);
                     });
                 }
