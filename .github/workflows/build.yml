@@ -25,8 +25,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with: { toolchain: stable }
+      # predator-win has the stable toolchain installed; reinstalling it per job failed on reset downloads.
+      - name: Rust toolchain (preinstalled)
+        shell: bash
+        run: cargo --version && rustc --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with: { key: tests }
       - run: bash scripts/fetch-spa.sh --placeholder
@@ -39,10 +41,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: stable
-          components: clippy
+      # predator-win has the stable toolchain installed; reinstalling it per job failed on reset downloads.
+      - name: Rust toolchain (preinstalled)
+        shell: bash
+        run: cargo --version && rustc --version && cargo clippy --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with: { key: clippy }
       - run: bash scripts/fetch-spa.sh --placeholder
@@ -61,8 +63,10 @@ jobs:
         with: { persist-credentials: false }   # npm installs run third-party code
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with: { node-version: 22, cache: npm }
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with: { toolchain: stable }
+      # predator-win has the stable toolchain installed; reinstalling it per job failed on reset downloads.
+      - name: Rust toolchain (preinstalled)
+        shell: bash
+        run: cargo --version && rustc --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with: { key: installer }
       - name: SPA token
