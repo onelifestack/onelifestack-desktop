@@ -1,38 +1,49 @@
 # Status (2026-12-01)
 ## Resume here
-Phase 1 (shell and the SPA) done on `feat/shell`. Next: phase 2, sign in and device (plan 5).
-## Checked (on the Predator, 2026-12-01)
-- `scripts/fetch-spa.ps1` (Windows PowerShell 5.1) from an empty cache: `git init`, shallow fetch of 5fe69832
-  (SPA_COMMIT), `npm ci`, `build:device`, `dist/` filled. `scripts/fetch-spa.sh` (Git Bash) too. No token locally, so the
-  token path (CI only) is not exercised.
-- `cargo test --workspace`: 19 passed, 0 failed, 0 skipped.
-- `npm run tauri build -- --bundles nsis`: `OneLifeStack_0.1.0_x64-setup.exe` (9.4 MiB, unsigned), local build.
-- `lab/wincheck.mjs` on the local release exe, scratch webview profile: 12/12. Welcome at `/welcome`;
-  `GET /api/auth/me` through the bridge answers 401 from the homelab snapshot; csrf + `POST /api/auth/logout` answers
-  204 (not 403; not shown that the server would refuse it without the header); a second launch exits and the first
-  copy keeps running; Welcome again after a restart. Pictures looked at (lab/shots, not committed). No console errors.
-- Independent review of the diff: nothing serious in the bridge or Rust. Taken: the token leaves the environment before
-  the SPA's npm runs, goes to git through its environment config (no command line), masked in CI logs; installer job
-  skipped for Dependabot and fork PRs; checkout keeps no credentials.
+Phase 1 (shell and the SPA) plus the review fixes (issue #3) on `feat/issue-3`, which carries `feat/shell` and replaces
+PR #2. Next: phase 2, sign in and device (plan 5).
+## Fix 1 proof: the vault works in the window (Predator, 2026-12-01)
+- `lab/accountcheck.mjs` on the local release exe (CSP with `'wasm-unsafe-eval'`), scratch webview profile, against
+  https://homelab.tail38d2ad.ts.net:8445: Welcome, Create account, the register form (name, a throwaway
+  `desktop-check+1796096677454@example.com`, random password never kept), then the vault set-up "Step 1 of 6 · What it
+  does", Continue, "Your recovery words" with 12 real words (picture looked at), "I've written them down", words 3, 7
+  and 11 typed, Continue, and the next screen is "Unlock with this computer" (the passkey offer). 6/6, no console
+  errors or warnings.
+- Control: the same exe built with the old `script-src 'self'` refuses `WebAssembly.compile` in the page ("violates
+  the following Content Security policy directive ... 'unsafe-eval' is not an allowed source"). The fixed build
+  compiles it. Both are now in `lab/wincheck.mjs`.
+- A second sign-up was not possible afterwards: the homelab server's `/register` then answered "invite-only", so
+  `accountcheck` needs an invite (or an open server) to run again.
+## Checked (on the Predator, 2026-12-01, this branch)
+- `cargo test --workspace`: 32 passed, 0 failed, 0 skipped.
+- `cargo clippy --workspace --all-targets -- -D warnings`: clean (clippy is installed now).
+- `lab/wincheck.mjs` on the release exe: 20/20. Per start: Welcome; `/api/auth/me` 401 through the bridge; csrf +
+  POST 204; WebAssembly compiles; a non-UTF-8 POST body goes through the bridge; an absolute
+  `https://homelab...:8445/api/auth/me` with a page bearer goes through the bridge (401: the page's bearer is dropped,
+  no token stored); `https://example.com` refused by the CSP. One copy; Welcome after a restart. The window gets only
+  `allow-api-fetch` (no `core:default`) and the bridge works with that.
+- `scripts/fetch-spa.sh` from an empty cache (Git Bash): `dist/` with the SPA at 5fe69832.
+## How the bridge works now
+- Takes `/api/...` on the app origin and absolute URLs that begin with exactly the server's origin plus `/`; any other
+  origin, user info, port or scheme is refused in Rust. `connect-src` is unchanged (no server in it).
+- The page's `Authorization` is always dropped. When the page sent a bearer, the native side sends its own token from
+  `TokenStore` (in memory). It is captured from a 2xx answer to `POST /api/auth/token` or `/api/auth/token/refresh`
+  and cleared by `DELETE /api/auth/session`. The answer body still reaches the page unchanged (the pinned SPA keeps
+  the token in its config and checks its `sid` claim; hiding it is phase 2 work, with the SPA).
+- Bodies are base64 both ways. `Location` and `Content-Disposition` pass through; `Set-Cookie` never does.
 ## Not checked
-- clippy: not installed on the Predator's toolchain; CI runs it (own job).
-- CI itself: never run (not pushed). The installer job needs the `OLS_SPA_TOKEN` secret.
-- `desk gate --no-build`: not run (blocked by local permissions). The gate rules that apply are cargo tests instead
-  (CSP without eval, drag and drop off, per-user NSIS, `core:default`, one copy).
-- Tray menu by hand (Open, Quit), close-to-tray, installing the setup, dark mode, scaling.
-- The canvas "Screen time · Desktop": not opened (the Docs connector was not permitted in this session). The look
-  comes from the plan, the SPA's mark and the brief.
-- Second pass (2026-12-01, later): `desk gate --no-build`, `rustup component add clippy` and the Docs connector (for the
-  canvas) all needed approval this session and were not run. `cargo test` then failed before compiling: `rustc` "not
-  applicable to the stable-x86_64-pc-windows-msvc toolchain" (the local toolchain is broken or mid-update; not
-  repaired). The 19/19 and 12/12 above are from the first pass on this same code.
-## Known limits (phase 1)
-- The bridge patches `fetch` only (not XHR, EventSource, beacons or `/api` links), carries text bodies only (no file
-  uploads or downloads) and has a 30 s timeout. The cookie session is in memory: signing in lasts until Quit.
-  Phase 2 moves to a bearer token in Credential Manager.
-- CSP leaves out `'wasm-unsafe-eval'` (the pipeline gate refuses any "unsafe-eval" text). The vault's wasm (sql.js)
-  may need it in phase 2: settle that with the pipeline first.
+- Sync end to end (connect, push, pull) in the window: the SPA's sync was not run against the server. Unit tests cover
+  the token swap against a local fake server.
+- The navigation guard and new-window handling in the real window (they would open the system browser on the
+  owner's desktop); unit tests cover the decision. Start with `--minimized` (hidden in the tray) by hand.
+- `desk gate --no-build`: not run. Its `unsafe-eval` and `core:default` rules were written for the old setup: the
+  CSP now has `'wasm-unsafe-eval'` and the window has no `core:default`, both by the owner's instruction (issue #3).
+- Tray menu by hand, close-to-tray, installing the setup, dark mode, scaling. CI: cannot start (org billing).
+## Known limits
+- The token store is in memory: after Quit the stored token is gone, the SPA's copy is dropped by the bridge, so sync
+  answers 401 ("signed out") until a sign-in again. Phase 2: Credential Manager.
+- The bridge patches `fetch` only (not XHR, EventSource, beacons or `/api` links); 30 s timeout.
 - The pinned SPA does not read `VITE_OLS_SHELL` yet; the scripts set it anyway.
 ## Waiting on the owner
-- CI secret `OLS_SPA_TOKEN` (fine-grained, Contents: read on onelifestack-app only).
+- CI secret `OLS_SPA_TOKEN` (fine-grained, Contents: read on onelifestack-app only); org billing for hosted CI.
 - Code signing (builds are unsigned previews).

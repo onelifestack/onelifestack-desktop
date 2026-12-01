@@ -3,6 +3,9 @@
 //   1. the window shows the SPA's Welcome screen, reached through the /api bridge (GET /api/auth/me answers 401 from the server)
 //   2. a second launch exits and leaves one copy running
 //   3. after a restart, Welcome again
+// and on each start: WebAssembly compiles under the CSP (sql.js), a non-UTF-8 body goes through the bridge, an absolute
+// server URL goes through the bridge, and any other origin is refused.
+// The account journey (sign up, vault set-up, recovery words) is lab/accountcheck.mjs.
 // Pictures are the page's own (Page.captureScreenshot): never the screen. They land in lab/shots/.
 // Usage: node lab/wincheck.mjs [path\to\OneLifeStack.exe]   (default target/release/onelifestack-desktop.exe)
 import { spawn } from "node:child_process";
@@ -21,7 +24,8 @@ const consoleLines = [];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function record(name, ok, detail = "") {
   results.push({ name, ok, detail });
-  console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? ` - ${detail}` : ""}`);
+  const d = detail.length > 240 ? `${detail.slice(0, 240)}...` : detail;
+  console.log(`${ok ? "PASS" : "FAIL"} ${name}${d ? ` - ${d}` : ""}`);
 }
 
 function launch() {
@@ -107,6 +111,17 @@ async function run(label, child) {
     // cookie jar, so the server must not refuse it with 403. Logging out with no session changes nothing.
     const post = await evaluate(cdp, "fetch('/api/auth/csrf').then(() => fetch('/api/auth/logout', { method: 'POST', headers: { Accept: 'application/json' } })).then(r => r.status, e => 'rejected: ' + e)");
     record(`${label}: POST through the bridge passes CSRF (POST /api/auth/logout)`, typeof post === "number" && post !== 403 && post < 500, String(post));
+    // the device vault is sql.js (WebAssembly): the CSP must let the page compile wasm ('wasm-unsafe-eval')
+    const wasm = await evaluate(cdp, "WebAssembly.compile(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])).then(() => 'compiled', e => 'refused: ' + e.message)");
+    record(`${label}: WebAssembly compiles (the sql.js vault)`, wasm === "compiled", String(wasm));
+    // binary bodies through the bridge: a non-UTF-8 body goes out and the answer comes back as bytes (a 4xx is fine)
+    const bin = await evaluate(cdp, "fetch('/api/auth/me', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: new Uint8Array([255, 0, 128]) }).then(r => r.arrayBuffer().then(b => r.status + ' ' + b.byteLength + 'B'), e => 'rejected: ' + e)");
+    record(`${label}: binary body through the bridge`, typeof bin === "string" && !bin.startsWith("rejected"), String(bin));
+    // a sync-style call: absolute server URL with the page's own bearer; the bridge strips it (no token stored yet: 401)
+    const server = await evaluate(cdp, "fetch('https://homelab.tail38d2ad.ts.net:8445/api/auth/me', { headers: { Authorization: 'Bearer page-supplied' } }).then(r => r.status, e => 'rejected: ' + e)");
+    record(`${label}: absolute server URL goes through the bridge`, server === 401, String(server));
+    const other = await evaluate(cdp, "fetch('https://example.com/api/x').then(r => 'answered ' + r.status, e => 'refused')");
+    record(`${label}: any other origin is refused (CSP)`, other === "refused", String(other));
     const title = await evaluate(cdp, "document.title");
     record(`${label}: page title`, typeof title === "string" && title.length > 0, title);
     record(`${label}: picture`, true, await shot(cdp, `${label}-welcome.png`));
@@ -145,7 +160,8 @@ try {
   rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 1000 });
 }
 
-const problems = consoleLines.filter((l) => /^(error|warning)/i.test(l) || /Content Security Policy/i.test(l));
+// the refusal of https://example.com is the check above doing its job, not a problem
+const problems = consoleLines.filter((l) => (/^(error|warning)/i.test(l) || /Content Security Policy/i.test(l)) && !l.includes("https://example.com/api/x"));
 if (problems.length) console.log(`console (${problems.length}):\n  ${problems.slice(0, 20).join("\n  ")}`);
 const failed = results.filter((r) => !r.ok).length;
 console.log(`${failed ? "FAIL" : "PASS"} window check: ${results.length - failed}/${results.length}`);
