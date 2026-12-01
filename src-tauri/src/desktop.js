@@ -91,8 +91,10 @@
     invoke("reminder_toast", { toast: { id, gone: true } }).catch(() => {});
   };
   const watch = setInterval(() => {
-    for (const [id, s] of shown) if (s.el && !document.contains(s.el)) gone(id);
+    for (const [id, s] of shown) if (s.el && !s.pressed && !document.contains(s.el)) gone(id);
   }, 1000);
+  // after a press: how long the page has to record it before the toast comes back
+  const AGAIN_MS = 1000;
   window.__olsStop = () => clearInterval(watch);
 
   class DesktopNotification extends EventTarget {
@@ -158,9 +160,18 @@
       return false; // answered in the window already, or gone
     }
     const button = reminderButtons(s.el).find((b) => text(b) === label);
-    if (!button) return false;
-    shown.delete(id); // the press took the toast away (toast.rs)
+    if (!button || s.pressed) return false;
+    // the press took the toast away (toast.rs). The SPA records the answer, then drops its pop-up; when it couldn't
+    // (offline: act() failed), the pop-up stays and the press would be lost: ~1 s later the toast is shown again
+    // (PR #10 follow-up 2)
+    s.pressed = true;
     button.click();
+    setTimeout(() => {
+      if (shown.get(id) !== s) return;
+      if (!document.contains(s.el)) return shown.delete(id);
+      s.pressed = false;
+      invoke("reminder_toast", { toast: { id, buttons: reminderButtons(s.el).map(text) } }).catch(() => shown.delete(id));
+    }, AGAIN_MS);
     return true;
   };
 })();
