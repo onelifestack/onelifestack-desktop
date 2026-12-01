@@ -192,13 +192,14 @@ pub fn run_loop(app: tauri::AppHandle) {
             let mut nudged: Option<Instant> = None;
             loop {
                 let now = os.now_ms();
-                let offset = os.local_offset_ms(now);
                 let sample = Sample { at: now, app: os.foreground(), idle_ms: os.idle_ms() };
+                // the time zone as a function: each piece counts with the offset in force then (DST)
+                let zone = |t: i64| os.local_offset_ms(t);
                 let state = app.state::<Tracking>();
                 let (label, paused, waiting) = {
                     let mut t = state.lock();
-                    t.sample(&sample, offset);
-                    (today_label(t.today_ms(now, offset)), t.is_paused(now), t.outbox.waiting())
+                    t.sample(&sample, &zone);
+                    (today_label(t.today_ms(now, &zone)), t.is_paused(now), t.outbox.waiting())
                 };
                 crate::tray::show_state(&app, &label, paused);
                 if waiting && nudged.is_none_or(|n| n.elapsed() >= Duration::from_secs(60)) {

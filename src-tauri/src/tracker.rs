@@ -201,6 +201,23 @@ pub fn next_boundary(t: i64, offset: i64) -> i64 {
     hour.min(midnight)
 }
 
+/// Local time minus UTC (ms) at an instant: a fixed offset (`19_800_000`), or this computer's time zone as a function
+/// (`&|t| ...`), so each piece of time counts with the offset in force at that piece, not at the sample that records it
+/// (a DST change while the PC slept, PR #8 follow-up 7).
+pub trait Offset: Copy {
+    fn at(&self, t: i64) -> i64;
+}
+impl Offset for i64 {
+    fn at(&self, _: i64) -> i64 {
+        *self
+    }
+}
+impl<F: Fn(i64) -> i64> Offset for &F {
+    fn at(&self, t: i64) -> i64 {
+        (*self)(t)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Open {
     app: App,
@@ -252,12 +269,13 @@ impl Tracker {
 
     /// Counts [start, end) for `app`: its hours (split at every UTC hour) and today's total (split at local midnight).
     /// No session record: that is written once, when the session ends ([`Tracker::close`]).
-    fn record(&mut self, app: &App, start: i64, end: i64, offset: i64) {
+    fn record(&mut self, app: &App, start: i64, end: i64, offset: impl Offset) {
         let mut s = start;
         while s < end {
-            let e = next_boundary(s, offset).min(end);
+            let off = offset.at(s);
+            let e = next_boundary(s, off).min(end);
             self.outbox.add_time(&app.id, s, e);
-            let day = local_day(s, offset);
+            let day = local_day(s, off);
             if day > self.today.0 {
                 self.today = (day, 0);
             }
@@ -270,7 +288,7 @@ impl Tracker {
     }
 
     /// Ends the open session at `end` (never before its start, never after its last sample).
-    fn close(&mut self, end: i64, offset: i64) {
+    fn close(&mut self, end: i64, offset: impl Offset) {
         let Some(o) = self.open.take() else { return };
         let end = end.clamp(o.start, o.last);
         // nothing recorded yet and seen by one sample only, or too short in all: alt-tab noise
@@ -296,7 +314,7 @@ impl Tracker {
     }
 
     /// Pause until `until`: the session in front ends now.
-    pub fn pause(&mut self, now: i64, until: i64, offset: i64) {
+    pub fn pause(&mut self, now: i64, until: i64, offset: impl Offset) {
         self.close(now, offset);
         self.paused_until = Some(until);
     }
@@ -312,7 +330,7 @@ impl Tracker {
     }
 
     /// The apps to ignore (exe file names); one in front now stops counting now.
-    pub fn set_ignored(&mut self, ids: &[String], now: i64, offset: i64) {
+    pub fn set_ignored(&mut self, ids: &[String], now: i64, offset: impl Offset) {
         self.ignored = ids.iter().map(|i| i.trim().to_ascii_lowercase()).filter(|i| !i.is_empty()).collect();
         if self.open.as_ref().is_some_and(|o| self.ignored.contains(&o.app.id)) {
             self.close(now, offset);
@@ -326,8 +344,8 @@ impl Tracker {
         v
     }
 
-    /// One reading. `offset`: local time minus UTC at the sample, in ms.
-    pub fn sample(&mut self, s: &Sample, offset: i64) {
+    /// One reading. `offset`: local time minus UTC (ms), fixed or as this computer's time zone.
+    pub fn sample(&mut self, s: &Sample, offset: impl Offset) {
         // the PC slept (or the clock jumped): what was open ends at its last input (no later than its last sample), and
         // this one starts afresh
         if let Some(prev) = self.last_at {
@@ -362,8 +380,8 @@ impl Tracker {
                 o.last_input = o.last_input.max(last_input);
                 let (app, from) = (o.app.clone(), o.recorded_to);
                 let mut upto = from;
-                while next_boundary(upto, offset) <= last_input {
-                    upto = next_boundary(upto, offset);
+                while next_boundary(upto, offset.at(upto)) <= last_input {
+                    upto = next_boundary(upto, offset.at(upto));
                 }
                 if upto > from {
                     o.recorded_to = upto;
@@ -391,11 +409,12 @@ impl Tracker {
     }
 
     /// Recorded today (local day of `now`) plus the open session's part since its last record.
-    pub fn today_ms(&self, now: i64, offset: i64) -> i64 {
-        let day = local_day(now, offset);
+    pub fn today_ms(&self, now: i64, offset: impl Offset) -> i64 {
+        let off = offset.at(now);
+        let day = local_day(now, off);
         let mut ms = if self.today.0 == day { self.today.1 } else { 0 };
         if let Some(o) = &self.open {
-            let from = o.recorded_to.max(day * DAY_MS - offset);
+            let from = o.recorded_to.max(day * DAY_MS - off);
             if o.last > from {
                 ms += o.last - from;
             }
@@ -556,6 +575,26 @@ mod tests {
         run(&mut t, s, s + MIN + 5 * SEC, app("word.exe"), move |at| if at <= last_input { 0 } else { (at - last_input) as u64 });
         t.sample(&Sample { at: s + MIN + 5 * SEC, app: None, idle_ms: 35_000 }, IST);
         assert_eq!(sessions(&t.take(Some(b.id))), vec![("word.exe".into(), 14 * 60 * MIN, 14 * 60 * MIN + 30 * SEC)]);
+    }
+
+    #[test]
+    fn each_piece_counts_for_the_day_of_its_own_utc_offset() {
+        // PR #8 follow-up 7 (DST): +05:30 until 19:00Z, +04:30 after. A session 18:20Z-18:40Z (23:50-00:10 local, so
+        // its last 10 min are the new day) ends when the PC wakes at 20:00Z, in the +04:30 time. Its last piece is
+        // counted then: under the wake's offset it would be 23:00-23:10 of the old day
+        let change = DAY0 + 19 * 60 * MIN;
+        let zone = |t: i64| if t < change { IST } else { IST - 60 * MIN };
+        let mut t = Tracker::new();
+        let s = DAY0 + 18 * 60 * MIN + 20 * MIN;
+        let mut at = s;
+        while at < s + 20 * MIN {
+            t.sample(&Sample { at, app: app("game.exe"), idle_ms: 0 }, &zone);
+            at += 5 * SEC;
+        }
+        let wake = DAY0 + 20 * 60 * MIN;
+        t.sample(&Sample { at: wake, app: None, idle_ms: 0 }, &zone);
+        // 20:00Z is 00:30 of the new day in +04:30: today holds the 10 min after midnight (18:30Z-18:39:55Z)
+        assert_eq!(t.today_ms(wake, &zone), 10 * MIN - 5 * SEC);
     }
 
     #[test]
