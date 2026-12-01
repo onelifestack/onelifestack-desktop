@@ -101,7 +101,8 @@
       if (readPermission() !== "granted") return;
       shown.set(this.id, this);
       waitPopup(this)
-        .then((buttons) => invoke("reminder_toast", { toast: { id: this.id, title: this.title, body: this.body, buttons } }))
+        // no words: the toast says "Reminder from OneLifeStack" (toast.rs); the window shows which one
+        .then((buttons) => invoke("reminder_toast", { toast: { id: this.id, buttons } }))
         .catch(() => shown.delete(this.id));
     }
     close() {

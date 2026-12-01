@@ -123,10 +123,8 @@ test("a reminder's toast has the page pop-up's buttons, and its presses press th
   setTimeout(() => p.body.add(popup("Time for a break", "You've been on screens for 50 min.", ["Done", "Snooze 10 min", "Skip"], pressed)), 120);
   await sleep(400);
   assert.equal(p.invoked.length, 1);
-  assert.deepEqual(p.invoked[0], {
-    cmd: "reminder_toast",
-    args: { toast: { id: n.id, title: "Time for a break", body: "You've been on screens for 50 min.", buttons: ["Done", "Snooze 10 min", "Skip"] } },
-  });
+  // no reminder words leave the page (PR #10 follow-up 3): the toast says "Reminder from OneLifeStack" (toast.rs)
+  assert.deepEqual(p.invoked[0], { cmd: "reminder_toast", args: { toast: { id: n.id, buttons: ["Done", "Snooze 10 min", "Skip"] } } });
   // the toast's Done presses the pop-up's Done: the SPA's own act("done") runs, as for a click in the window
   assert.equal(p.ctx.__olsToastAction(n.id, "Done"), true);
   assert.deepEqual(pressed, ["Done"]);
