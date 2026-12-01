@@ -446,8 +446,8 @@ pub fn run_loop(app: tauri::AppHandle) {
                 };
                 crate::tray::show_state(&app, &label, paused, state.consent() == Consent::Allowed);
                 // presence: input anywhere on this computer since the last reading counts for the page (presence.rs);
-                // the same idle reading, nothing recorded, whether tracking is allowed or not
-                if input.reading(now, sample.idle_ms) {
+                // the same idle reading, nothing recorded, and only while tracking is allowed (PR #10 follow-up 7)
+                if crate::presence::passes_on(state.consent() == Consent::Allowed, input.reading(now, sample.idle_ms)) {
                     if let Some(w) = app.get_webview_window("main") {
                         let _ = w.eval(crate::presence::INPUT_JS);
                     }

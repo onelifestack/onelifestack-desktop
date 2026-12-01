@@ -2,8 +2,8 @@
 //! presence pings and reminders decide "in use" from input they hear in the page, so the tracker's loop reuses its idle
 //! reading (Windows' last input, every 5 s) and tells the page when there was input since the last reading
 //! (`desktop.js` `window.__olsInput`). With no input for 2 minutes the page hears nothing and goes idle by itself.
-//! It is the same reading the tracker uses, not usage tracking: nothing is recorded, and it runs whether tracking is
-//! allowed or not (presence is part of sync).
+//! It is the same reading the tracker uses, not usage tracking: nothing is recorded. It follows the tracking consent
+//! ([`passes_on`]): while tracking is "Not now", input outside the window is not passed on.
 
 /// What the SPA counts as in use (platform/activity.ts IN_USE_MS).
 pub const IN_USE_MS: i64 = 120_000;
@@ -11,6 +11,13 @@ pub const IN_USE_MS: i64 = 120_000;
 const SAME_INPUT_MS: i64 = 1_000;
 /// The page hears input (`desktop.js`).
 pub const INPUT_JS: &str = "window.__olsInput && window.__olsInput()";
+
+/// Whether the page hears this computer's input: only while tracking is allowed (PR #10 follow-up 7, NOTICE). With
+/// tracking "Not now" this computer sends no "in use" pings from input outside the window; the page still hears its own
+/// window's input, as in a browser.
+pub fn passes_on(tracking_allowed: bool, fresh_input: bool) -> bool {
+    tracking_allowed && fresh_input
+}
 
 /// Windows' last input as the loop reads it.
 #[derive(Debug, Default)]
@@ -55,6 +62,18 @@ mod tests {
         assert!(told.iter().filter(|(t, _)| *t > 0 && *t <= 60 * SEC).all(|(_, x)| *x));
         assert!(told.iter().filter(|(t, _)| *t > 60 * SEC).all(|(_, x)| !*x));
         assert_eq!(IN_USE_MS, 120_000, "the SPA's own (platform/activity.ts)");
+    }
+
+    #[test]
+    fn presence_follows_the_tracking_consent() {
+        // PR #10 follow-up 7: no input from outside the window reaches the page while tracking is "Not now"
+        assert!(passes_on(true, true));
+        assert!(!passes_on(false, true), "input passed on without consent");
+        assert!(!passes_on(true, false));
+        let src = include_str!("tracking.rs");
+        let lp = src.split("pub fn run_loop(").nth(1).unwrap();
+        assert!(lp.contains("if crate::presence::passes_on(state.consent() == Consent::Allowed, input.reading(now, sample.idle_ms))"));
+        assert_eq!(lp.matches("presence::INPUT_JS").count(), 1);
     }
 
     #[test]
