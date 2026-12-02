@@ -98,37 +98,34 @@ jobs:
           path: target/release/bundle/nsis/*.exe
 
   # Phase 5: the unsigned installer as a DRAFT pre-release (never published, never marked Latest: publishing is the
-  # owner's, in GitHub's Releases page). Only when the owner runs the workflow by hand or pushes a v* tag. The only job
-  # that may write (contents: write, for the draft); the tag is v<the version in tauri.conf.json>.
+  # owner's, in GitHub's Releases page). Only when the owner runs the workflow by hand on develop or pushes a v* tag
+  # (PR #14 review 2: never from another branch, a fork or Dependabot). The only job that may write (contents: write,
+  # for the draft); the tag is v<the version in tauri.conf.json>. It takes the installer job's own build (no second
+  # build of the same commit), and a re-run updates the draft it made (files, notes and target).
   draft-release:
-    needs: rust
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    needs: [rust, installer]
+    if: >-
+      (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v'))
+      && (github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/tags/v'))
+      && github.actor != 'dependabot[bot]'
+      && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, Windows, ols-desktop]
-    timeout-minutes: 60
+    timeout-minutes: 30
     permissions:
       contents: write
+      actions: read   # the installer job's artifact (gh run download)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { persist-credentials: false }   # npm installs run third-party code
+        with: { persist-credentials: false }
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with: { node-version: 22, cache: npm }
-      - name: Rust toolchain on PATH
-        shell: powershell
-        run: Add-Content -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.cargo\bin" -Encoding ascii
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with: { key: installer, cache-bin: "false", save-if: "false" }
-      - name: SPA token
+        with: { node-version: 22 }
+      - name: The installer job's build
         shell: bash
-        env: { OLS_SPA_TOKEN: '${{ secrets.OLS_SPA_TOKEN }}' }
+        env: { GH_TOKEN: '${{ github.token }}' }
         run: |
-          if [ -z "$OLS_SPA_TOKEN" ]; then echo "::error::Set the OLS_SPA_TOKEN secret (read access to onelifestack-app) to build the installer."; exit 1; fi
-      - name: SPA at the pin
-        shell: powershell
-        env: { OLS_SPA_TOKEN: '${{ secrets.OLS_SPA_TOKEN }}' }
-        run: ./scripts/fetch-spa.ps1
-      - run: npm ci
-      # Unsigned preview build (owner, plan 5): no code signing, no update signing.
-      - run: npm run tauri build -- --bundles nsis
+          set -euo pipefail
+          rm -rf installer && gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" -n onelifestack-desktop-windows -D installer
+          ls installer/*-setup.exe
       - name: Draft pre-release (never published here)
         shell: bash
         env: { GH_TOKEN: '${{ github.token }}' }
@@ -138,12 +135,17 @@ jobs:
           tag="v$v"
           if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "$tag" ]; then echo "::error::tag ${GITHUB_REF_NAME} but the app is $v"; exit 1; fi
           notes=$(node -e "const r=require('./changelog.json').releases.find(x=>x.version===process.argv[1]); console.log(r ? [r.title, '', ...r.changes.map(c=>'- '+c), '', 'Unsigned preview build: Windows may warn when you install it.'].join('\n') : 'Unsigned preview build.')" "$v")
-          files=(target/release/bundle/nsis/*-setup.exe)
-          if draft=$(gh release view "$tag" --json isDraft -q .isDraft 2>/dev/null); then
-            # a release that is out already is never touched: bump the version for a new one
-            if [ "$draft" != "true" ]; then echo "::error::$tag is published already; bump the version"; exit 1; fi
-            gh release upload "$tag" "${files[@]}" --clobber
-          else
-            gh release create "$tag" "${files[@]}" --draft --prerelease --latest=false --target "$GITHUB_SHA" --title "OneLifeStack $v (unsigned preview)" --notes "$notes"
-          fi
-          echo "draft pre-release $tag: $(gh release view "$tag" --json url -q .url)"
+          files=(installer/*-setup.exe)
+          # `gh release view` can miss a draft (its tag does not exist yet); the list has drafts and published ones
+          state=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName,isDraft -q ".[] | select(.tagName == \"$tag\") | if .isDraft then \"draft\" else \"published\" end" | head -n1)
+          case "$state" in
+            published)
+              # a release that is out already is never touched: bump the version for a new one
+              echo "::error::$tag is published already; bump the version"; exit 1 ;;
+            draft)
+              gh release upload "$tag" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+              gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft --prerelease --latest=false --target "$GITHUB_SHA" --title "OneLifeStack $v (unsigned preview)" --notes "$notes" ;;
+            *)
+              gh release create "$tag" "${files[@]}" --repo "$GITHUB_REPOSITORY" --draft --prerelease --latest=false --target "$GITHUB_SHA" --title "OneLifeStack $v (unsigned preview)" --notes "$notes" ;;
+          esac
+          echo "draft pre-release $tag at $GITHUB_SHA"
