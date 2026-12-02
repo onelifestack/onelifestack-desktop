@@ -124,7 +124,9 @@ pub fn run() {
         .manage(std::sync::Mutex::new(toast::ToastGate::default()))
         .manage(update::Found::default())        // the device token from Credential Manager (com.onelifestack.desktop/<server origin>), so sync works after a restart
         // and this computer's device id (com.onelifestack.desktop/device-id/<server origin>), so an unlink can be confirmed
-        .manage(bridge::Bridge::with_stores(base.clone(), tokens::device_store(&base), tokens::device_id_store(&base)))
+        // and the account it was registered with (com.onelifestack.desktop/device-account/<server origin>), so another
+        // account's list is never taken for an unlink
+        .manage(bridge::Bridge::with_account_store(base.clone(), tokens::device_store(&base), tokens::device_id_store(&base), tokens::paired_account_store(&base)))
         .invoke_handler(tauri::generate_handler![
             bridge::api_fetch,
             files::open_file,
@@ -150,6 +152,9 @@ pub fn run() {
             app.state::<bridge::Bridge>().on_session_ended(Box::new(move || revoke::sign_in_again(&ended_app)));
             let revoke_app = app.handle().clone();
             app.state::<bridge::Bridge>().on_unlinked(Box::new(move || revoke::revoke(&revoke_app)));
+            // another account signed in on a computer that holds an account's data: erase nothing, ask
+            let other_app = app.handle().clone();
+            app.state::<bridge::Bridge>().on_other_account(Box::new(move || revoke::other_account(&other_app)));
             let window = WebviewWindowBuilder::from_config(app.handle(), &conf)?
                 .initialization_script(&script)
                 // presence from this computer's input, the vault's idle lock, reminders as toasts (desktop.js)

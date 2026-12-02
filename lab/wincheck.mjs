@@ -885,6 +885,9 @@ if (labExe && existsSync(labExe)) {
     });
     const idTarget = `com.onelifestack.desktop/device-id/${sync.origin}`;
     record("phase 5 (ruling): this computer's device id is kept (Credential Manager)", credentialThere(idTarget), idTarget);
+    // PR #14 review 1: and the account it was paired with, so another account's list is never taken for an unlink
+    const accountTarget = `com.onelifestack.desktop/device-account/${sync.origin}`;
+    record("PR #14 review: the account the device was paired with is kept (Credential Manager)", credentialThere(accountTarget), accountTarget);
 
     // ---- a password change / sign out everywhere: the session ends, the device is still listed. Ruling 2026-12-01:
     // sync's 401 locks the vault and asks to sign in; nothing is erased ----
@@ -948,7 +951,7 @@ if (labExe && existsSync(labExe)) {
     // SPA's look defaults)
     const left = await pageKeeps();
     record("phase 4: the page's storage was cleared", left.ls.length === 0, `left: ${left.ls.join(",") || "only a fresh start's"}; indexedDB ${left.idb.join(",") || "none"}`);
-    record("phase 4: no Credential Manager entry for this server (token, device id)", !credentialThere(target) && !credentialThere(idTarget), target);
+    record("phase 4: no Credential Manager entry for this server (token, device id, paired account)", !credentialThere(target) && !credentialThere(idTarget) && !credentialThere(accountTarget), target);
     await sleep(35000);
     const late = sync.log.filter((l) => l.at >= Date.now() - 30000 && l.path.startsWith("/api/relay/")).length;
     record("phase 4: nothing syncs after the wipe", late === 0, `${late} relay call(s) in the last 30 s`);
@@ -970,6 +973,7 @@ if (labExe && existsSync(labExe)) {
     if (app) await stop(app);
     deleteCredential(target);
     deleteCredential(`com.onelifestack.desktop/device-id/${sync.origin}`);
+    deleteCredential(`com.onelifestack.desktop/device-account/${sync.origin}`);
     sync.server.close();
     await sleep(2000);
     rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 1000 });

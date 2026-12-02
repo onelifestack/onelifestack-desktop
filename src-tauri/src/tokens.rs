@@ -278,6 +278,25 @@ pub fn device_id_store(base: &Url) -> Box<dyn TokenStore> {
     }
 }
 
+/// The Credential Manager target of the account this computer's device was registered with
+/// (`com.onelifestack.desktop/device-account/<origin>`): not a secret; an unlink is judged only on that account's list.
+pub fn paired_account_target(base: &Url) -> String {
+    format!("{TARGET_PREFIX}device-account/{}", base.origin().ascii_serialization())
+}
+
+/// The account the device was paired with: Credential Manager on Windows, memory elsewhere.
+pub fn paired_account_store(base: &Url) -> Box<dyn TokenStore> {
+    #[cfg(windows)]
+    {
+        Box::new(PersistentTokenStore::load(CredentialManager, paired_account_target(base)))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = base;
+        Box::new(MemoryTokenStore::default())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

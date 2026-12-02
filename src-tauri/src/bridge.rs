@@ -19,7 +19,9 @@
 //! Sync's 401 (Ruling 2026-12-01): a sync call refused with this computer's own sign-in forgets that sign-in (token and
 //! cookies) and calls the session-ended hook (lock, sign in again; nothing erased). Only a confirmed unlink calls the
 //! unlinked hook (the wipe): signed in, the device list no longer has this computer's device id (learnt from its
-//! registration and the list's `current`), or the device's re-bind answers 404.
+//! registration and the list's `current`), or the device's re-bind answers 404; and only when the account signed in is
+//! the one the device was registered with (kept beside the device id). Another account erases nothing: the app asks
+//! (Sign out, or Erase it and continue; revoke.rs).
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -484,6 +486,14 @@ pub struct Bridge {
     unlinked: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// this computer's device id on the server, learnt from its registration and the device list (`current`)
     device_id: Box<dyn TokenStore>,
+    /// the account this computer's device was registered with (Credential Manager in the app): an unlink is judged only
+    /// on that account's own device list (review of PR #14: never wipe on another account's list)
+    paired_account: Box<dyn TokenStore>,
+    /// the account signed in here now (its `GET /api/auth/me`, sign-in or sign-up answer); goes with the sign-in
+    account: Mutex<Option<String>>,
+    /// called when a different account is signed in on a computer that holds another account's device: nothing is
+    /// erased; the app asks (Sign out, or Erase it and continue: revoke.rs)
+    other_account: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// bumped when a call that ends a session starts (a logout, a session's end): a sync call's 401 that comes back
     /// after one started is that sign-out's doing, not a revoke
     endings: AtomicU64,
@@ -505,6 +515,10 @@ impl Bridge {
     }
     /// With the device id kept too (Credential Manager in the app).
     pub fn with_stores(base: Url, device: Box<dyn TokenStore>, device_id: Box<dyn TokenStore>) -> Self {
+        Self::with_account_store(base, device, device_id, Box::new(MemoryTokenStore::default()))
+    }
+    /// With the account the device was paired with kept too (Credential Manager in the app).
+    pub fn with_account_store(base: Url, device: Box<dyn TokenStore>, device_id: Box<dyn TokenStore>, paired_account: Box<dyn TokenStore>) -> Self {
         let jar = Arc::new(Jar::default());
         let seen = device.get().map(|t| vec![(t.clone(), page_token(&t, Slot::Device))]).unwrap_or_default();
         Self {
@@ -522,6 +536,9 @@ impl Bridge {
             session_ended: std::sync::OnceLock::new(),
             unlinked: std::sync::OnceLock::new(),
             device_id,
+            paired_account,
+            account: Mutex::new(None),
+            other_account: std::sync::OnceLock::new(),
             endings: AtomicU64::new(0),
         }
     }
@@ -539,6 +556,34 @@ impl Bridge {
         let _ = self.unlinked.set(f);
     }
 
+    /// What to do when a different account signs in on this computer, which holds another account's device (set once,
+    /// at start): ask, erase nothing.
+    pub fn on_other_account(&self, f: Box<dyn Fn() + Send + Sync>) {
+        let _ = self.other_account.set(f);
+    }
+
+    /// The person chose "Erase it and continue" and confirmed it: the other account's data goes, as at an unlink.
+    pub fn erase_for_other_account(&self) {
+        eprintln!("bridge: erasing the other account's data on this computer (the person chose it)");
+        if let Some(f) = self.unlinked.get() {
+            f();
+        }
+    }
+
+    fn signed_in_account(&self) -> Option<String> {
+        self.account.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// An account answer (`/api/auth/me`, a sign-in, a sign-up) on this computer's sign-in: who is signed in here.
+    fn learn_account(&self, body: &[u8]) {
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else { return };
+        if let (Some(id), Some(_)) = (v.get("id").and_then(|i| i.as_str()), v.get("email").and_then(|e| e.as_str())) {
+            if !id.is_empty() {
+                *self.account.lock().unwrap_or_else(|p| p.into_inner()) = Some(id.to_string());
+            }
+        }
+    }
+
     /// This computer's device id as last learnt (none before its first registration or list).
     pub fn device_id(&self) -> Option<String> {
         self.device_id.get()
@@ -550,6 +595,16 @@ impl Bridge {
         }
     }
 
+    /// Registered (or re-bound): the device, and the account it now belongs to.
+    fn learn_registration(&self, id: &str) {
+        self.learn_device_id(id);
+        if let Some(a) = self.signed_in_account() {
+            if self.paired_account.get().as_deref() != Some(a.as_str()) {
+                self.paired_account.set(Some(a));
+            }
+        }
+    }
+
     fn unlink_confirmed(&self) {
         eprintln!("bridge: this computer's device is no longer the account's (unlink confirmed)");
         if let Some(f) = self.unlinked.get() {
@@ -557,8 +612,24 @@ impl Bridge {
         }
     }
 
+    /// The account signed in here does not have this computer's device (its list, or a re-bind's 404): an unlink only
+    /// when it is the account the device was paired with. Another account (or an install that never recorded its
+    /// account) erases nothing and asks; with the signed-in account not known yet, no judgement.
+    fn device_gone(&self) {
+        match (self.signed_in_account(), self.paired_account.get()) {
+            (None, _) => {}
+            (Some(a), Some(p)) if a == p => self.unlink_confirmed(),
+            _ => {
+                eprintln!("bridge: another account is signed in on a computer that holds an account's data: nothing erased, asking");
+                if let Some(f) = self.other_account.get() {
+                    f();
+                }
+            }
+        }
+    }
+
     /// A device list (`DeviceView[]`) answered on this computer's own sign-in: learns the id of the device that is this
-    /// sign-in's (`current`), and confirms the unlink when the id held is not listed (an unlinked device is never listed).
+    /// sign-in's (`current`); the id held not listed (an unlinked device never is) goes to [`Self::device_gone`].
     fn judge_device_list(&self, body: &[u8]) {
         let Ok(serde_json::Value::Array(list)) = serde_json::from_slice::<serde_json::Value>(body) else { return };
         let ids: Vec<&str> = list.iter().filter_map(|d| d.get("id").and_then(|v| v.as_str())).collect();
@@ -567,7 +638,7 @@ impl Bridge {
         }
         let current = list.iter().find(|d| d.get("current").and_then(|c| c.as_bool()) == Some(true)).and_then(|d| d.get("id")?.as_str());
         match self.device_id.get() {
-            Some(known) if !ids.contains(&known.as_str()) => self.unlink_confirmed(),
+            Some(known) if !ids.contains(&known.as_str()) => self.device_gone(),
             _ => {
                 if let Some(c) = current {
                     self.learn_device_id(c);
@@ -590,6 +661,7 @@ impl Bridge {
     pub fn forget_all(&self) {
         self.forget_sign_in();
         self.device_id.set(None);
+        self.paired_account.set(None);
     }
 
     /// The sign-in goes (sync's token, a pairing's, the cookies); the device id stays, so an unlink can still be told
@@ -598,6 +670,7 @@ impl Bridge {
         self.forget(Slot::Device);
         self.retire_pairing(None);
         self.clear_cookies();
+        *self.account.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
     fn store(&self, slot: Slot) -> &dyn TokenStore {
@@ -903,13 +976,17 @@ impl Bridge {
             } else if method == reqwest::Method::POST {
                 // registered (or re-bound): the answer is this computer's DeviceView
                 if let Some(id) = serde_json::from_slice::<serde_json::Value>(&bytes).ok().as_ref().and_then(|v| v.get("id")?.as_str()) {
-                    self.learn_device_id(id);
+                    self.learn_registration(id);
                 }
             }
         }
+        // who is signed in here: the account's own answer on this computer's sign-in, or the sign-in / sign-up itself
+        if status.is_success() && account_answer(&method, &path) && (own_sign_in || (!omit && page_sent.is_none())) {
+            self.learn_account(&bytes);
+        }
         // the re-bind of this computer's device was refused as unknown: unlinked between the list and the re-bind
         if rebind && own_sign_in && status == reqwest::StatusCode::NOT_FOUND {
-            self.unlink_confirmed();
+            self.device_gone();
         }
         if status.is_success() {
             if let Some(call) = token_call(&method, &path) {
@@ -982,6 +1059,14 @@ impl Bridge {
         let (bytes, headers) = redact_values(&bytes, headers, &self.secrets());
         Ok(ApiResponse { status: status.as_u16(), headers, body: B64.encode(&bytes) })
     }
+}
+
+/// The calls whose answer is the signed-in account (`{id, email, ...}`): `GET /api/auth/me` (`/api/me`), the sign-in and
+/// the sign-up.
+fn account_answer(method: &reqwest::Method, path: &str) -> bool {
+    let p = canonical_path(path);
+    (*method == reqwest::Method::GET && (p == "/api/auth/me" || p == "/api/me"))
+        || (*method == reqwest::Method::POST && (p == "/api/auth/login" || p == "/api/auth/register"))
 }
 
 #[tauri::command]
@@ -2305,18 +2390,21 @@ mod tests {
 
     #[test]
     fn an_unlink_is_confirmed_by_the_list_without_this_device_or_a_404_rebind() {
-        // Ruling 2026-12-01: after signing in, this device missing from GET /api/devices, or the re-bind answering 404
+        // Ruling 2026-12-01: after signing in, this device missing from GET /api/devices, or the re-bind answering 404.
+        // The list is judged only on the account the device was paired with (signed in as it: its /api/auth/me first)
         for (status, answer, call) in [
             (200, device_list(&[("dev-phone", false), ("dev-new-browser", true)]), ("GET", None)),
             (404, br#"{"code":"not_found"}"#.to_vec(), ("POST", Some(br#"{"name":"PC","kind":"desktop","rebind":{"deviceId":"dev-this","at":1,"sig":"x"}}"#.as_slice()))),
         ] {
-            let f = fake(vec![(status, answer)]);
+            let f = fake(vec![(200, me("u-paired")), (status, answer)]);
             let disk = Shared::default();
             disk.set(Some("device-secret-U".into()));
-            let ids = Shared::default();
+            let (ids, accounts) = (Shared::default(), Shared::default());
             ids.set(Some("dev-this".into()));
-            let b = Bridge::with_stores(f.base.clone(), Box::new(disk), Box::new(ids));
+            accounts.set(Some("u-paired".into()));
+            let b = Bridge::with_account_store(f.base.clone(), Box::new(disk), Box::new(ids), Box::new(accounts));
             let (ended, wiped) = (counting(&b), counting_unlinked(&b));
+            run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap();
             run(b.send(req(call.0, "/api/devices", &[], call.1))).unwrap();
             assert_eq!(wiped.load(Ordering::SeqCst), 1, "{} {status}", call.0);
             assert_eq!(ended.load(Ordering::SeqCst), 0);
@@ -2346,6 +2434,110 @@ mod tests {
         ids.set(None);
         run(b.send(req("GET", "/api/devices", &[], None))).unwrap();
         assert_eq!(wiped.load(Ordering::SeqCst), 0);
+    }
+
+    /// A bridge with this computer's device `dev-this` paired with account `paired` (none: an install from before the
+    /// account was recorded), signed in with a token; its unlinked and other-account hooks count.
+    type Counter = Arc<std::sync::atomic::AtomicU32>;
+    fn paired_bridge(f: &Fake, paired: Option<&str>) -> (Bridge, Shared, Shared, Counter, Counter) {
+        let disk = Shared::default();
+        disk.set(Some("device-secret-A".into()));
+        let (ids, accounts) = (Shared::default(), Shared::default());
+        ids.set(Some("dev-this".into()));
+        accounts.set(paired.map(str::to_string));
+        let b = Bridge::with_account_store(f.base.clone(), Box::new(disk), Box::new(ids.clone()), Box::new(accounts.clone()));
+        let (wiped, other) = (counting_unlinked(&b), counting_other(&b));
+        (b, ids, accounts, wiped, other)
+    }
+    fn me(id: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({"id": id, "email": format!("{id}@example.invalid")})).unwrap()
+    }
+
+    #[test]
+    fn the_paired_account_is_recorded_at_registration() {
+        let f = fake(vec![(200, me("u-alice")), (201, br#"{"id":"dev-registered","kind":"desktop","current":true}"#.to_vec())]);
+        let disk = Shared::default();
+        disk.set(Some("device-secret-P".into()));
+        let (ids, accounts) = (Shared::default(), Shared::default());
+        let b = Bridge::with_account_store(f.base.clone(), Box::new(disk), Box::new(ids.clone()), Box::new(accounts.clone()));
+        run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap();
+        run(b.send(req("POST", "/api/devices", &[], Some(br#"{"name":"PC","kind":"desktop"}"#)))).unwrap();
+        assert_eq!(ids.get().as_deref(), Some("dev-registered"));
+        assert_eq!(accounts.get().as_deref(), Some("u-alice"));
+        b.forget_all();
+        assert_eq!(accounts.get(), None, "the wipe forgets the paired account with the device id");
+    }
+
+    #[test]
+    fn the_same_account_without_this_device_is_an_unlink() {
+        let f = fake(vec![(200, me("u-alice")), (200, device_list(&[("dev-phone", true)]))]);
+        let (b, _, _, wiped, other) = paired_bridge(&f, Some("u-alice"));
+        run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap();
+        run(b.send(req("GET", "/api/devices", &[], None))).unwrap();
+        assert_eq!(wiped.load(Ordering::SeqCst), 1);
+        assert_eq!(other.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn another_account_erases_nothing_and_asks() {
+        // review of PR #14: after a 401 the device id stays; signing in as a different account, whose list never has
+        // this computer's device, must not wipe the first account's unsynced data. Nor an install from before the
+        // paired account was recorded (it can't tell), nor a list before the account is known.
+        for paired in [Some("u-alice"), None] {
+            let f = fake(vec![(200, device_list(&[("dev-bob-phone", false)])), (200, me("u-bob")), (200, device_list(&[("dev-bob-phone", false), ("dev-bob-new", true)]))]);
+            let (b, ids, accounts, wiped, other) = paired_bridge(&f, paired);
+            run(b.send(req("GET", "/api/devices", &[], None))).unwrap();
+            assert_eq!((wiped.load(Ordering::SeqCst), other.load(Ordering::SeqCst)), (0, 0), "judged before the account was known");
+            run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap();
+            run(b.send(req("GET", "/api/devices", &[], None))).unwrap();
+            assert_eq!(wiped.load(Ordering::SeqCst), 0, "{paired:?}: wiped another account's computer");
+            assert_eq!(other.load(Ordering::SeqCst), 1, "{paired:?}: the choice was not offered");
+            assert_eq!(ids.get().as_deref(), Some("dev-this"), "the other account's current device was taken for this one");
+            assert_eq!(accounts.get().as_deref(), paired);
+        }
+    }
+
+    #[test]
+    fn another_accounts_404_rebind_erases_nothing_either() {
+        let f = fake(vec![(200, me("u-bob")), (404, br#"{"code":"not_found"}"#.to_vec())]);
+        let (b, _, _, wiped, other) = paired_bridge(&f, Some("u-alice"));
+        run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap();
+        let rebind = br#"{"name":"PC","kind":"desktop","rebind":{"deviceId":"dev-this","at":1,"sig":"x"}}"#;
+        run(b.send(req("POST", "/api/devices", &[], Some(rebind)))).unwrap();
+        assert_eq!((wiped.load(Ordering::SeqCst), other.load(Ordering::SeqCst)), (0, 1));
+    }
+
+    #[test]
+    fn the_account_is_forgotten_with_the_sign_in() {
+        // a later list must not be judged on the account of a sign-in that has ended
+        let f = fake(vec![(200, me("u-alice")), (200, device_list(&[("dev-phone", true)]))]);
+        let (b, _, _, wiped, other) = paired_bridge(&f, Some("u-alice"));
+        run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap();
+        b.forget_sign_in();
+        b.device.set(Some("device-secret-A2".into()));
+        run(b.send(req("GET", "/api/devices", &[], None))).unwrap();
+        assert_eq!((wiped.load(Ordering::SeqCst), other.load(Ordering::SeqCst)), (0, 0));
+    }
+
+    #[test]
+    fn erase_and_continue_wipes() {
+        let f = fake(vec![(200, me("u-bob")), (200, device_list(&[("dev-bob-phone", true)]))]);
+        let (b, _, _, wiped, other) = paired_bridge(&f, Some("u-alice"));
+        run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap();
+        run(b.send(req("GET", "/api/devices", &[], None))).unwrap();
+        assert_eq!((wiped.load(Ordering::SeqCst), other.load(Ordering::SeqCst)), (0, 1));
+        b.erase_for_other_account();
+        assert_eq!(wiped.load(Ordering::SeqCst), 1);
+    }
+
+    /// A bridge whose other-account hook counts.
+    fn counting_other(b: &Bridge) -> Arc<std::sync::atomic::AtomicU32> {
+        let hits = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let h = hits.clone();
+        b.on_other_account(Box::new(move || {
+            h.fetch_add(1, Ordering::SeqCst);
+        }));
+        hits
     }
 
     /// A bridge whose session-ended hook counts.

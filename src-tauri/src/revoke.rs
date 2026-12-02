@@ -64,6 +64,71 @@ pub fn sign_in_again(app: &AppHandle) {
     }
 }
 
+/// Set while the other-account question is open: one at a time.
+static ASKING: AtomicBool = AtomicBool::new(false);
+
+pub const OTHER_ACCOUNT_TITLE: &str = "This computer holds another account's data";
+pub const OTHER_ACCOUNT_TEXT: &str = "You signed in with a different account from the one this computer was set up with. \
+Its data is still here, and anything it hasn't synced yet is only here.\n\nSign out to keep it, or erase it and continue with this account.";
+pub const ERASE_TEXT: &str = "Erase the other account's data on this computer? Anything it hasn't synced yet is lost. This can't be undone.";
+
+/// What the person chose on the other-account question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OtherAccount {
+    SignOut,
+    Erase,
+}
+
+/// The answer from the two questions: `erase` is the first ("Erase it and continue" rather than "Sign out"; closing the
+/// question is Sign out), `sure` the second ("Erase" rather than "Cancel"; none when it was not asked). Only both yes erase.
+pub fn other_account_choice(erase: bool, sure: Option<bool>) -> OtherAccount {
+    if erase && sure == Some(true) {
+        OtherAccount::Erase
+    } else {
+        OtherAccount::SignOut
+    }
+}
+
+/// Another account is signed in on a computer that holds an account's data (bridge.rs): nothing is erased. A native
+/// question: **Sign out** (this account's sign-in goes, the page starts again; the data stays) or **Erase it and
+/// continue**, which asks once more before the wipe. Once at a time; not while a wipe runs.
+pub fn other_account(app: &AppHandle) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+    if WIPING.load(Ordering::SeqCst) || ASKING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    eprintln!("other account: this computer holds another account's data; nothing erased, asking");
+    let app = app.clone();
+    let ask = app.clone();
+    ask.dialog()
+        .message(OTHER_ACCOUNT_TEXT)
+        .title(OTHER_ACCOUNT_TITLE)
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom("Erase it and continue".into(), "Sign out".into()))
+        .show(move |erase| {
+            let decide = move |app: &AppHandle, sure: Option<bool>| {
+                match other_account_choice(erase, sure) {
+                    OtherAccount::Erase => app.state::<crate::bridge::Bridge>().erase_for_other_account(),
+                    OtherAccount::SignOut => {
+                        app.state::<crate::bridge::Bridge>().forget_sign_in();
+                        sign_in_again(app);
+                    }
+                }
+                ASKING.store(false, Ordering::SeqCst);
+            };
+            if !erase {
+                return decide(&app, None);
+            }
+            let again = app.clone();
+            app.dialog()
+                .message(ERASE_TEXT)
+                .title(OTHER_ACCOUNT_TITLE)
+                .kind(MessageDialogKind::Warning)
+                .buttons(MessageDialogButtons::OkCancelCustom("Erase".into(), "Cancel".into()))
+                .show(move |sure| decide(&again, Some(sure)));
+        });
+}
+
 /// Wipes and goes back to Welcome (once at a time; from any thread).
 pub fn revoke(app: &AppHandle) {
     if WIPING.swap(true, Ordering::SeqCst) {
@@ -252,6 +317,24 @@ mod tests {
         let lib = include_str!("lib.rs");
         assert!(lib.contains("on_session_ended(Box::new(move || revoke::sign_in_again(&ended_app)))"));
         assert!(lib.contains("on_unlinked(Box::new(move || revoke::revoke(&revoke_app)))"));
+    }
+
+    #[test]
+    fn another_account_erases_only_after_two_yeses() {
+        // review of PR #14: Sign out (or closing the question) keeps the data; Erase it and continue asks once more
+        assert_eq!(other_account_choice(false, None), OtherAccount::SignOut);
+        assert_eq!(other_account_choice(true, Some(false)), OtherAccount::SignOut);
+        assert_eq!(other_account_choice(true, None), OtherAccount::SignOut);
+        assert_eq!(other_account_choice(true, Some(true)), OtherAccount::Erase);
+        let src = include_str!("revoke.rs");
+        let body = src.split("pub fn other_account(").nth(1).unwrap().split("pub fn revoke(").next().unwrap();
+        assert!(body.contains(r#"OkCancelCustom("Erase it and continue".into(), "Sign out".into())"#));
+        assert!(body.contains(r#"OkCancelCustom("Erase".into(), "Cancel".into())"#), "the erase is asked once more");
+        assert!(body.contains("erase_for_other_account()"));
+        for wipe in ["wipe_native", "forget_all", "clear_page_data"] {
+            assert!(!body.contains(wipe), "the question wipes by itself: {wipe}");
+        }
+        assert!(include_str!("lib.rs").contains("on_other_account(Box::new(move || revoke::other_account(&other_app)))"));
     }
 
     #[test]
