@@ -34,7 +34,7 @@ jobs:
         shell: bash
         run: cargo --version && rustc --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with: { key: tests, cache-bin: "false" }   # never prune ~/.cargo/bin on the self-hosted runner (it deleted rustup.exe)
+        with: { key: tests, cache-bin: "false", save-if: "${{ github.ref == 'refs/heads/develop' }}" }   # never prune ~/.cargo/bin on the self-hosted runner (it deleted rustup.exe)
       - run: bash scripts/fetch-spa.sh --placeholder
       - run: cargo test --workspace
 
@@ -53,7 +53,7 @@ jobs:
         shell: bash
         run: cargo --version && rustc --version && cargo clippy --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with: { key: clippy, cache-bin: "false" }   # never prune ~/.cargo/bin on the self-hosted runner (it deleted rustup.exe)
+        with: { key: clippy, cache-bin: "false", save-if: "${{ github.ref == 'refs/heads/develop' }}" }   # never prune ~/.cargo/bin on the self-hosted runner (it deleted rustup.exe)
       - run: bash scripts/fetch-spa.sh --placeholder
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
@@ -78,7 +78,7 @@ jobs:
         shell: bash
         run: cargo --version && rustc --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with: { key: installer, cache-bin: "false" }   # never prune ~/.cargo/bin on the self-hosted runner (it deleted rustup.exe)
+        with: { key: installer, cache-bin: "false", save-if: "${{ github.ref == 'refs/heads/develop' }}" }   # never prune ~/.cargo/bin on the self-hosted runner (it deleted rustup.exe)
       - name: SPA token
         shell: bash
         env: { OLS_SPA_TOKEN: '${{ secrets.OLS_SPA_TOKEN }}' }
