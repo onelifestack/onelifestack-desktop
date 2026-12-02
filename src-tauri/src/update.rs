@@ -9,7 +9,7 @@
 //!
 //! Debug builds read `OLS_UPDATE_FEED` (a local fake feed, the window check's lab) instead of GitHub; release builds
 //! never do. `OLS_UPDATE_ANSWER=install` (debug only) answers the questions, as `OLS_TOAST_ANSWER` does for toasts.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::Deserialize;
@@ -154,8 +154,31 @@ fn lab_answer() -> bool {
 #[derive(Default)]
 pub struct Found(pub Mutex<Option<Update>>);
 
-/// The installer to run once the app has quit.
-static PENDING: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// The installer to run once the app has quit, with the SHA-256 it must still have then.
+static PENDING: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
+
+/// Runs the installer at `path` only if it still is the checked one (PR #14 review 7: the temp folder is the user's,
+/// so the file could be swapped between the download and Quit). The file is opened so nobody may write to it, read
+/// and checked through that handle, and started while the handle is held: what is checked is what runs.
+pub fn run_checked(path: &Path, sha256: &str, start: impl FnOnce(&Path) -> std::io::Result<()>) -> Result<(), String> {
+    use std::io::Read;
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        open.share_mode(1); // FILE_SHARE_READ only: no writes, no delete or rename while held
+    }
+    let mut file = open.open(path).map_err(|e| format!("the installer can't be opened: {e}"))?;
+    let mut bytes = Vec::new();
+    file.by_ref().take(MAX_INSTALLER as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.is_empty() || bytes.len() > MAX_INSTALLER || sha256_hex(&bytes) != sha256 {
+        return Err("the installer changed since it was checked (SHA-256 differs); not run".into());
+    }
+    let started = start(path).map_err(|e| format!("the installer didn't start: {e}"));
+    drop(file);
+    started
+}
 
 fn client() -> reqwest::Client {
     reqwest::Client::builder()
@@ -261,7 +284,7 @@ pub fn install(app: &AppHandle, u: Update) {
         match got {
             Ok(path) => {
                 eprintln!("update: {} downloaded and checked; installing after quit", u.version);
-                *PENDING.lock().unwrap_or_else(|p| p.into_inner()) = Some(path);
+                *PENDING.lock().unwrap_or_else(|p| p.into_inner()) = Some((path, u.sha256.clone()));
                 app.exit(0);
             }
             Err(e) => {
@@ -274,10 +297,10 @@ pub fn install(app: &AppHandle, u: Update) {
 
 /// At the very end of Quit (after the page's last take): starts the installer waiting, if any.
 pub fn run_pending() {
-    if let Some(path) = PENDING.lock().unwrap_or_else(|p| p.into_inner()).take() {
-        match std::process::Command::new(&path).args(["/P", "/R", "/UPDATE"]).spawn() {
-            Ok(_) => eprintln!("update: installer started"),
-            Err(e) => eprintln!("update: the installer didn't start: {e}"),
+    if let Some((path, sha256)) = PENDING.lock().unwrap_or_else(|p| p.into_inner()).take() {
+        match run_checked(&path, &sha256, |p| std::process::Command::new(p).args(["/P", "/R", "/UPDATE"]).spawn().map(drop)) {
+            Ok(()) => eprintln!("update: installer started"),
+            Err(e) => eprintln!("update: {e}"),
         }
     }
 }
@@ -365,6 +388,41 @@ mod tests {
         assert!(inst.find("u.url.starts_with(&prefix)").unwrap() < inst.find("client().get(&u.url)").unwrap());
         assert!(inst.find("verified(&bytes, &u)").unwrap() < inst.find("std::fs::write(&path").unwrap());
         assert!(!inst.contains("Command::new"), "the installer runs only after Quit (run_pending)");
+    }
+
+    #[test]
+    fn the_installer_is_checked_again_right_before_it_runs() {
+        let dir = std::env::temp_dir().join(format!("ols-update-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("x-setup.exe");
+        let good = b"MZ the checked installer";
+        std::fs::write(&path, good).unwrap();
+        let sha = sha256_hex(good);
+        // swapped in the temp folder after the download's check: refused, never started
+        std::fs::write(&path, b"MZ something else").unwrap();
+        let mut ran = 0;
+        assert!(run_checked(&path, &sha, |_| {
+            ran += 1;
+            Ok(())
+        })
+        .is_err());
+        assert_eq!(ran, 0, "a changed installer ran");
+        // the checked one: started, and while it starts nobody can write to it
+        std::fs::write(&path, good).unwrap();
+        assert!(run_checked(&path, &sha, |p| {
+            ran += 1;
+            if cfg!(windows) {
+                assert!(std::fs::OpenOptions::new().write(true).open(p).is_err(), "writable while being started");
+            }
+            Ok(())
+        })
+        .is_ok());
+        assert_eq!(ran, 1);
+        assert!(run_checked(&dir.join("missing.exe"), &sha, |_| Ok(())).is_err());
+        let src = include_str!("update.rs");
+        let pending = src.split("pub fn run_pending()").nth(1).unwrap().split("\n}\n").next().unwrap();
+        assert!(pending.contains("run_checked(&path, &sha256,"), "run_pending starts the installer only through the check");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
