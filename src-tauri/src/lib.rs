@@ -5,19 +5,39 @@
 //! Phase 2: the bearer token is kept in Windows Credential Manager (tokens.rs), and opening the system browser asks the
 //! person first.
 pub mod bridge;
+#[cfg(windows)]
+mod endsession;
+pub mod files;
 pub mod nav;
+pub mod presence;
+pub mod revoke;
+pub mod toast;
 pub mod tokens;
+pub mod tracker;
+#[cfg(windows)]
+pub mod tracker_win;
+pub mod tracking;
 pub mod tray;
+pub mod update;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use tauri::webview::NewWindowResponse;
-use tauri::{AppHandle, Manager, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Manager, RunEvent, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
 
+/// What the desktop adds to the page for sync, presence and reminders (after bridge.js, before the SPA).
+pub const DESKTOP_JS: &str = include_str!("desktop.js");
+
 /// The flag start at login launches with: the app starts hidden in the tray.
 pub const MINIMIZED: &str = "--minimized";
+
+/// Debug builds only: a second launch with `--lab-quit` quits the running copy the way the tray's Quit does.
+pub fn lab_quit<S: AsRef<str>>(args: &[S]) -> bool {
+    cfg!(debug_assertions) && args.iter().skip(1).any(|a| a.as_ref() == "--lab-quit")
+}
 
 pub fn starts_hidden<S: AsRef<str>>(args: impl IntoIterator<Item = S>) -> bool {
     args.into_iter().skip(1).any(|a| a.as_ref() == MINIMIZED)
@@ -27,7 +47,7 @@ pub fn starts_hidden<S: AsRef<str>>(args: impl IntoIterator<Item = S>) -> bool {
 /// prompt at a time and at most one every 2 seconds (nav::OpenGate); anything over that is dropped. The dialog is shown
 /// from Rust, so the window needs no dialog permission. Never blocks: this runs on the navigation callback.
 fn open_outside(app: &AppHandle, url: &url::Url) {
-    if !app.state::<nav::OpenGate>().begin(Instant::now()) {
+    if !app.state::<nav::OpenGate>().begin(url.host_str().unwrap_or(""), Instant::now()) {
         return;
     }
     let answer_app = app.clone();
@@ -38,11 +58,35 @@ fn open_outside(app: &AppHandle, url: &url::Url) {
         .kind(MessageDialogKind::Info)
         .buttons(MessageDialogButtons::OkCancelCustom("Open".to_string(), "Cancel".to_string()))
         .show(move |open| {
-            answer_app.state::<nav::OpenGate>().done();
+            answer_app.state::<nav::OpenGate>().done(open, Instant::now());
             if open {
                 let _ = answer_app.opener().open_url(target, None::<&str>);
             }
         });
+}
+
+/// Where settings are kept: Credential Manager on Windows (DPAPI, this user); nowhere elsewhere (Windows only for now).
+fn settings_vault() -> Box<dyn tokens::Vault> {
+    #[cfg(windows)]
+    {
+        Box::new(tokens::CredentialManager)
+    }
+    #[cfg(not(windows))]
+    {
+        struct Nowhere;
+        impl tokens::Vault for Nowhere {
+            fn read(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write(&self, _: &str, _: &str) -> Result<(), String> {
+                Err("no settings store on this platform".into())
+            }
+            fn delete(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        Box::new(Nowhere)
+    }
 }
 
 /// Shows the main window, restores it if it was minimized and gives it focus.
@@ -59,8 +103,17 @@ pub fn focus_main(app: &AppHandle) {
 pub fn run() {
     let base = bridge::resolve_base(bridge::base_override().as_deref());
     tauri::Builder::default()
-        // one running copy: a second launch brings this one forward (has to be the first plugin)
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| focus_main(app)))
+        // one running copy: a second launch brings this one forward (has to be the first plugin); in debug builds a second
+        // launch with --lab-quit is the tray's Quit (the window check's lab part: nobody can click the tray)
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if lab_quit(&args) {
+                tray::quit(app);
+            } else if update::lab_update(&args) {
+                update::check(app, true);
+            } else {
+                focus_main(app)
+            }
+        }))
         // registered only: nothing turns it on until onboarding asks (phase 2); the window has no permission for it
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec![MINIMIZED])))
         // used from Rust only (the navigation guard below); the window has no opener permission
@@ -68,17 +121,45 @@ pub fn run() {
         // the "Open in your browser?" confirm, shown from Rust; the window has no dialog permission
         .plugin(tauri_plugin_dialog::init())
         .manage(nav::OpenGate::default())
-        // the device token from Credential Manager (com.onelifestack.desktop/<server origin>), so sync works after a restart
-        .manage(bridge::Bridge::with_store(base.clone(), tokens::device_store(&base)))
-        .invoke_handler(tauri::generate_handler![bridge::api_fetch])
+        .manage(std::sync::Mutex::new(toast::ToastGate::default()))
+        .manage(update::Found::default())        // the device token from Credential Manager (com.onelifestack.desktop/<server origin>), so sync works after a restart
+        // and this computer's device id (com.onelifestack.desktop/device-id/<server origin>), so an unlink can be confirmed
+        // and the account it was registered with (com.onelifestack.desktop/device-account/<server origin>), so another
+        // account's list is never taken for an unlink
+        .manage(bridge::Bridge::with_account_store(base.clone(), tokens::device_store(&base), tokens::device_id_store(&base), tokens::paired_account_store(&base)))
+        .invoke_handler(tauri::generate_handler![
+            bridge::api_fetch,
+            files::open_file,
+            tracking::tracker_take,
+            tracking::tracker_settings,
+            toast::reminder_toast
+        ])
         .setup(|app| {
+            // temporary copies of vault files opened in their own app: this run's folder (the last run's is deleted)
+            let local = app.path().app_local_data_dir()?;
+            app.manage(files::OpenFiles::start(&local));
+            // the tracker, with the apps to ignore from Credential Manager
+            let (now, offset) = tracking::now_and_offset();
+            app.manage(tracking::Tracking::start(tracking::IgnoredApps::new(settings_vault(), tracking::ignored_target()), settings_vault(), now, offset));
             // the window is declared in tauri.conf.json with "create": false, so the bridge runs before the SPA
             let conf = app.config().app.windows.iter().find(|w| w.label == "main").expect("main window in tauri.conf.json").clone();
             let script = bridge::bridge_script(app.state::<bridge::Bridge>().base());
             let nav_app = app.handle().clone();
             let popup_app = app.handle().clone();
+            // sync refused this computer's sign-in (401): lock and sign in again, nothing erased; an unlink confirmed after
+            // signing in: wipe and back to Welcome (revoke.rs, Ruling 2026-12-01)
+            let ended_app = app.handle().clone();
+            app.state::<bridge::Bridge>().on_session_ended(Box::new(move || revoke::sign_in_again(&ended_app)));
+            let revoke_app = app.handle().clone();
+            app.state::<bridge::Bridge>().on_unlinked(Box::new(move || revoke::revoke(&revoke_app)));
+            // another account set this computer up anew (after the SPA's own other-account screen erased the page's
+            // data): the old account's records and settings go, the new sign-in stays
+            let switched_app = app.handle().clone();
+            app.state::<bridge::Bridge>().on_switched(Box::new(move || revoke::switched(&switched_app)));
             let window = WebviewWindowBuilder::from_config(app.handle(), &conf)?
                 .initialization_script(&script)
+                // presence from this computer's input, the vault's idle lock, reminders as toasts (desktop.js)
+                .initialization_script(DESKTOP_JS)
                 .visible(!starts_hidden(std::env::args()))
                 // the window shows the app and nothing else: web links open in the system browser
                 .on_navigation(move |url| match nav::decide(url) {
@@ -105,12 +186,59 @@ pub fn run() {
                     let _ = w.hide();
                 }
             });
+            // Windows signing out or shutting down: the open session goes to the page first (endsession.rs)
+            #[cfg(windows)]
+            if let Ok(h) = window.hwnd() {
+                endsession::watch(h.0 as _, app.handle().clone());
+            }
             tray::build(app.handle())?;
+            // nothing is tracked until the person allows it: asked now when never answered, the autostart launch
+            // (hidden in the tray) included (PR #8 follow-up 2)
+            tracking::ask_consent_at_start(app.handle());
+            tray::refresh(app.handle());
+            // the repo's releases, quietly: a newer version only shows on the tray ("Update to …"); phase 5
+            update::check(app.handle(), false);            // every 5 s from now on, window shown or not (the tray keeps it running); Quit ends it
+            #[cfg(windows)]
+            tracking::run_loop(app.handle().clone());
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running OneLifeStack");
+        .build(tauri::generate_context!())
+        .expect("error while building OneLifeStack")
+        .run(|app, event| match event {
+            // Quit: first the tracker's open session ends and the page gets a last take (it nudges, then waits for the
+            // ack, at most LAST_TAKE_WAIT, on another thread so the page's take is still answered); then the real exit
+            RunEvent::ExitRequested { api, .. } => {
+                if !LAST_TAKE.swap(true, Ordering::SeqCst) {
+                    api.prevent_exit();
+                    tracking::finish(app);
+                    let app = app.clone();
+                    std::thread::spawn(move || {
+                        let started = Instant::now();
+                        let until = started + tracking::LAST_TAKE_WAIT;
+                        while tracking::waiting(&app) && Instant::now() < until {
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                        // the window check's Quit (lab/wincheck.mjs --lab) reads this line
+                        let taken = !tracking::waiting(&app);
+                        eprintln!("quit: last take {} after {} ms", if taken { "taken" } else { "not taken" }, started.elapsed().as_millis());
+                        // an update to install (update.rs): its installer starts now, after the last take
+                        update::run_pending();
+                        app.exit(0);
+                    });
+                }
+            }
+            // the temporary copies go (a file still open in its app is left for the next start)
+            RunEvent::Exit => {
+                if let Some(f) = app.try_state::<files::OpenFiles>() {
+                    files::clear(&f.root);
+                }
+            }
+            _ => {}
+        });
 }
+
+/// Set once Quit has given the page its last take; the exit after that goes through.
+static LAST_TAKE: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 mod tests {
@@ -137,12 +265,22 @@ mod tests {
     }
 
     #[test]
-    fn the_window_may_call_api_fetch_and_nothing_else() {
+    fn the_window_may_call_the_apps_own_commands_and_nothing_else() {
         let cap: Value = serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
         assert_eq!(cap["windows"], serde_json::json!(["main"]));
-        assert_eq!(cap["permissions"], serde_json::json!(["allow-api-fetch"]));
+        // phase 4 added allow-reminder-toast (a reminder as a Windows toast) and nothing else
+        assert_eq!(
+            cap["permissions"],
+            serde_json::json!(["allow-api-fetch", "allow-open-file", "allow-tracker-take", "allow-tracker-settings", "allow-reminder-toast"])
+        );
         let build = include_str!("../build.rs");
-        assert!(build.contains(r#".commands(&["api_fetch"])"#), "the app manifest declares api_fetch only");
+        assert!(
+            build.contains(r#".commands(&["api_fetch", "open_file", "tracker_take", "tracker_settings", "reminder_toast"])"#),
+            "the app manifest declares exactly these"
+        );
+        for p in cap["permissions"].as_array().unwrap() {
+            assert!(!p.as_str().unwrap().contains(':'), "a core or plugin permission: {p}");
+        }
     }
 
     #[test]
@@ -155,6 +293,34 @@ mod tests {
             assert!(!src.contains(concat!(".en", "able()")), "start at login stays off");
         }
         assert!(include_str!("lib.rs").contains(concat!("LaunchAgent, ", "Some(vec![MINIMIZED])")), "autostart registers with --minimized");
+    }
+
+    #[test]
+    fn the_labs_quit_is_the_trays_quit_and_only_in_debug_builds() {
+        assert_eq!(super::lab_quit(&["app.exe", "--lab-quit"]), cfg!(debug_assertions));
+        assert!(!super::lab_quit(&["app.exe"]));
+        assert!(!super::lab_quit(&["--lab-quit"]), "argv[0] is the program");
+        let lib = include_str!("lib.rs");
+        assert!(lib.contains("if lab_quit(&args) {\n                tray::quit(app);"));
+        assert!(include_str!("tray.rs").contains("Some(Action::Quit) => self::quit(app),"));
+    }
+
+    #[test]
+    fn quit_and_a_windows_shutdown_give_the_page_a_last_take() {
+        // PR #8 follow-up 3: both ends close the open session (tracking::finish) and wait, bounded, for the page
+        let lib = include_str!("lib.rs");
+        let exit = lib.split("RunEvent::ExitRequested").nth(1).expect("ExitRequested is handled");
+        assert!(exit.contains("tracking::finish(app)") && exit.contains("tracking::LAST_TAKE_WAIT"));
+        let end = include_str!("endsession.rs");
+        for msg in ["WM_QUERYENDSESSION =>", "WM_ENDSESSION if wp != 0 =>"] {
+            assert!(end.contains(msg), "{msg}");
+        }
+        // review: only the real end stops tracking; the ask (cancellable) only flushes
+        let ask = end.split("WM_QUERYENDSESSION =>").nth(1).unwrap().split("WM_ENDSESSION").next().unwrap();
+        assert!(ask.contains("flush_now(app)") && !ask.contains("finish(app)"));
+        let real = end.split("WM_ENDSESSION if wp != 0 =>").nth(1).unwrap();
+        assert!(real.contains("crate::tracking::finish(app)") && real.contains("files::clear"));
+        assert!(lib.contains("endsession::watch("));
     }
 
     #[test]

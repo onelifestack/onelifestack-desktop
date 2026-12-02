@@ -1,6 +1,6 @@
 [package]
 name = "onelifestack-desktop"
-version = "0.1.0"
+version = "0.1.1"
 description = "OneLifeStack for desktop"
 license = "LicenseRef-Proprietary"
 publish = false
@@ -25,8 +25,24 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2"
-# the device token in Windows Credential Manager (src/tokens.rs): CredWriteW / CredReadW / CredDeleteW
+# the update check (src/update.rs): an installer runs only if its SHA-256 is the release's
+sha2 = "0.11"
+# the device token in Windows Credential Manager (src/tokens.rs): CredWriteW / CredReadW / CredDeleteW;
+# the default app's name for a file type (src/files.rs): AssocQueryStringW;
+# the tracker (src/tracker_win.rs): the foreground window's process, its exe's version info, idle time, the time zone
+# the end of the Windows session (src/endsession.rs): the window subclass and a message pump
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation", "Win32_Security_Credentials", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading",
+  "Win32_Storage_FileSystem", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_SystemInformation", "Win32_System_Time",
+] }
+# reminders as Windows toasts with Done / Snooze 10 min / Skip (src/toast.rs), each with a tag so it can be taken out of
+# Action Center once answered: WinRT's toast API from Rust (tauri-plugin-notification's desktop side has no buttons, and
+# tauri-winrt-notification sets no tag); the version Tauri already uses; the window has no plugin permission
+windows = { version = "0.62", features = ["UI_Notifications", "Data_Xml_Dom", "Foundation"] }
+# a revoked computer's page data (src/revoke.rs): WebView2's ClearBrowsingDataAll with its completion handler (wry's
+# own call doesn't wait for it); the versions wry uses
+webview2-com = "0.39"
+windows-core = "0.62"
 [features]
 custom-protocol = ["tauri/custom-protocol"]

@@ -1,5 +1,6 @@
 {
   "releases": [
+    { "version": "0.1.1", "date": "2026-12-02", "title": "Safer when someone else signs in.", "changes": ["Signing in with a different account on this computer never erases the first account's data; you choose to sign out or erase.", "A reminder answered from its notification is saved once, even on a slow connection.", "An update is checked again just before it installs."] },
     { "version": "0.1.0", "date": "2026-12-01", "title": "The first build.", "changes": ["**OneLifeStack** opens your screen-time app in its own window, with a tray icon to open and quit it."] }
   ]
 }
