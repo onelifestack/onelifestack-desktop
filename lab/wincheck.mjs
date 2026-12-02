@@ -925,11 +925,31 @@ if (labExe && existsSync(labExe)) {
     const keptBefore = await pageKeeps();
     sync.endSession(dev.id);
     const askedOther = await askedToSignIn(90000);
-    await sleep(1500);
-    if (await evaluate(cdp, `!!document.querySelector('input[aria-label="Email address"]')`)) await fillAria(cdp, "Email address", "other@example.invalid");
-    else if (await clickIf(cdp, "Use another account")) { await sleep(800); await fillAria(cdp, "Email address", "other@example.invalid"); }
-    await fillAria(cdp, "Password", `Other-${randomBytes(9).toString("base64url")}!7`);
-    await clickAria(cdp, "Sign in");
+    // the lock screen first (the first account's code, as the person at this computer would), then the sign-in, where
+    // "Other account" gives the email field
+    const toOther = await (async () => {
+      const until = Date.now() + 90000;
+      while (Date.now() < until) {
+        const v = await pageState(cdp).catch(() => null);
+        if (!v) { await sleep(500); continue; }
+        if (await evaluate(cdp, `!!document.querySelector('input[aria-label="Password"]')`)) {
+          if (!(await evaluate(cdp, `!!document.querySelector('input[aria-label="Email address"]')`))) { await clickIf(cdp, "Other account"); await sleep(800); continue; }
+          await fillAria(cdp, "Email address", "other@example.invalid");
+          await fillAria(cdp, "Password", `Other-${randomBytes(9).toString("base64url")}!7`);
+          await clickAria(cdp, "Sign in");
+          return true;
+        }
+        if (await evaluate(cdp, `[...document.querySelectorAll("label")].some((l) => l.innerText.trim().startsWith("Your recovery code"))`)) {
+          await fill(cdp, "Your recovery code", code);
+          await clickIf(cdp, "Unlock");
+          await sleep(2500);
+          continue;
+        }
+        await sleep(700);
+      }
+      return false;
+    })();
+    if (!toOther) throw new Error("no sign-in form for another account");
     const otherScreen = await waitFor(cdp, (v) => /someone else's/i.test(v.text), "the SPA's other-account screen", 60000).catch((e) => ({ path: "", text: e.message }));
     await sleep(8000); // time for any device call the new account's page makes
     const erasedOther = after(otherAt, /^revoked: |^switched: /);
@@ -940,6 +960,17 @@ if (labExe && existsSync(labExe)) {
       `${erasedOther ? `ERASED: ${erasedOther.line}` : "nothing erased"}; device calls as the other account: ${sync.log.filter((l) => l.at >= otherAt && l.path === "/api/devices").length}; ${otherScreen.text.replace(/\s+/g, " ").slice(0, 90)} ${await shot(cdp, "lab-other-account.png")}`,
     );
     await click(cdp, "Sign out");
+    // the sign-in remembers the other account now: "Other account" gives the email field for the first one
+    for (let i = 0; i < 30; i++) {
+      // "You're signed out": Sign in again
+      if (await clickIf(cdp, "Sign in again")) { await sleep(1200); continue; }
+      if (await evaluate(cdp, `!!document.querySelector('input[aria-label="Password"]')`)) {
+        if (!(await evaluate(cdp, `!!document.querySelector('input[aria-label="Email address"]')`))) await clickIf(cdp, "Other account");
+        break;
+      }
+      await sleep(700);
+    }
+    await sleep(800);
     const backFirst = await signInAndUnlock(cdp, email, password, code);
     const firstHome = backFirst.ok ? await waitFor(cdp, (v) => /lab-one|lab-two/.test(v.text), "the first account's tracked apps", 60000).then(() => true, () => false) : false;
     record("PR #14 review 1: Sign out, the first account signs in again: its data is all there", backFirst.ok && firstHome && !after(otherAt, /^revoked: |^switched: /), `${backFirst.passed.join(" > ")} ${await shot(cdp, "lab-other-back.png")}`);
