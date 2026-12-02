@@ -37,13 +37,17 @@ handle, and started while the handle is held; a mismatch never runs. 4 Version 0
   Check for updates finds 0.1.1, downloads it, checks its SHA-256, quits and starts the installer (through the new
   held-handle check); the installer starts the app again; installed version 0.1.1, opens at Welcome; silent uninstall
   leaves no app and no uninstall entry. NOT CHECKED: the three toast checks (below).
-- **Window check** (`npm run wincheck -- <release 0.1.1 exe> --lab <debug 0.1.1 exe>`): **83/88, 3 failed, 2 not
+- **Window check** (`npm run wincheck -- <release 0.1.1 exe> --lab <debug 0.1.1 exe>`): **86/88, 0 failed, 2 not
   checked**. New and passing: the paired account is kept; a different account signs in (lab fake now has accounts):
   the SPA's other-account screen, nothing erased (`lab/shots/lab-other-account.png`); Sign out, the first account
   signs in and unlocks with its data (`lab-other-back.png`); the unlink still wipes (token, device id, paired account
-  gone). Failed, **also on PR #14's own code** (same run with a lab exe built from f42833f: same three): a QR-paired
-  desktop after a restart (401, no bearer); the recovery file's upload opens no file picker in 10 s, so its code check
-  fails. Not checked: Action Center toasts (Windows' setting for the app is `DisabledForUser`).
+  gone). Three lab defects fixed on the way (they failed on PR #14's own code too, checked with a lab exe built from
+  f42833f): the QR fake never listed the device it registered (so the app rightly wiped after a restart); the file
+  picker click lacked a user gesture; the exe argument was dropped without `--port`. Not checked: Action Center
+  toasts (Windows' setting for the app is `DisabledForUser`). **Not window-checked:** erase and continue (the SPA's
+  Erase, a new vault, the new account's registration clearing the old leftovers): Rust tests only. On PR #14's code
+  the window journey erased nothing either (the SPA's screen comes before any device list): the bridge tests are the
+  proof of the "same account only" rule.
 - **Real toast press: not proven. Missing: Windows notifications for OneLifeStack are off for this Windows user
   (`DisabledForUser`), so no toast is shown to press; installcheck's UI Automation press on the installed build (the
   real WinRT `Activated` handler) skipped itself.** The lab's `OLS_TOAST_ANSWER` calls `toast::activated()` directly and
@@ -55,8 +59,7 @@ handle, and started while the handle is held; a mismatch never runs. 4 Version 0
   the pop-up's buttons; a press presses the page's own button. A notification with no pop-up is a plain toast.
 ## Not done (and why)
 - Snapshot proof (no account there; never sign up on it). Draft-release job not run (above). `desk gate --no-build`:
-  needs approval in worker sessions; not run. The QR-paired restart and the file picker failures above: not looked
-  into here (they predate this work).
+  needs approval in worker sessions; not run. CI on the PR: not seen from here.
 ## Known limits
 - Every start needs the vault unlocked (the SPA's rule); a `--minimized` start runs no sync until then.
 - A native toast answered in the window stays in Action Center. Two reminders due at once with the same words: a
