@@ -32,10 +32,7 @@ static WIPING: AtomicBool = AtomicBool::new(false);
 /// 7; a copy still open in its app is left, as at Quit, and goes at the next start).
 pub fn wipe_native(bridge: &crate::bridge::Bridge, tracking: &crate::tracking::Tracking, files: Option<&std::path::Path>, now: i64, keep_settings: bool) {
     bridge.forget_all();
-    tracking.reset(now, keep_settings);
-    if let Some(root) = files {
-        crate::files::clear(root);
-    }
+    clear_leftovers(tracking, files, now, keep_settings);
 }
 
 /// The app's start page for the window's current origin.
@@ -62,71 +59,6 @@ pub fn sign_in_again(app: &AppHandle) {
             let _ = w.navigate(home);
         }
     }
-}
-
-/// Set while the other-account question is open: one at a time.
-static ASKING: AtomicBool = AtomicBool::new(false);
-
-pub const OTHER_ACCOUNT_TITLE: &str = "This computer holds another account's data";
-pub const OTHER_ACCOUNT_TEXT: &str = "You signed in with a different account from the one this computer was set up with. \
-Its data is still here, and anything it hasn't synced yet is only here.\n\nSign out to keep it, or erase it and continue with this account.";
-pub const ERASE_TEXT: &str = "Erase the other account's data on this computer? Anything it hasn't synced yet is lost. This can't be undone.";
-
-/// What the person chose on the other-account question.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OtherAccount {
-    SignOut,
-    Erase,
-}
-
-/// The answer from the two questions: `erase` is the first ("Erase it and continue" rather than "Sign out"; closing the
-/// question is Sign out), `sure` the second ("Erase" rather than "Cancel"; none when it was not asked). Only both yes erase.
-pub fn other_account_choice(erase: bool, sure: Option<bool>) -> OtherAccount {
-    if erase && sure == Some(true) {
-        OtherAccount::Erase
-    } else {
-        OtherAccount::SignOut
-    }
-}
-
-/// Another account is signed in on a computer that holds an account's data (bridge.rs): nothing is erased. A native
-/// question: **Sign out** (this account's sign-in goes, the page starts again; the data stays) or **Erase it and
-/// continue**, which asks once more before the wipe. Once at a time; not while a wipe runs.
-pub fn other_account(app: &AppHandle) {
-    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-    if WIPING.load(Ordering::SeqCst) || ASKING.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    eprintln!("other account: this computer holds another account's data; nothing erased, asking");
-    let app = app.clone();
-    let ask = app.clone();
-    ask.dialog()
-        .message(OTHER_ACCOUNT_TEXT)
-        .title(OTHER_ACCOUNT_TITLE)
-        .kind(MessageDialogKind::Warning)
-        .buttons(MessageDialogButtons::OkCancelCustom("Erase it and continue".into(), "Sign out".into()))
-        .show(move |erase| {
-            let decide = move |app: &AppHandle, sure: Option<bool>| {
-                match other_account_choice(erase, sure) {
-                    OtherAccount::Erase => app.state::<crate::bridge::Bridge>().erase_for_other_account(),
-                    OtherAccount::SignOut => {
-                        app.state::<crate::bridge::Bridge>().forget_sign_in();
-                        sign_in_again(app);
-                    }
-                }
-                ASKING.store(false, Ordering::SeqCst);
-            };
-            if !erase {
-                return decide(&app, None);
-            }
-            let again = app.clone();
-            app.dialog()
-                .message(ERASE_TEXT)
-                .title(OTHER_ACCOUNT_TITLE)
-                .kind(MessageDialogKind::Warning)
-                .buttons(MessageDialogButtons::OkCancelCustom("Erase".into(), "Cancel".into()))
-                .show(move |sure| decide(&again, Some(sure)));
-        });
 }
 
 /// Wipes and goes back to Welcome (once at a time; from any thread).
@@ -168,6 +100,31 @@ pub fn revoke(app: &AppHandle) {
 /// one (the lab) only in a profile of its own (`WEBVIEW2_USER_DATA_FOLDER`), never the profile the real app uses.
 pub fn may_clear_profile(other_server: bool, own_profile: bool) -> bool {
     !other_server || own_profile
+}
+
+/// What the native side keeps of an account other than the sign-in: the tracker's records waiting for the page (and,
+/// unless `keep_settings`, the settings: apps to ignore, a pause, the answer to "may OneLifeStack track?"), and the
+/// temporary copies of vault files. The sign-in, the device id and the page's data are not touched.
+pub fn clear_leftovers(tracking: &crate::tracking::Tracking, files: Option<&std::path::Path>, now: i64, keep_settings: bool) {
+    tracking.reset(now, keep_settings);
+    if let Some(root) = files {
+        crate::files::clear(root);
+    }
+}
+
+/// Another account registered this computer (bridge.rs, PR #14 review 1). The SPA lets it only after its own
+/// other-account screen ("This computer keeps someone else's screen time": Sign out, or Erase this computer with a
+/// typed DELETE) erased the page's data and a new vault was set up: the person chose to erase and continue. What the
+/// native side still keeps of the old account goes now; the new sign-in and the page stay.
+pub fn switched(app: &AppHandle) {
+    if WIPING.load(Ordering::SeqCst) {
+        return;
+    }
+    eprintln!("switched: another account set this computer up anew; the old account's records and settings go (the sign-in stays)");
+    let (now, _) = crate::tracking::now_and_offset();
+    let files = app.try_state::<crate::files::OpenFiles>().map(|f| f.root.clone());
+    clear_leftovers(&app.state::<crate::tracking::Tracking>(), files.as_deref(), now, crate::bridge::base_override().is_some());
+    crate::tray::refresh(app);
 }
 
 /// Clears all of the WebView's data (IndexedDB, storage, cookies, cache), then `then` (from WebView2's completion).
@@ -320,21 +277,21 @@ mod tests {
     }
 
     #[test]
-    fn another_account_erases_only_after_two_yeses() {
-        // review of PR #14: Sign out (or closing the question) keeps the data; Erase it and continue asks once more
-        assert_eq!(other_account_choice(false, None), OtherAccount::SignOut);
-        assert_eq!(other_account_choice(true, Some(false)), OtherAccount::SignOut);
-        assert_eq!(other_account_choice(true, None), OtherAccount::SignOut);
-        assert_eq!(other_account_choice(true, Some(true)), OtherAccount::Erase);
+    fn a_switch_clears_the_old_accounts_records_and_settings_and_keeps_the_sign_in() {
+        // PR #14 review 1: erase and continue (the SPA's screen, then the new account's registration)
+        let (v, b, t) = setup();
+        clear_leftovers(&t, None, 60_000, false);
+        assert!(!t.lock().outbox.waiting(), "the old account's records still wait for the new account's page");
+        assert_eq!(t.consent(), Consent::NotAsked);
+        assert!(t.lock().ignored().is_empty());
+        assert_eq!(b.device_id().as_deref(), Some("dev-revoked"), "the device id is the bridge's to change");
+        assert!(v.0.lock().unwrap().keys().any(|k| k.starts_with("com.onelifestack.desktop/https://")), "the sign-in went");
         let src = include_str!("revoke.rs");
-        let body = src.split("pub fn other_account(").nth(1).unwrap().split("pub fn revoke(").next().unwrap();
-        assert!(body.contains(r#"OkCancelCustom("Erase it and continue".into(), "Sign out".into())"#));
-        assert!(body.contains(r#"OkCancelCustom("Erase".into(), "Cancel".into())"#), "the erase is asked once more");
-        assert!(body.contains("erase_for_other_account()"));
-        for wipe in ["wipe_native", "forget_all", "clear_page_data"] {
-            assert!(!body.contains(wipe), "the question wipes by itself: {wipe}");
+        let body = src.split("pub fn switched(").nth(1).unwrap().split("#[cfg(windows)]\nfn clear_page_data").next().unwrap();
+        for wipe in ["forget_all", "forget_sign_in", "clear_page_data", "navigate"] {
+            assert!(!body.contains(wipe), "a switch takes the new sign-in or the new page: {wipe}");
         }
-        assert!(include_str!("lib.rs").contains("on_other_account(Box::new(move || revoke::other_account(&other_app)))"));
+        assert!(include_str!("lib.rs").contains("on_switched(Box::new(move || revoke::switched(&switched_app)))"));
     }
 
     #[test]

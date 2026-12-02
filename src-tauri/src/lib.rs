@@ -152,9 +152,10 @@ pub fn run() {
             app.state::<bridge::Bridge>().on_session_ended(Box::new(move || revoke::sign_in_again(&ended_app)));
             let revoke_app = app.handle().clone();
             app.state::<bridge::Bridge>().on_unlinked(Box::new(move || revoke::revoke(&revoke_app)));
-            // another account signed in on a computer that holds an account's data: erase nothing, ask
-            let other_app = app.handle().clone();
-            app.state::<bridge::Bridge>().on_other_account(Box::new(move || revoke::other_account(&other_app)));
+            // another account set this computer up anew (after the SPA's own other-account screen erased the page's
+            // data): the old account's records and settings go, the new sign-in stays
+            let switched_app = app.handle().clone();
+            app.state::<bridge::Bridge>().on_switched(Box::new(move || revoke::switched(&switched_app)));
             let window = WebviewWindowBuilder::from_config(app.handle(), &conf)?
                 .initialization_script(&script)
                 // presence from this computer's input, the vault's idle lock, reminders as toasts (desktop.js)

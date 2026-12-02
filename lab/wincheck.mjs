@@ -501,13 +501,20 @@ function syncServer() {
   const sessions = new Map(); // cookie value -> { live, device }
   const devices = new Map(); // id -> DeviceView (+ unlinked)
   const rebinds = []; // { at, id }
-  let check = null;
   let n = 0;
+  // accounts by email (PR #14 review 1: a second account can sign in on the same computer); each has its own id,
+  // devices and account check
   const user = (u) => ({
-    id: "u-lab", email: u.email, displayName: u.displayName, emailVerified: true, onboardingCompleted: true, profile: {},
-    settings: {}, createdAt: new Date().toISOString(), role: "owner", selfPersonId: null,
+    id: u.id, email: u.email, displayName: u.displayName, emailVerified: true, onboardingCompleted: true, profile: {},
+    settings: {}, createdAt: new Date().toISOString(), role: u.id === "u-lab" ? "owner" : "member", selfPersonId: null,
   });
-  let account = { email: "lab@example.invalid", displayName: "Lab" };
+  const accounts = new Map();
+  const accountFor = (email, displayName) => {
+    const e = String(email ?? "lab@example.invalid").toLowerCase();
+    if (!accounts.has(e)) accounts.set(e, { id: accounts.size ? `u-lab-${accounts.size + 1}` : "u-lab", email: e, displayName: String(displayName ?? "Lab"), check: null });
+    return accounts.get(e);
+  };
+  let account = accountFor("lab@example.invalid", "Lab");
   const server = createServer((req, res) => {
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
@@ -520,43 +527,45 @@ function syncServer() {
       let body = {};
       try { body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {}; } catch {}
       const json = (status, o, extra = {}) => { res.writeHead(status, { "Content-Type": "application/json", ...extra }); res.end(o === undefined ? undefined : JSON.stringify(o)); };
-      const signedIn = (status = 201) => {
+      const signedIn = (status, who) => {
         const id = `s-${++n}-${randomBytes(6).toString("hex")}`;
-        sessions.set(id, { live: true, device: null });
-        return json(status, user(account), { "Set-Cookie": `ols_session=${id}; Path=/; HttpOnly` });
+        sessions.set(id, { live: true, device: null, account: who });
+        return json(status, user(who), { "Set-Cookie": `ols_session=${id}; Path=/; HttpOnly` });
       };
+      const me = s?.account ?? account;
       const view = (d) => ({ id: d.id, name: d.name, kind: d.kind, boxPub: d.boxPub, signPub: d.signPub, sync: true, lastSeenAt: new Date().toISOString(), current: d.id === s?.device, live: !d.unlinked });
       if (req.method === "GET" && path === "/api/auth/csrf") return json(200, { headerName: "X-XSRF-TOKEN", token: "lab-xsrf" }, { "Set-Cookie": "XSRF-TOKEN=lab-xsrf; Path=/" });
       if (req.method === "GET" && path === "/api/auth/registration") return json(200, { mode: "open", ownerSetup: false });
       if (req.method === "POST" && path === "/api/auth/register") {
-        account = { email: String(body.email ?? account.email), displayName: String(body.displayName ?? account.displayName) };
-        return signedIn(201);
+        account = accountFor(body.email, body.displayName);
+        account.displayName = String(body.displayName ?? account.displayName);
+        return signedIn(201, account);
       }
-      if (req.method === "POST" && path === "/api/auth/login") return signedIn(200);
+      if (req.method === "POST" && path === "/api/auth/login") return signedIn(200, accountFor(body.email));
       if (req.method === "POST" && path === "/api/auth/logout") { if (s) s.live = false; return json(204); }
       if (req.method === "GET" && path === "/api/version") return json(200, { version: "lab" });
       if (!live) return json(401, { code: "unauthorized" });
-      if (req.method === "GET" && (path === "/api/auth/me" || path === "/api/me")) return json(200, user(account));
-      if (req.method === "PATCH" && path.startsWith("/api/me/")) return json(200, user(account));
-      if (req.method === "POST" && path === "/api/me/onboarding") return json(200, user(account));
+      if (req.method === "GET" && (path === "/api/auth/me" || path === "/api/me")) return json(200, user(me));
+      if (req.method === "PATCH" && path.startsWith("/api/me/")) return json(200, user(me));
+      if (req.method === "POST" && path === "/api/me/onboarding") return json(200, user(me));
       if (path === "/api/account/vault-check") {
-        if (req.method === "GET") return json(200, check ? { check } : {});
-        if (req.method === "PUT") { if (check) return json(409, { code: "exists" }); check = body.check; return json(204); }
+        if (req.method === "GET") return json(200, me.check ? { check: me.check } : {});
+        if (req.method === "PUT") { if (me.check) return json(409, { code: "exists" }); me.check = body.check; return json(204); }
       }
-      if (path === "/api/devices" && (req.method === "GET" || req.method === "HEAD")) return json(200, [...devices.values()].filter((d) => !d.unlinked).map(view));
+      if (path === "/api/devices" && (req.method === "GET" || req.method === "HEAD")) return json(200, [...devices.values()].filter((d) => !d.unlinked && d.account === me).map(view));
       if (path === "/api/devices" && req.method === "POST") {
         if (s.device) return json(409, { code: "already_registered" });
         // a re-bind (API.md R-P1-8): the device moves to this sign-in, same id; unknown or unlinked: 404. (The fake
         // can't check the proof; the real server does.)
         if (body.rebind) {
           const d = devices.get(String(body.rebind.deviceId ?? ""));
-          if (!d || d.unlinked) return json(404, { code: "not_found" });
+          if (!d || d.unlinked || d.account !== me) return json(404, { code: "not_found" });
           for (const o of sessions.values()) if (o !== s && o.device === d.id) { o.device = null; o.live = false; }
           s.device = d.id;
           rebinds.push({ at: Date.now(), id: d.id });
           return json(200, view(d));
         }
-        const d = { id: `dev-${++n}`, name: String(body.name ?? ""), kind: String(body.kind ?? ""), boxPub: body.boxPub, signPub: body.signPub, unlinked: false };
+        const d = { id: `dev-${++n}`, name: String(body.name ?? ""), kind: String(body.kind ?? ""), boxPub: body.boxPub, signPub: body.signPub, unlinked: false, account: me };
         devices.set(d.id, d);
         s.device = d.id;
         return json(201, view(d));
@@ -908,6 +917,32 @@ if (labExe && existsSync(labExe)) {
     const rebound = sync.rebinds.some((r) => r.at >= endedAt && r.id === dev.id);
     const homeAgain = back.ok ? await waitFor(cdp, (v) => /lab-one|lab-two/.test(v.text), "the tracked apps again", 60000).then(() => true, () => false) : false;
     record("phase 5 (ruling): signed in again and unlocked with the code: the same device (re-bound), its data still there", back.ok && rebound && homeAgain, `${back.passed.join(" > ")}; re-bound ${rebound}; ${await shot(cdp, "lab-ended-back.png")}`);
+
+    // ---- another account (PR #14 review 1): the session ends, and a DIFFERENT account signs in on this computer. Its
+    // device list never has this computer's device; nothing may be erased. The SPA's own screen offers Sign out or
+    // Erase; Sign out, and the first account is back with its data ----
+    const otherAt = Date.now();
+    const keptBefore = await pageKeeps();
+    sync.endSession(dev.id);
+    const askedOther = await askedToSignIn(90000);
+    await sleep(1500);
+    if (await evaluate(cdp, `!!document.querySelector('input[aria-label="Email address"]')`)) await fillAria(cdp, "Email address", "other@example.invalid");
+    else if (await clickIf(cdp, "Use another account")) { await sleep(800); await fillAria(cdp, "Email address", "other@example.invalid"); }
+    await fillAria(cdp, "Password", `Other-${randomBytes(9).toString("base64url")}!7`);
+    await clickAria(cdp, "Sign in");
+    const otherScreen = await waitFor(cdp, (v) => /someone else's/i.test(v.text), "the SPA's other-account screen", 60000).catch((e) => ({ path: "", text: e.message }));
+    await sleep(8000); // time for any device call the new account's page makes
+    const erasedOther = after(otherAt, /^revoked: |^switched: /);
+    const keptOther = await pageKeeps();
+    record(
+      "PR #14 review 1: another account signed in: the SPA's own choice screen (Sign out / Erase), nothing erased",
+      askedOther && /someone else's/i.test(otherScreen.text) && !erasedOther && keptOther.idb.length >= keptBefore.idb.length && credentialThere(idTarget) && credentialThere(accountTarget),
+      `${erasedOther ? `ERASED: ${erasedOther.line}` : "nothing erased"}; device calls as the other account: ${sync.log.filter((l) => l.at >= otherAt && l.path === "/api/devices").length}; ${otherScreen.text.replace(/\s+/g, " ").slice(0, 90)} ${await shot(cdp, "lab-other-account.png")}`,
+    );
+    await click(cdp, "Sign out");
+    const backFirst = await signInAndUnlock(cdp, email, password, code);
+    const firstHome = backFirst.ok ? await waitFor(cdp, (v) => /lab-one|lab-two/.test(v.text), "the first account's tracked apps", 60000).then(() => true, () => false) : false;
+    record("PR #14 review 1: Sign out, the first account signs in again: its data is all there", backFirst.ok && firstHome && !after(otherAt, /^revoked: |^switched: /), `${backFirst.passed.join(" > ")} ${await shot(cdp, "lab-other-back.png")}`);
 
     // ---- Quit (PR #10 follow-up 5): the tray's Quit, by a second launch with --lab-quit (debug builds only) ----
     await sleep(8000); // a few tracker samples wait for the page again
