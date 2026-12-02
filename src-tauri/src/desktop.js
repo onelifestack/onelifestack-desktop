@@ -91,9 +91,16 @@
   const watch = setInterval(() => {
     for (const [id, s] of shown) if (s.el && !s.pressed && !document.contains(s.el)) gone(id);
   }, 1000);
-  // after a press: how long the page has to record it before the toast comes back
-  const AGAIN_MS = 1000;
-  window.__olsStop = () => clearInterval(watch);
+  // after a press: how often to look whether the page's act() has settled
+  const SETTLED_MS = 250;
+  // the SPA's pop-up says its act() failed: "Couldn't save, try again" (role="alert", ReminderToast)
+  const failedShown = (el) => [...(el.children || [])].some((c) => (c.getAttribute && c.getAttribute("role") === "alert") || failedShown(c));
+  // the page closes (the tests' end): its timers stop, the looks after a press too
+  let stopped = false;
+  window.__olsStop = () => {
+    stopped = true;
+    clearInterval(watch);
+  };
 
   class DesktopNotification extends EventTarget {
     static get permission() {
@@ -154,16 +161,19 @@
     const button = reminderButtons(s.el).find((b) => text(b) === label);
     if (!button || s.pressed) return false;
     // the press took the toast away (toast.rs). The SPA records the answer, then drops its pop-up; when it couldn't
-    // (offline: act() failed), the pop-up stays and the press would be lost: ~1 s later the toast is shown again
-    // (PR #10 follow-up 2)
+    // (offline: act() failed), the pop-up stays with "Couldn't save, try again" and the press would be lost: the toast
+    // is shown again (PR #10 follow-up 2). Only once act() has settled (PR #14 review 6): while it runs (a slow
+    // network) the toast stays away and another press is ignored, so an answer is never recorded twice.
     s.pressed = true;
     button.click();
-    setTimeout(() => {
-      if (shown.get(id) !== s) return;
-      if (!document.contains(s.el)) return shown.delete(id);
+    const settled = () => {
+      if (stopped || shown.get(id) !== s) return;
+      if (!document.contains(s.el)) return shown.delete(id); // recorded: the pop-up went
+      if (!failedShown(s.el)) return setTimeout(settled, SETTLED_MS); // still on its way
       s.pressed = false;
       invoke("reminder_toast", { toast: { id, buttons: reminderButtons(s.el).map(text) } }).catch(() => shown.delete(id));
-    }, AGAIN_MS);
+    };
+    setTimeout(settled, SETTLED_MS);
     return true;
   };
 })();

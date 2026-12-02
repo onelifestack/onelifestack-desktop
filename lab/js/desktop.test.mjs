@@ -38,6 +38,9 @@ class El {
   click() {
     this.onclick?.();
   }
+  getAttribute(name) {
+    return name === "role" ? (this.role ?? null) : null;
+  }
   remove() {
     if (!this.parentElement) return;
     this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
@@ -216,16 +219,24 @@ test("a stale toast never answers a new reminder, and a pop-up answered in the w
   assert.deepEqual(first, []);
 });
 
+// the SPA's act() failing: ReminderToast shows "Couldn't save, try again" (role="alert") and the pop-up stays
+function failed(el) {
+  const alert = new El("p", "Couldn't save, try again");
+  alert.role = "alert";
+  el.add(alert);
+}
+
 test("a press the page couldn't record shows the toast again; one it recorded doesn't", async () => {
-  // PR #10 follow-up 2: the SPA's act() failed (offline): its pop-up stays, so ~1 s after the press the toast is back
+  // PR #10 follow-up 2: the SPA's act() failed (offline): its pop-up stays with its alert, so the toast is back
   const p = page();
   const pressed = [];
   p.body.add(popup("Stretch", "Stand up.", ["Done", "Skip"], pressed));
   const n = new p.ctx.Notification("Stretch", { body: "Stand up." });
   await sleep(100);
   assert.equal(p.invoked.length, 1);
+  p.body.children[0].querySelectorAll("button")[0].onclick = () => (pressed.push("Done"), failed(p.body.children[0]));
   assert.equal(p.ctx.__olsToastAction(n.id, "Done"), true);
-  await sleep(1300);
+  await sleep(600);
   assert.deepEqual(p.invoked.at(-1), { cmd: "reminder_toast", args: { toast: { id: n.id, buttons: ["Done", "Skip"] } } });
   // pressed again on the shown-again toast: recorded this time (the pop-up goes with the click)
   const el = p.body.children[0];
@@ -236,6 +247,50 @@ test("a press the page couldn't record shows the toast again; one it recorded do
   assert.deepEqual(pressed, ["Done", "Skip"]);
   assert.equal(p.invoked.length, before, "a recorded press: no toast again (the press already took it away)");
   assert.equal(p.ctx.__olsToastAction(n.id, "Done"), false, "answered: nothing more");
+});
+
+test("a slow act(): the toast stays away and a second press is ignored until it settles", async () => {
+  // PR #14 review 6: act() taking over 1 s used to bring the toast back while it ran, and a second press recorded the
+  // answer twice. Now: shown again only once act() has settled and failed; nothing while it runs
+  const p = page();
+  const pressed = [];
+  p.body.add(popup("Stretch", "Stand up.", ["Done", "Skip"], pressed));
+  const n = new p.ctx.Notification("Stretch", { body: "Stand up." });
+  await sleep(100);
+  const el = p.body.children[0];
+  let finish;
+  // act() in flight: the pop-up stays, no alert yet
+  el.querySelectorAll("button")[0].onclick = () => {
+    pressed.push("Done");
+    finish = (ok) => (ok ? el.remove() : failed(el));
+  };
+  const before = p.invoked.length;
+  assert.equal(p.ctx.__olsToastAction(n.id, "Done"), true);
+  await sleep(2500);
+  assert.equal(p.invoked.length, before, "the toast came back while act() was still running");
+  assert.equal(p.ctx.__olsToastAction(n.id, "Done"), false, "a second press while the first is in flight");
+  assert.deepEqual(pressed, ["Done"]);
+  // it settles and failed: the toast is back, and a press now goes through once
+  finish(false);
+  await sleep(600);
+  assert.deepEqual(p.invoked.at(-1), { cmd: "reminder_toast", args: { toast: { id: n.id, buttons: ["Done", "Skip"] } } });
+  el.querySelectorAll("button")[0].onclick = () => (pressed.push("Done"), el.remove());
+  assert.equal(p.ctx.__olsToastAction(n.id, "Done"), true);
+  await sleep(600);
+  assert.deepEqual(pressed, ["Done", "Done"], "one press per act()");
+  // a slow act() that succeeds: never shown again
+  const q = page();
+  const qp = [];
+  q.body.add(popup("Water", "Have a glass.", ["Done"], qp));
+  const m = new q.ctx.Notification("Water", { body: "Have a glass." });
+  await sleep(100);
+  const qel = q.body.children[0];
+  qel.querySelectorAll("button")[0].onclick = () => (qp.push("Done"), setTimeout(() => qel.remove(), 1800));
+  const qBefore = q.invoked.length;
+  assert.equal(q.ctx.__olsToastAction(m.id, "Done"), true);
+  await sleep(2500);
+  assert.equal(q.invoked.length, qBefore);
+  assert.equal(q.ctx.__olsToastAction(m.id, "Done"), false);
 });
 
 test("two reminders with the same words: each toast presses its own pop-up", async () => {
