@@ -39,7 +39,8 @@ const positional = args.filter((a, i) => !a.startsWith("--") && (labAt < 0 || i 
 // --phase4: only the phase 4 lab part (needs --lab); for working on it, never for a result
 const only4 = args.includes("--phase4");
 const portAt = args.indexOf("--port");
-const exe = resolve(positional.filter((a) => a !== args[portAt + 1])[0] ?? join(root, "target/release/onelifestack-desktop.exe"));
+// (the port's value is not the exe; without --port, nothing is dropped)
+const exe = resolve(positional.filter((a) => portAt < 0 || a !== args[portAt + 1])[0] ?? join(root, "target/release/onelifestack-desktop.exe"));
 // the webview's debugging port (--port: another one, when a copy elsewhere holds 9333)
 const port = portAt >= 0 ? Number(args[portAt + 1]) : 9333;
 const scratch = join(root, ".desk/wincheck");
@@ -319,7 +320,7 @@ function fakeServer() {
   // answers 409 has_device for one with a device and 401 for a spent one.
   const paired = `${b64u({ alg: "HS256" })}.${b64u({ sid: "wincheck-paired" })}.${randomBytes(24).toString("base64url")}`;
   const tokens = new Map([[jwt, { live: true, device: false }]]);
-  const state = { trades: 0, browser: 0 };
+  const state = { trades: 0, browser: 0, registered: false };
   const server = createServer((req, res) => {
     const auth = req.headers.authorization ?? "";
     const bearer = auth.startsWith("Bearer ") ? auth.slice(7) : null;
@@ -347,10 +348,13 @@ function fakeServer() {
       if (req.method === "POST" && path === "/api/devices") {
         if (!live && !browser) return json(401, { code: "unauthorized" });
         if (live) tokens.get(bearer).device = true;
+        state.registered = true;
         return json(201, { id: "wincheck-device", kind: "desktop" });
       }
-      // the SPA's vault gate lists the account's devices once signed in
-      if (req.method === "GET" && path === "/api/devices") return live || browser ? json(200, []) : json(401, { code: "unauthorized" });
+      // the SPA's vault gate lists the account's devices once signed in; a device registered here stays listed (a list
+      // without it is a confirmed unlink, and the app wipes: Ruling 2026-12-01)
+      const listed = state.registered ? [{ id: "wincheck-device", kind: "desktop", current: live && tokens.get(bearer)?.device === true }] : [];
+      if (req.method === "GET" && path === "/api/devices") return live || browser ? json(200, listed) : json(401, { code: "unauthorized" });
       if (req.method === "GET" && path === "/api/auth/me") return live || browser ? json(200, { id: "u", email: "wincheck@example.invalid" }) : json(401, { code: "unauthorized" });
       // echoes what it was sent: the bridge must not let the token through
       if (path === "/api/other") return json(200, { youSent: auth, signatureAlone: auth.split(".")[2] ?? "" });
@@ -764,7 +768,12 @@ if (labExe && existsSync(labExe)) {
     await cdp.send("Page.enable");
     await cdp.send("Page.setInterceptFileChooserDialog", { enabled: true });
     const pickAt = Date.now();
-    await clickIf(cdp, "Upload the recovery file instead");
+    // a file chooser opens only on a user gesture: this click is sent as one
+    await cdp.send("Runtime.evaluate", {
+      expression: `(() => { const b = [...document.querySelectorAll("button")].find((x) => x.innerText.trim() === "Upload the recovery file instead"); b && b.click(); return !!b; })()`,
+      userGesture: true,
+      returnByValue: true,
+    });
     const chooser = await cdp.on("Page.fileChooserOpened", pickAt);
     record("phase 5: the recovery file's upload opens a file picker", !!chooser, chooser ? `mode ${chooser.params.mode}` : "no file chooser in 10 s");
     if (chooser && saved) {
