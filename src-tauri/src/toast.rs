@@ -8,16 +8,18 @@
 //! so the SPA's own handler records the answer and sync sends it on, exactly as a click in the window would. A click on
 //! the toast itself opens the window.
 //!
-//! The toast's words are generic ([`REMINDER_TEXT`]; PR #10 follow-up 3): Windows keeps toasts in its notification
-//! database, so no reminder's title or message is ever handed to it (the page doesn't even send them here); the window
-//! shows which reminder it is. Each toast carries a tag (its number) in the app's group, so it is taken out of Action
-//! Center once it is answered: by a press on it, or in the window (`desktop.js` asks with `gone`; follow-up 1).
+//! A reminder's toast shows its title and message, as the browser's notification and the phone's do (owner's call,
+//! 2026-12-03, reversing PR #10 follow-up 3's generic words: Windows keeps toasts in its notification database, which
+//! the owner accepted). The words are capped and escaped here ([`toast_xml`]); a toast without a title, and a
+//! notification that isn't a reminder's, keep the generic words. Nothing about a reminder goes to a log. Each toast
+//! carries a tag (its number) in the app's group, so it is taken out of Action Center once it is answered: by a press on
+//! it, or in the window (`desktop.js` asks with `gone`; follow-up 1).
 use serde::Deserialize;
 use tauri::{AppHandle, Manager};
 
 /// The page's buttons and what the toast hands back for each: the reminders engine's three answers.
 pub const ACTIONS: &[(&str, &str)] = &[("Done", "done"), ("Snooze 10 min", "snoozed"), ("Skip", "skipped")];
-/// All a reminder's toast says (with its buttons).
+/// What a reminder's toast says when the page sent no title.
 pub const REMINDER_TEXT: &str = "Reminder from OneLifeStack";
 /// All a notification that isn't a reminder's says (Focus's timer, say).
 pub const PLAIN_TEXT: &str = "Notification from OneLifeStack";
@@ -34,6 +36,9 @@ pub fn label_for(action: &str) -> Option<&'static str> {
     ACTIONS.iter().find(|(_, a)| *a == action).map(|(l, _)| *l)
 }
 
+/// The longest title and message a toast shows (in characters; Windows cuts long lines anyway).
+pub const MAX_TITLE: usize = 80;
+pub const MAX_BODY: usize = 200;
 /// The most toasts in any minute (reminders come a few an hour; more is a page gone wrong, or a script that shouldn't
 /// be there). A toast shown again after a press the page couldn't record (follow-up 2) counts too.
 pub const MAX_PER_MINUTE: usize = 6;
@@ -57,8 +62,7 @@ impl ToastGate {
     }
 }
 
-/// What the page asks for: show toast `id` with these buttons, or (`gone`) take toast `id` away. No words: a reminder's
-/// title and message never leave the page.
+/// What the page asks for: show toast `id` with these buttons and words, or (`gone`) take toast `id` away.
 #[derive(Debug, Deserialize)]
 pub struct ReminderToast {
     /// the page's number for this reminder showing
@@ -66,6 +70,11 @@ pub struct ReminderToast {
     /// labels, as on the page's pop-up
     #[serde(default)]
     pub buttons: Vec<String>,
+    /// the reminder's title and message, as on the page's pop-up (only a reminder's toast shows them)
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
     /// its pop-up is gone (answered in the window): the toast goes from the screen and Action Center
     #[serde(default)]
     pub gone: bool,
@@ -87,16 +96,35 @@ pub fn checked(t: &ReminderToast) -> Result<Vec<Button>, String> {
     Ok(buttons)
 }
 
-/// The toast's XML: generic words, and for a reminder its buttons and the "reminder" scenario (it stays until answered).
-/// A click on the toast itself hands back "open".
-pub fn toast_xml(buttons: &[Button]) -> String {
+/// Text for the toast's XML: whitespace folded, control characters dropped (XML 1.0 refuses them, and the toast would
+/// not show), at most `max` characters (an ellipsis when cut), and escaped.
+fn words(s: &str, max: usize) -> String {
+    let clean: String = s.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).filter(|c| !c.is_control()).collect();
+    let folded = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cut: String = if folded.chars().count() > max { folded.chars().take(max - 1).collect::<String>() + "…" } else { folded };
+    cut.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
+}
+
+/// The toast's XML. A reminder's: its title and message, its buttons and the "reminder" scenario (it stays until
+/// answered). Anything else, or a reminder without a title: the generic words. A click on the toast itself hands back
+/// "open".
+pub fn toast_xml(buttons: &[Button], title: &str, body: &str) -> String {
     let mut x = String::from("<toast launch=\"open\"");
     if !buttons.is_empty() {
         x.push_str(" scenario=\"reminder\"");
     }
-    x.push_str("><visual><binding template=\"ToastGeneric\"><text>");
-    x.push_str(if buttons.is_empty() { PLAIN_TEXT } else { REMINDER_TEXT });
-    x.push_str("</text></binding></visual>");
+    x.push_str("><visual><binding template=\"ToastGeneric\">");
+    let title = words(title, MAX_TITLE);
+    if buttons.is_empty() || title.is_empty() {
+        x.push_str(&format!("<text>{}</text>", if buttons.is_empty() { PLAIN_TEXT } else { REMINDER_TEXT }));
+    } else {
+        x.push_str(&format!("<text>{title}</text>"));
+        let body = words(body, MAX_BODY);
+        if !body.is_empty() {
+            x.push_str(&format!("<text>{body}</text>"));
+        }
+    }
+    x.push_str("</binding></visual>");
     if !buttons.is_empty() {
         x.push_str("<actions>");
         for (label, action) in buttons {
@@ -145,7 +173,7 @@ pub fn reminder_toast(app: AppHandle, toast: ReminderToast) -> Result<(), String
         return Err("too many toasts".into());
     }
     eprintln!("toast: shown {id} [{}]", buttons.iter().map(|(l, _)| *l).collect::<Vec<_>>().join(", "));
-    show(&app, id, &buttons)?;
+    show(&app, id, &buttons, &toast.title, &toast.body)?;
     // debug builds only (the window check's lab part, nobody at the keyboard): OLS_TOAST_ANSWER=done answers each toast
     // after 8 s through the same path a press takes (8 s: the sync of the reminder's own "fired" is over by then, so a
     // batch after the answer is the answer's)
@@ -176,14 +204,14 @@ fn app_id(app: &AppHandle) -> String {
 }
 
 #[cfg(windows)]
-fn show(app: &AppHandle, id: u32, buttons: &[Button]) -> Result<(), String> {
+fn show(app: &AppHandle, id: u32, buttons: &[Button], title: &str, body: &str) -> Result<(), String> {
     use windows::core::{IInspectable, Interface, HSTRING};
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::Foundation::TypedEventHandler;
     use windows::UI::Notifications::{ToastActivatedEventArgs, ToastNotification, ToastNotificationManager};
     let shown = || -> windows::core::Result<()> {
         let doc = XmlDocument::new()?;
-        doc.LoadXml(&HSTRING::from(toast_xml(buttons)))?;
+        doc.LoadXml(&HSTRING::from(toast_xml(buttons, title, body)))?;
         let n = ToastNotification::CreateToastNotification(&doc)?;
         n.SetTag(&HSTRING::from(id.to_string()))?;
         n.SetGroup(&HSTRING::from(GROUP))?;
@@ -218,7 +246,7 @@ fn remove(app: &AppHandle, id: u32) {
 }
 
 #[cfg(not(windows))]
-fn show(_: &AppHandle, _: u32, _: &[Button]) -> Result<(), String> {
+fn show(_: &AppHandle, _: u32, _: &[Button], _: &str, _: &str) -> Result<(), String> {
     Err("toasts are Windows only for now".into())
 }
 
@@ -230,7 +258,7 @@ mod tests {
     use super::*;
 
     fn toast(buttons: &[&str]) -> ReminderToast {
-        ReminderToast { id: 7, buttons: buttons.iter().map(|b| b.to_string()).collect(), gone: false }
+        ReminderToast { id: 7, buttons: buttons.iter().map(|b| b.to_string()).collect(), title: String::new(), body: String::new(), gone: false }
     }
 
     #[test]
@@ -261,21 +289,42 @@ mod tests {
     }
 
     #[test]
-    fn the_toast_says_only_generic_words() {
-        // PR #10 follow-up 3: Windows keeps toasts in its notification database, so no reminder's words go there. The
-        // page sends none (a title or message it sent anyway is not even read), and the XML is the generic text plus
-        // the engine's buttons
-        let t: ReminderToast = serde_json::from_str(r#"{"id":3,"title":"Call the bank","body":"about the loan","buttons":["Done","Skip"]}"#).unwrap();
-        let xml = toast_xml(&checked(&t).unwrap());
+    fn a_reminder_toast_shows_its_title_and_message() {
+        // owner, 2026-12-03: the toast names the reminder, as the browser's notification and the phone's do
+        let t: ReminderToast = serde_json::from_str(r#"{"id":3,"title":"Stretch","body":"Stretch for a min","buttons":["Done","Skip"]}"#).unwrap();
         assert_eq!(
-            xml,
-            r#"<toast launch="open" scenario="reminder"><visual><binding template="ToastGeneric"><text>Reminder from OneLifeStack</text></binding></visual><actions><action content="Done" arguments="done" activationType="foreground"/><action content="Skip" arguments="skipped" activationType="foreground"/></actions></toast>"#
+            toast_xml(&checked(&t).unwrap(), &t.title, &t.body),
+            r#"<toast launch="open" scenario="reminder"><visual><binding template="ToastGeneric"><text>Stretch</text><text>Stretch for a min</text></binding></visual><actions><action content="Done" arguments="done" activationType="foreground"/><action content="Skip" arguments="skipped" activationType="foreground"/></actions></toast>"#
         );
-        assert!(!xml.contains("bank") && !xml.contains("loan"));
-        assert_eq!(toast_xml(&[]), r#"<toast launch="open"><visual><binding template="ToastGeneric"><text>Notification from OneLifeStack</text></binding></visual></toast>"#);
+        // no message: the title alone; no title: the generic words
+        let b = checked(&t).unwrap();
+        assert!(toast_xml(&b, "Stretch", "  ").contains("<text>Stretch</text></binding>"));
+        assert!(toast_xml(&b, "", "a message").contains("<text>Reminder from OneLifeStack</text></binding>"));
+        // a notification that isn't a reminder's never shows its words
+        assert_eq!(toast_xml(&[], "Focus", "done"), r#"<toast launch="open"><visual><binding template="ToastGeneric"><text>Notification from OneLifeStack</text></binding></visual></toast>"#);
+        // the page sends the pop-up's words, both when it first shows and when a toast is shown again
         let js = include_str!("desktop.js");
-        let call = js.split("invoke(\"reminder_toast\"").nth(1).unwrap().split(')').next().unwrap();
-        assert!(!call.contains("title") && !call.contains("body"), "desktop.js sends reminder words: {call}");
+        // each call's arguments run up to its `.catch(` (a `)` comes earlier: `reminderButtons(s.el)`)
+        let calls: Vec<&str> = js.split("invoke(\"reminder_toast\"").skip(1).map(|c| c.split(".catch(").next().unwrap()).filter(|c| !c.contains("gone")).collect();
+        assert_eq!(calls.len(), 2);
+        for c in calls {
+            assert!(c.contains("title") && c.contains("body"), "desktop.js sends no words: {c}");
+        }
+    }
+
+    #[test]
+    fn a_toasts_words_are_escaped_and_capped() {
+        let b = checked(&toast(&["Done"])).unwrap();
+        let xml = toast_xml(&b, "Tea & <b>\"biscuits\"</b>", "it's\n\ttime");
+        assert!(xml.contains("<text>Tea &amp; &lt;b&gt;&quot;biscuits&quot;&lt;/b&gt;</text><text>it&apos;s time</text>"), "{xml}");
+        let long = "x".repeat(500);
+        let xml = toast_xml(&b, &long, &long);
+        assert!(xml.contains(&format!("<text>{}…</text>", "x".repeat(MAX_TITLE - 1))));
+        assert!(xml.contains(&format!("<text>{}…</text>", "x".repeat(MAX_BODY - 1))));
+        // control characters (a pasted \u{1}) are dropped: XML 1.0 refuses them and the toast wouldn't show
+        assert!(toast_xml(&b, "Str\u{1}etch\u{7f}", "a\u{0}b").contains("<text>Stretch</text><text>ab</text>"));
+        // characters, not bytes: a cut never splits one
+        assert!(toast_xml(&b, &"é".repeat(100), "").contains(&format!("<text>{}…</text>", "é".repeat(MAX_TITLE - 1))));
     }
 
     #[test]
