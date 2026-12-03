@@ -96,9 +96,11 @@ pub fn checked(t: &ReminderToast) -> Result<Vec<Button>, String> {
     Ok(buttons)
 }
 
-/// Text for the toast's XML: whitespace folded, at most `max` characters (an ellipsis when cut), and escaped.
+/// Text for the toast's XML: whitespace folded, control characters dropped (XML 1.0 refuses them, and the toast would
+/// not show), at most `max` characters (an ellipsis when cut), and escaped.
 fn words(s: &str, max: usize) -> String {
-    let folded = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean: String = s.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).filter(|c| !c.is_control()).collect();
+    let folded = clean.split_whitespace().collect::<Vec<_>>().join(" ");
     let cut: String = if folded.chars().count() > max { folded.chars().take(max - 1).collect::<String>() + "…" } else { folded };
     cut.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
 }
@@ -302,7 +304,8 @@ mod tests {
         assert_eq!(toast_xml(&[], "Focus", "done"), r#"<toast launch="open"><visual><binding template="ToastGeneric"><text>Notification from OneLifeStack</text></binding></visual></toast>"#);
         // the page sends the pop-up's words, both when it first shows and when a toast is shown again
         let js = include_str!("desktop.js");
-        let calls: Vec<&str> = js.split("invoke(\"reminder_toast\"").skip(1).map(|c| c.split(')').next().unwrap()).filter(|c| !c.contains("gone")).collect();
+        // each call's arguments run up to its `.catch(` (a `)` comes earlier: `reminderButtons(s.el)`)
+        let calls: Vec<&str> = js.split("invoke(\"reminder_toast\"").skip(1).map(|c| c.split(".catch(").next().unwrap()).filter(|c| !c.contains("gone")).collect();
         assert_eq!(calls.len(), 2);
         for c in calls {
             assert!(c.contains("title") && c.contains("body"), "desktop.js sends no words: {c}");
@@ -318,6 +321,8 @@ mod tests {
         let xml = toast_xml(&b, &long, &long);
         assert!(xml.contains(&format!("<text>{}…</text>", "x".repeat(MAX_TITLE - 1))));
         assert!(xml.contains(&format!("<text>{}…</text>", "x".repeat(MAX_BODY - 1))));
+        // control characters (a pasted \u{1}) are dropped: XML 1.0 refuses them and the toast wouldn't show
+        assert!(toast_xml(&b, "Str\u{1}etch\u{7f}", "a\u{0}b").contains("<text>Stretch</text><text>ab</text>"));
         // characters, not bytes: a cut never splits one
         assert!(toast_xml(&b, &"é".repeat(100), "").contains(&format!("<text>{}…</text>", "é".repeat(MAX_TITLE - 1))));
     }
