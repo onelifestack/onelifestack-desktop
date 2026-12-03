@@ -10,11 +10,11 @@
 //   working), because a locked vault stops sync, presence and reminders until someone unlocks it, and the window lives
 //   on in the tray for hours. Windows' own lock screen still guards the computer.
 // - Notifications. `Notification` is replaced: its permission is the shell's own (always "granted" to the page; Windows'
-//   notification settings for OneLifeStack decide); a notification becomes a Windows toast (toast.rs) with generic
-//   words. For a reminder, the toast has the buttons of the page's own pop-up, and a press on the toast presses that
-//   same button on that very pop-up (window.__olsToastAction), so the SPA records it and syncs it as it would a click
-//   in the window; a press it couldn't record shows the toast again, and a pop-up answered in the window takes its
-//   toast away.
+//   notification settings for OneLifeStack decide); a notification becomes a Windows toast (toast.rs): a reminder's with
+//   its title and message, anything else with generic words. For a reminder, the toast has the buttons of the page's own
+//   pop-up, and a press on the toast presses that same button on that very pop-up (window.__olsToastAction), so the SPA
+//   records it and syncs it as it would a click in the window; a press it couldn't record shows the toast again, and a
+//   pop-up answered in the window takes its toast away.
 (() => {
   const invoke = (cmd, args) => {
     const i = window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke;
@@ -128,9 +128,9 @@
             const plain = [...shown].filter(([, s]) => !s.el && s !== entry);
             for (const [id] of plain.slice(0, Math.max(0, plain.length - MAX_PLAIN + 1))) shown.delete(id);
           }
-          // no words: the toast says "Reminder from OneLifeStack" (toast.rs); the window shows which one
+          // a reminder's toast shows its title and message (toast.rs; a notification that isn't one: generic words)
           const buttons = el ? reminderButtons(el).map(text) : [];
-          return invoke("reminder_toast", { toast: { id: this.id, buttons } });
+          return invoke("reminder_toast", { toast: { id: this.id, buttons, title: this.title, body: this.body } });
         })
         .catch(() => shown.delete(this.id));
     }
@@ -171,7 +171,7 @@
       if (!document.contains(s.el)) return shown.delete(id); // recorded: the pop-up went
       if (!failedShown(s.el)) return setTimeout(settled, SETTLED_MS); // still on its way
       s.pressed = false;
-      invoke("reminder_toast", { toast: { id, buttons: reminderButtons(s.el).map(text) } }).catch(() => shown.delete(id));
+      invoke("reminder_toast", { toast: { id, buttons: reminderButtons(s.el).map(text), title: s.n.title, body: s.n.body } }).catch(() => shown.delete(id));
     };
     setTimeout(settled, SETTLED_MS);
     return true;
