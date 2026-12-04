@@ -37,7 +37,6 @@
   were never allowed in the SPA. Turn them off in Windows (Settings > System > Notifications > OneLifeStack).
 - **Your call (unchanged): the vault's idle lock is "never" on this computer by default** (`desktop.js`, only when no
   choice was made). A locked vault stops sync, presence and reminders; Windows' own lock screen still guards it.
-- PR #14 review follow-ups: see issue #15 and git history (draft-release job: **not run**).
 ## Checks (run here 2026-12-02, Predator, worker session, real SPA b9715567 in `dist/`)
 - `cargo test --workspace` 165 passed; `cargo clippy --workspace --all-targets -- -D warnings` clean; `npm run
   test:js` 13/13 (the slow-`act()` test fails on the old `desktop.js`).
@@ -68,7 +67,7 @@
   tracker's last take. Presence: input anywhere on the computer in the last 2 min. Reminders become Windows toasts with
   the pop-up's buttons; a press presses the page's own button. A notification with no pop-up is a plain toast.
 ## Not done (and why)
-- Snapshot proof (no account there; never sign up on it). Draft-release job not run (above). `desk gate --no-build`:
+- Snapshot proof (no account there; never sign up on it). Draft-release job (PR #14, issue #15) not run. `desk gate --no-build`:
   needs approval in worker sessions; not run. CI on the PR: not seen from here.
 ## Known limits
 - Every start needs the vault unlocked (the SPA's rule); a `--minimized` start runs no sync until then.
