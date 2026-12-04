@@ -1061,7 +1061,7 @@ if (labExe && existsSync(labExe)) {
   const left = deleteUnder(LAB_PREFIX);
   record(`the lab's Credential Manager targets (${LAB_PREFIX}*) are deleted`, left.length === 0, left.join(", "));
   const created = ownSettingsCreated();
-  record("the owner's own settings are as they were", true, created.length ? `this run's release build created ${created.join(", ")}: deleted` : "");
+  record("no build in this run stored one of the owner's settings", created.length === 0, created.length ? `${created.join(", ")} created in this run: deleted again` : "");
 }
 
 // the refusal of https://example.com is the check above doing its job, not a problem

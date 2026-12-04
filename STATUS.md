@@ -1,10 +1,12 @@
 # Status (2026-12-04)
 ## Issue #19 (0.1.2, `feat/issue-20`): the lab wrote the owner's tracking answer
-- **Cause found:** Credential Manager is per Windows user, and the lab runs as the owner. A confirm the lab closed with
-  WM_CLOSE (`taskkill` without /F, e.g. `probe-hidden --close`) answers "Not now", stored as `settings/tracking = off`.
+- **Likely cause (not confirmed: nothing shows which run wrote it):** Credential Manager is per Windows user, and the
+  lab runs as the owner. A confirm closed with WM_CLOSE (`taskkill` without /F, e.g. `probe-hidden --close`) answers
+  "Not now", stored as `settings/tracking = off`.
 - **Fix:** debug builds take `OLS_CRED_PREFIX` for every target; every lab script sets `com.onelifestack.desktop.lab/`
   and deletes it after (`lab/creds.mjs`). A release build never reads it, so the lab also deletes any
-  `com.onelifestack.desktop/settings/*` a run created. At start the app deletes loopback leftovers (token, `device-id/`,
+  `com.onelifestack.desktop/settings/*` a run created, and records that as a FAIL. **Your call:** this goes beyond what
+  was asked (it deletes under your own prefix; an answer you give in your own app during a run would go too). At start the app deletes loopback leftovers (token, `device-id/`,
   `device-account/` for `http://127.0.0.1:*` / `localhost:*`; never settings, never this run's own server).
 - **For the page:** `tracker_status` → `{consent: allowed|declined|not_asked, pausedUntil}`; `tracker_ask_consent` shows
   the same confirm (no confirm when already allowed). `olstracking` after an answer, a pause start/end, a switch.
@@ -12,7 +14,9 @@
   `lab/accountcheck.mjs` with a release exe still signs a throwaway account in under the owner's homelab target.
 - Checks 2026-12-04 (worker session, placeholder `dist/`): `cargo test --workspace` 174 + 1 (own process: the
   prefix) passed; clippy clean; `npm run test:js` 16/17: the presence test needs the SPA's source (`fetch-spa`), not run.
-  Three toast tests were stale since PR #18 (they expected no title/message): updated. Window check: **not run**.
+  Three toast tests were stale since PR #18 (they expected no title/message): updated. test:js now syntax-checks the
+  lab scripts and does a real cmdkey list/delete under a test prefix. **Lab scripts not executed** (window check,
+  installcheck: need the real SPA built and the exes); `desk gate` not run.
 ## Earlier (phase 5, PR #14)
 - **Ruling 2026-12-01 (replaces "a 401 on sync wipes at once").** A 401 on sync is "sign in again": the sign-in goes
   (token, cookies), the vault locks, **nothing is erased**. The wipe runs only on a confirmed unlink of **the same

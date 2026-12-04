@@ -2,7 +2,10 @@
 // The lab runs as the owner's Windows user, and Credential Manager is per user: a scratch USERPROFILE doesn't separate
 // it. So a debug build in the lab keeps its targets under LAB_PREFIX (OLS_CRED_PREFIX, read by debug builds only), and
 // everything under it is deleted when a script ends. A release build never reads the variable: for those,
-// guardOwnSettings() deletes any of the app's own settings a run created (a confirm closed by WM_CLOSE answers "Not now").
+// guardOwnSettings() notes which of the app's own settings exist, and at the end deletes any that appeared during the
+// run (likely: a confirm closed by WM_CLOSE answers "Not now"). The scripts record that as a FAIL, since a build stored
+// one of the owner's settings. One the owner set in their own app during a run would be deleted too: don't answer the
+// app's confirm while a lab script runs.
 import { execFileSync } from "node:child_process";
 
 export const OWN_PREFIX = "com.onelifestack.desktop/";

@@ -1,9 +1,10 @@
 // Issue #19: the lab never writes the owner's Credential Manager targets. Run with `npm run test:js`.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { LAB_ENV, LAB_PREFIX, OWN_PREFIX, deleteUnder, namesIn } from "../creds.mjs";
+import { LAB_ENV, LAB_PREFIX, OWN_PREFIX, credentialThere, credentialsUnder, deleteCredential, deleteUnder, namesIn } from "../creds.mjs";
 
 const lab = resolve(import.meta.dirname, "..");
 const src = (f) => readFileSync(join(lab, f), "utf8");
@@ -42,6 +43,28 @@ test("cmdkey's listing gives the target names", () => {
     "virtualapp/didlogical",
     "Domain:interactive=SERVER\\user",
   ]);
+});
+
+test("the lab scripts parse", () => {
+  for (const f of ["creds.mjs", "wincheck.mjs", "installcheck.mjs", "accountcheck.mjs", "probe-hidden.mjs"]) {
+    execFileSync(process.execPath, ["--check", join(lab, f)], { stdio: "pipe" });
+  }
+});
+
+test("listing and deleting under a prefix work on this computer's Credential Manager", { skip: process.platform !== "win32" }, () => {
+  // a test-only prefix, never the app's own or the lab's
+  const p = `com.onelifestack.desktop.test-js-${process.pid}/`;
+  const a = `${p}device-id/http://127.0.0.1:1`;
+  const b = `${p}settings/tracking`;
+  for (const t of [a, b]) execFileSync("cmdkey", [`/generic:${t}`, "/user:OneLifeStack", "/pass:x"], { stdio: "ignore" });
+  try {
+    assert.deepEqual(credentialsUnder(p).sort(), [a, b]);
+    assert.ok(credentialThere(a) && !credentialThere(`${p}device-id`), "only the exact name counts");
+    assert.deepEqual(deleteUnder(p), []);
+    assert.deepEqual(credentialsUnder(p), []);
+  } finally {
+    for (const t of [a, b]) deleteCredential(t);
+  }
 });
 
 test("every lab script that starts the app gives it the lab's prefix and cleans up after", () => {
