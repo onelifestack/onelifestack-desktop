@@ -1,7 +1,19 @@
-# Status (2026-12-02)
-## Owner, read first
-- Phase 5 (About, update check, draft release, install/update proof; issue #11, PR #14) plus PR #14's review
-  follow-ups (issue #15), on `feat/issue-15`, on top of PR #14's head (`feat/issue-11` f42833f). One commit per item.
+# Status (2026-12-04)
+## Issue #19 (0.1.2, `feat/issue-20`): the lab wrote the owner's tracking answer
+- **Cause found:** Credential Manager is per Windows user, and the lab runs as the owner. A confirm the lab closed with
+  WM_CLOSE (`taskkill` without /F, e.g. `probe-hidden --close`) answers "Not now", stored as `settings/tracking = off`.
+- **Fix:** debug builds take `OLS_CRED_PREFIX` for every target; every lab script sets `com.onelifestack.desktop.lab/`
+  and deletes it after (`lab/creds.mjs`). A release build never reads it, so the lab also deletes any
+  `com.onelifestack.desktop/settings/*` a run created. At start the app deletes loopback leftovers (token, `device-id/`,
+  `device-account/` for `http://127.0.0.1:*` / `localhost:*`; never settings, never this run's own server).
+- **For the page:** `tracker_status` → `{consent: allowed|declined|not_asked, pausedUntil}`; `tracker_ask_consent` shows
+  the same confirm (no confirm when already allowed). `olstracking` after an answer, a pause start/end, a switch.
+- **Not done here:** desktop-pipeline's `wincheck/desk.ps1` is outside this repo: it needs the same `OLS_CRED_PREFIX`.
+  `lab/accountcheck.mjs` with a release exe still signs a throwaway account in under the owner's homelab target.
+- Checks 2026-12-04 (worker session, placeholder `dist/`): `cargo test --workspace` 174 + 1 (own process: the
+  prefix) passed; clippy clean; `npm run test:js` 16/17: the presence test needs the SPA's source (`fetch-spa`), not run.
+  Three toast tests were stale since PR #18 (they expected no title/message): updated. Window check: **not run**.
+## Earlier (phase 5, PR #14)
 - **Ruling 2026-12-01 (replaces "a 401 on sync wipes at once").** A 401 on sync is "sign in again": the sign-in goes
   (token, cookies), the vault locks, **nothing is erased**. The wipe runs only on a confirmed unlink of **the same
   account**: signed in again as the account this computer's device was registered with, its device list no longer has
@@ -18,16 +30,7 @@
   were never allowed in the SPA. Turn them off in Windows (Settings > System > Notifications > OneLifeStack).
 - **Your call (unchanged): the vault's idle lock is "never" on this computer by default** (`desktop.js`, only when no
   choice was made). A locked vault stops sync, presence and reminders; Windows' own lock screen still guards it.
-## PR #14 review follow-ups (what changed)
-1 Account switch never wipes (above). Tests: same account + device missing: wiped; other account (list or 404
-re-bind): nothing erased; erase and continue (the new account registers): old leftovers cleared, sign-in kept.
-2 `draft-release`: only a hand-run on `develop` or a `v*` tag, never Dependabot or a fork; finds an existing release
-with `gh release list --json tagName,isDraft`; a draft gets files, notes and target updated, a published one is refused.
-8 It takes the `installer` job's artifact (`gh run download`), no second build. **Not run** (the job skips on PRs;
-CI green on the PR says nothing about it). Kept: no draft on every push to `develop`.
-6 Toast: shown again only once the page's `act()` has settled and failed (its "Couldn't save" alert); a press while
-one is in flight is ignored. 7 Updater: the installer is opened write-locked, its SHA-256 checked again through that
-handle, and started while the handle is held; a mismatch never runs. 4 Version 0.1.1 + `changelog.json` (update proof).
+- PR #14 review follow-ups: see issue #15 and git history (draft-release job: **not run**).
 ## Checks (run here 2026-12-02, Predator, worker session, real SPA b9715567 in `dist/`)
 - `cargo test --workspace` 165 passed; `cargo clippy --workspace --all-targets -- -D warnings` clean; `npm run
   test:js` 13/13 (the slow-`act()` test fails on the old `desktop.js`).

@@ -2,7 +2,7 @@
   "name": "onelifestack-desktop",
   "private": true,
   "license": "UNLICENSED",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "scripts": {
     "tauri": "tauri",
     "fetch-spa": "bash scripts/fetch-spa.sh",
