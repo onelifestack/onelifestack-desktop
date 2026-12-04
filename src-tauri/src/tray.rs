@@ -134,6 +134,8 @@ fn pause_or_resume(app: &AppHandle) {
         state.pause_until(now, now + PAUSE_MS, offset);
     }
     refresh(app);
+    // the page shows the pause at once (issue #19)
+    crate::tracking::tell_page(app);
 }
 
 /// Quit: the whole app ends (lib.rs gives the page its last take first), so the page's sync, presence and reminders

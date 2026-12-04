@@ -1,7 +1,15 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "The main window may call the app's own commands and nothing else: the /api bridge (api_fetch), a vault file in its own app (open_file, which asks first), taking recorded screen time (tracker_take), the apps to ignore (tracker_settings) and a reminder as a Windows toast (reminder_toast). No core:default, no plugin commands: window, tray, autostart, the opener, the dialog and the toasts are driven from Rust.",
+  "description": "The main window may call the app's own commands and nothing else: the /api bridge (api_fetch), a vault file in its own app (open_file, which asks first), taking recorded screen time (tracker_take), the apps to ignore (tracker_settings), whether tracking is allowed and paused (tracker_status), the native 'may OneLifeStack track?' confirm, whose answer only the person gives (tracker_ask_consent), and a reminder as a Windows toast (reminder_toast). No core:default, no plugin commands: window, tray, autostart, the opener, the dialog and the toasts are driven from Rust.",
   "windows": ["main"],
-  "permissions": ["allow-api-fetch", "allow-open-file", "allow-tracker-take", "allow-tracker-settings", "allow-reminder-toast"]
+  "permissions": [
+    "allow-api-fetch",
+    "allow-open-file",
+    "allow-tracker-take",
+    "allow-tracker-settings",
+    "allow-tracker-status",
+    "allow-tracker-ask-consent",
+    "allow-reminder-toast"
+  ]
 }
