@@ -19,12 +19,12 @@ use std::sync::Mutex;
 
 use serde::Serialize;
 
-use crate::tokens::{Vault, TARGET_PREFIX};
+use crate::tokens::{prefix, Vault};
 use crate::tracker::{AppName, Batch, Tracker, NOTICE};
 
 /// The Credential Manager target of the ignore list.
 pub fn ignored_target() -> String {
-    format!("{TARGET_PREFIX}settings/ignored-apps")
+    format!("{}settings/ignored-apps", prefix())
 }
 /// Credential Manager holds at most 2560 bytes per credential: the list must fit.
 pub const MAX_IGNORED_BYTES: usize = 2560;
@@ -69,16 +69,17 @@ impl IgnoredApps {
 
 /// The Credential Manager target of a pause's end (epoch ms), so a pause survives a restart.
 pub fn paused_target() -> String {
-    format!("{TARGET_PREFIX}settings/paused-until")
+    format!("{}settings/paused-until", prefix())
 }
 
 /// The Credential Manager target of the person's answer to "may OneLifeStack track?" ("on" / "off").
 pub fn consent_target() -> String {
-    format!("{TARGET_PREFIX}settings/tracking")
+    format!("{}settings/tracking", prefix())
 }
 
 /// The person's answer: nothing is recorded until it is [`Consent::Allowed`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Consent {
     NotAsked,
     Allowed,
@@ -192,6 +193,19 @@ impl Tracking {
         let t = self.lock();
         TrackerView { ignored: t.ignored(), seen: t.seen(), paused_until: t.paused_until().filter(|u| *u > now), notice: NOTICE }
     }
+    /// What the page shows about tracking on this computer (`tracker_status`).
+    pub fn status(&self, now: i64) -> TrackerStatus {
+        let paused_until = self.lock().paused_until().filter(|u| *u > now);
+        TrackerStatus { consent: self.consent(), paused_until }
+    }
+}
+
+/// `tracker_status`'s answer: `{ consent: "allowed" | "declined" | "not_asked", pausedUntil: <epoch ms> | null }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackerStatus {
+    pub consent: Consent,
+    pub paused_until: Option<i64>,
 }
 
 /// What the "Apps to ignore" panel shows.
@@ -273,9 +287,65 @@ pub fn ask_consent(app: &tauri::AppHandle) {
         .buttons(MessageDialogButtons::OkCancelCustom("Allow".to_string(), "Not now".to_string()))
         .show(move |allow| {
             ASKING.store(false, Ordering::SeqCst);
+            *LAST_ANSWER.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::time::Instant::now());
             answer.state::<Tracking>().set_consent(allow);
             crate::tray::refresh(&answer);
+            tell_page(&answer);
         });
+}
+
+/// The page's cue that tracking's status changed (an answer to the confirm, a pause starting or ending, a reset): it
+/// calls `tracker_status` again.
+pub const STATUS_JS: &str = "window.dispatchEvent(new Event('olstracking'))";
+
+/// Sends [`STATUS_JS`] to the window.
+pub fn tell_page(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.eval(STATUS_JS);
+    }
+}
+
+/// Whether tracking is allowed on this computer and paused until when: the page shows "Tracking is off on this
+/// computer" with a Turn on button from it (issue #19).
+#[tauri::command]
+pub fn tracker_status(state: tauri::State<'_, Tracking>) -> TrackerStatus {
+    state.status(now_and_offset().0)
+}
+
+/// The page's Turn on button: the same confirm as the tray's "Turn on tracking…" (the notice, Allow / Not now). The page
+/// can't set the answer: only the person's press in the confirm counts, and the page hears of it by `olstracking`.
+/// Already allowed: no confirm. Answers with the status as it is now (before any answer).
+/// Not within [`PAGE_ASK_PAUSE`] of the last answer, so a page can't put the confirm back up the moment it is answered.
+#[tauri::command]
+pub fn tracker_ask_consent(app: tauri::AppHandle, state: tauri::State<'_, Tracking>) -> TrackerStatus {
+    let last = *LAST_ANSWER.lock().unwrap_or_else(|p| p.into_inner());
+    if page_may_ask(state.consent(), last.map(|t| t.elapsed())) {
+        ask_consent(&app);
+    }
+    state.status(now_and_offset().0)
+}
+
+/// When the confirm was last answered (any way: at start, the tray, the page).
+static LAST_ANSWER: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+/// How long after an answer the page's Turn on shows no confirm.
+pub const PAGE_ASK_PAUSE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether the page's Turn on shows the confirm: not when tracking is already allowed, nor within [`PAGE_ASK_PAUSE`] of
+/// the last answer (`since_answer`).
+pub fn page_may_ask(consent: Consent, since_answer: Option<std::time::Duration>) -> bool {
+    consent != Consent::Allowed && since_answer.is_none_or(|d| d >= PAGE_ASK_PAUSE)
+}
+
+/// The tracker loop's watch on the pause: true once when it starts or ends (by the tray or by its hour running out).
+#[derive(Debug, Default)]
+pub struct PauseWatch(Option<bool>);
+impl PauseWatch {
+    pub fn changed(&mut self, paused: bool) -> bool {
+        let changed = self.0.is_some_and(|p| p != paused);
+        self.0 = Some(paused);
+        changed
+    }
 }
 
 /// At start (the autostart launch hidden in the tray too): asks when the person never answered. Debug builds only (the
@@ -427,6 +497,7 @@ pub fn run_loop(app: tauri::AppHandle) {
             let mut nudger = Nudger::default();
             let mut flush = MinuteFlush::default();
             let mut input = crate::presence::InputFeed::default();
+            let mut pause = PauseWatch::default();
             loop {
                 let state = app.state::<Tracking>();
                 // nothing at all about the app in front until the person allowed it (PR #8 follow-up 2)
@@ -445,6 +516,10 @@ pub fn run_loop(app: tauri::AppHandle) {
                     (today_label(t.today_ms(now, &zone)), t.is_paused(now), t.outbox.waiting(), t.outbox.takes())
                 };
                 crate::tray::show_state(&app, &label, paused, state.consent() == Consent::Allowed);
+                // a pause's hour ran out (or the tray started or ended one): the page shows it again
+                if pause.changed(paused) {
+                    tell_page(&app);
+                }
                 // presence: input anywhere on this computer since the last reading counts for the page (presence.rs);
                 // the same idle reading, nothing recorded, and only while tracking is allowed (PR #10 follow-up 7)
                 if crate::presence::passes_on(state.consent() == Consent::Allowed, input.reading(now, sample.idle_ms)) {
@@ -670,6 +745,75 @@ mod tests {
         assert!(!n.due(9 * M, true, takes));
         assert!(!n.due(10 * M, false, takes));
         assert!(n.due(11 * M, true, takes));
+    }
+
+    #[test]
+    fn tracker_status_says_the_answer_and_the_pause_in_the_pages_words() {
+        // issue #19: the page shows "Tracking is off on this computer" from this
+        let v = FakeVault::default();
+        let start = || Tracking::start(IgnoredApps::new(Box::new(v.clone()), ignored_target()), Box::new(v.clone()), 1_000, 0);
+        let t = start();
+        assert_eq!(serde_json::to_value(t.status(1_000)).unwrap(), serde_json::json!({ "consent": "not_asked", "pausedUntil": null }));
+        t.set_consent(false);
+        assert_eq!(serde_json::to_value(t.status(1_000)).unwrap(), serde_json::json!({ "consent": "declined", "pausedUntil": null }));
+        t.set_consent(true);
+        t.pause_until(1_000, 3_601_000, 0);
+        assert_eq!(serde_json::to_value(t.status(2_000)).unwrap(), serde_json::json!({ "consent": "allowed", "pausedUntil": 3_601_000 }));
+        // the hour is over: no pause
+        assert_eq!(t.status(3_601_000).paused_until, None);
+        // after a restart, the same
+        assert_eq!(start().status(2_000), TrackerStatus { consent: Consent::Allowed, paused_until: Some(3_601_000) });
+    }
+
+    #[test]
+    fn the_page_can_only_ask_and_hears_of_every_change() {
+        let src = include_str!("tracking.rs");
+        let code = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+        // the page's command shows the confirm; it never sets the answer itself
+        let ask = code.split("pub fn tracker_ask_consent(").nth(1).unwrap().split("pub struct PauseWatch").next().unwrap();
+        assert!(ask.contains("ask_consent(&app)"));
+        assert!(!ask.contains("set_consent"), "the page set the answer");
+        let status = code.split("pub fn tracker_status(").nth(1).unwrap().split("#[tauri::command]").next().unwrap();
+        assert!(!status.contains("set_consent") && !status.contains("ask_consent"));
+        // only the confirm's press sets it, then the page is told
+        let shown = code.split("pub fn ask_consent(").nth(1).unwrap().split("pub const STATUS_JS").next().unwrap();
+        assert!(shown.contains(".message(NOTICE)") && shown.contains("set_consent(allow)") && shown.contains("tell_page(&answer)"));
+        assert_eq!(STATUS_JS, "window.dispatchEvent(new Event('olstracking'))");
+        // a pause from the tray, a pause's end in the loop, a reset after a switch
+        let tray = include_str!("tray.rs");
+        let pr = tray.split("fn pause_or_resume(").nth(1).unwrap().split("pub fn quit(").next().unwrap();
+        assert!(pr.contains("ask_consent(app)") && pr.contains("crate::tracking::tell_page(app)"));
+        let lp = code.split("pub fn run_loop(").nth(1).unwrap();
+        assert!(lp.contains("if pause.changed(paused) {\n                    tell_page(&app);"));
+        let rv = include_str!("revoke.rs");
+        assert!(rv.split("pub fn switched(").nth(1).unwrap().contains("crate::tracking::tell_page(app)"));
+        // both commands are registered for the window
+        let lib = include_str!("lib.rs");
+        assert!(lib.contains("tracking::tracker_status,") && lib.contains("tracking::tracker_ask_consent,"));
+    }
+
+    #[test]
+    fn the_page_cant_put_the_confirm_back_up_at_once() {
+        use std::time::Duration;
+        // review: after "Not now", a page asking again straight away gets no confirm for PAGE_ASK_PAUSE
+        assert!(page_may_ask(Consent::NotAsked, None));
+        assert!(page_may_ask(Consent::Declined, None));
+        assert!(!page_may_ask(Consent::Declined, Some(Duration::from_secs(1))));
+        assert!(!page_may_ask(Consent::Declined, Some(PAGE_ASK_PAUSE - Duration::from_millis(1))));
+        assert!(page_may_ask(Consent::Declined, Some(PAGE_ASK_PAUSE)));
+        assert!(!page_may_ask(Consent::Allowed, None), "already allowed: no confirm");
+        assert!(!page_may_ask(Consent::Allowed, Some(Duration::from_secs(3600))));
+    }
+
+    #[test]
+    fn a_pause_starting_or_ending_is_told_once() {
+        let mut w = PauseWatch::default();
+        assert!(!w.changed(false), "the first reading is no change");
+        assert!(!w.changed(false));
+        assert!(w.changed(true), "a pause started");
+        assert!(!w.changed(true));
+        assert!(w.changed(false), "it ended");
+        assert!(!w.changed(false));
     }
 
     #[test]

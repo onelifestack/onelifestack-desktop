@@ -102,6 +102,14 @@ pub fn focus_main(app: &AppHandle) {
 
 pub fn run() {
     let base = bridge::resolve_base(bridge::base_override().as_deref());
+    // a debug build in the window check's lab keeps its Credential Manager targets under a prefix of its own
+    // (OLS_CRED_PREFIX), never the owner's (issue #19)
+    if tokens::prefix() != tokens::TARGET_PREFIX {
+        eprintln!("lab: Credential Manager targets under {}", tokens::prefix());
+    }
+    // what earlier lab runs left under the app's own targets (a local server's sign-in, device id, account) goes; the
+    // settings, the tracking answer included, are never touched (issue #19)
+    tokens::sweep_leftovers_at_start(&base);
     tauri::Builder::default()
         // one running copy: a second launch brings this one forward (has to be the first plugin); in debug builds a second
         // launch with --lab-quit is the tray's Quit (the window check's lab part: nobody can click the tray)
@@ -132,6 +140,8 @@ pub fn run() {
             files::open_file,
             tracking::tracker_take,
             tracking::tracker_settings,
+            tracking::tracker_status,
+            tracking::tracker_ask_consent,
             toast::reminder_toast
         ])
         .setup(|app| {
@@ -268,14 +278,23 @@ mod tests {
     fn the_window_may_call_the_apps_own_commands_and_nothing_else() {
         let cap: Value = serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
         assert_eq!(cap["windows"], serde_json::json!(["main"]));
-        // phase 4 added allow-reminder-toast (a reminder as a Windows toast) and nothing else
+        // phase 4 added allow-reminder-toast (a reminder as a Windows toast); issue #19 the tracking status and the
+        // page's Turn on (which only shows the confirm); nothing else
         assert_eq!(
             cap["permissions"],
-            serde_json::json!(["allow-api-fetch", "allow-open-file", "allow-tracker-take", "allow-tracker-settings", "allow-reminder-toast"])
+            serde_json::json!([
+                "allow-api-fetch",
+                "allow-open-file",
+                "allow-tracker-take",
+                "allow-tracker-settings",
+                "allow-tracker-status",
+                "allow-tracker-ask-consent",
+                "allow-reminder-toast"
+            ])
         );
-        let build = include_str!("../build.rs");
+        let build: String = include_str!("../build.rs").split_whitespace().collect();
         assert!(
-            build.contains(r#".commands(&["api_fetch", "open_file", "tracker_take", "tracker_settings", "reminder_toast"])"#),
+            build.contains(r#".commands(&["api_fetch","open_file","tracker_take","tracker_settings","tracker_status","tracker_ask_consent","reminder_toast",])"#),
             "the app manifest declares exactly these"
         );
         for p in cap["permissions"].as_array().unwrap() {

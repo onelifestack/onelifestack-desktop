@@ -143,8 +143,11 @@ test("a reminder's toast has the page pop-up's buttons, and its presses press th
   setTimeout(() => p.body.add(popup("Time for a break", "You've been on screens for 50 min.", ["Done", "Snooze 10 min", "Skip"], pressed)), 120);
   await sleep(400);
   assert.equal(p.invoked.length, 1);
-  // no reminder words leave the page (PR #10 follow-up 3): the toast says "Reminder from OneLifeStack" (toast.rs)
-  assert.deepEqual(p.invoked[0], { cmd: "reminder_toast", args: { toast: { id: n.id, buttons: ["Done", "Snooze 10 min", "Skip"] } } });
+  // a reminder's toast shows its title and message (PR #18, which replaced PR #10 follow-up 3's generic words)
+  assert.deepEqual(p.invoked[0], {
+    cmd: "reminder_toast",
+    args: { toast: { id: n.id, buttons: ["Done", "Snooze 10 min", "Skip"], title: "Time for a break", body: "You've been on screens for 50 min." } },
+  });
   // the toast's Done presses the pop-up's Done: the SPA's own act("done") runs, as for a click in the window
   assert.equal(p.ctx.__olsToastAction(n.id, "Done"), true);
   assert.deepEqual(pressed, ["Done"]);
@@ -237,7 +240,7 @@ test("a press the page couldn't record shows the toast again; one it recorded do
   p.body.children[0].querySelectorAll("button")[0].onclick = () => (pressed.push("Done"), failed(p.body.children[0]));
   assert.equal(p.ctx.__olsToastAction(n.id, "Done"), true);
   await sleep(600);
-  assert.deepEqual(p.invoked.at(-1), { cmd: "reminder_toast", args: { toast: { id: n.id, buttons: ["Done", "Skip"] } } });
+  assert.deepEqual(p.invoked.at(-1), { cmd: "reminder_toast", args: { toast: { id: n.id, buttons: ["Done", "Skip"], title: "Stretch", body: "Stand up." } } });
   // pressed again on the shown-again toast: recorded this time (the pop-up goes with the click)
   const el = p.body.children[0];
   el.querySelectorAll("button")[1].onclick = () => (pressed.push("Skip"), el.remove());
@@ -273,7 +276,7 @@ test("a slow act(): the toast stays away and a second press is ignored until it 
   // it settles and failed: the toast is back, and a press now goes through once
   finish(false);
   await sleep(600);
-  assert.deepEqual(p.invoked.at(-1), { cmd: "reminder_toast", args: { toast: { id: n.id, buttons: ["Done", "Skip"] } } });
+  assert.deepEqual(p.invoked.at(-1), { cmd: "reminder_toast", args: { toast: { id: n.id, buttons: ["Done", "Skip"], title: "Stretch", body: "Stand up." } } });
   el.querySelectorAll("button")[0].onclick = () => (pressed.push("Done"), el.remove());
   assert.equal(p.ctx.__olsToastAction(n.id, "Done"), true);
   await sleep(600);

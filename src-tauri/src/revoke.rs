@@ -125,6 +125,8 @@ pub fn switched(app: &AppHandle) {
     let files = app.try_state::<crate::files::OpenFiles>().map(|f| f.root.clone());
     clear_leftovers(&app.state::<crate::tracking::Tracking>(), files.as_deref(), now, crate::bridge::base_override().is_some());
     crate::tray::refresh(app);
+    // tracking is off again until asked: the page shows it
+    crate::tracking::tell_page(app);
 }
 
 /// Clears all of the WebView's data (IndexedDB, storage, cookies, cache), then `then` (from WebView2's completion).

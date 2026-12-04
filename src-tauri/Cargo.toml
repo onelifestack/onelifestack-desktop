@@ -1,6 +1,6 @@
 [package]
 name = "onelifestack-desktop"
-version = "0.1.1"
+version = "0.1.2"
 description = "OneLifeStack for desktop"
 license = "LicenseRef-Proprietary"
 publish = false

@@ -4,6 +4,7 @@
 //   --close: start it shown, then close the window as the X button does (WM_CLOSE: taskkill without /F); it hides
 import { spawn, execFileSync } from "node:child_process";
 import { join, resolve } from "node:path";
+import { LAB_ENV, LAB_PREFIX, deleteUnder, guardOwnSettings } from "./creds.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const exe = resolve(process.argv[2]);
@@ -11,8 +12,12 @@ const minutes = Number(process.argv[3] ?? 7);
 const closeIt = process.argv.includes("--close");
 const port = 9334;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// issue #19: WM_CLOSE (--close) closes every window of the process, a "may OneLifeStack track?" confirm too, which then
+// answers "Not now": a debug build keeps it under the lab's prefix, and one a release build stores is deleted at the end
+const ownSettingsCreated = guardOwnSettings();
 const env = {
   ...process.env,
+  ...LAB_ENV,
   WEBVIEW2_USER_DATA_FOLDER: join(root, ".desk/probe/webview"),
   WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`,
 };
@@ -52,3 +57,8 @@ while (Date.now() - t0 < minutes * 60_000) {
 }
 ws.close();
 spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore" });
+await sleep(2000);
+deleteUnder(LAB_PREFIX);
+const created = ownSettingsCreated();
+if (created === null) console.log("the owner's settings were not checked (cmdkey couldn't list)");
+else if (created.length) console.log(`deleted what this run's build stored in the owner's settings: ${created.join(", ")}`);

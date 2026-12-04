@@ -1,7 +1,26 @@
-# Status (2026-12-02)
-## Owner, read first
-- Phase 5 (About, update check, draft release, install/update proof; issue #11, PR #14) plus PR #14's review
-  follow-ups (issue #15), on `feat/issue-15`, on top of PR #14's head (`feat/issue-11` f42833f). One commit per item.
+# Status (2026-12-04)
+## Issue #19 (0.1.2, `feat/issue-20`): the lab wrote the owner's tracking answer
+- **Likely cause (not confirmed: nothing shows which run wrote it):** Credential Manager is per Windows user, and the
+  lab runs as the owner. A confirm closed with WM_CLOSE (`taskkill` without /F, e.g. `probe-hidden --close`) answers
+  "Not now", stored as `settings/tracking = off`.
+- **Fix:** debug builds take `OLS_CRED_PREFIX` for every target; every lab script sets `com.onelifestack.desktop.lab/`
+  and deletes it after (`lab/creds.mjs`). A release build never reads it, so the lab also deletes any
+  `com.onelifestack.desktop/settings/*` a run created, and records that as a FAIL. **Your call:** this goes beyond what
+  was asked (it deletes under your own prefix; an answer you give in your own app during a run would go too). It sees
+  only new names (cmdkey can't read values); when cmdkey can't list it deletes nothing and says "not checked". At start the app deletes loopback leftovers (token, `device-id/`,
+  `device-account/` for `http://127.0.0.1:*` / `localhost:*`; never settings, never this run's own server).
+- **For the page:** `tracker_status` → `{consent: allowed|declined|not_asked, pausedUntil}`; `tracker_ask_consent` shows
+  the same confirm (none when already allowed, nor within 10 s of the last answer). `olstracking` after an answer, a
+  pause start/end, a switch. The pinned SPA doesn't call them yet (onelifestack-app's part).
+- **Not done here:** desktop-pipeline's `wincheck/desk.ps1` is outside this repo: it needs the same `OLS_CRED_PREFIX`.
+  `lab/accountcheck.mjs` with a release exe still signs a throwaway account in under the owner's homelab target.
+- Checks 2026-12-04 (worker session, placeholder `dist/`): `cargo test --workspace` 175 + 1 (own process: the
+  prefix) passed; clippy clean; `npm run test:js` 19/20: the presence test needs the SPA's source (`fetch-spa`), not run.
+  Independent review: one important finding (a failed cmdkey listing made the guard delete your settings): fixed.
+  Three toast tests were stale since PR #18 (they expected no title/message): updated. test:js now syntax-checks the
+  lab scripts and does a real cmdkey list/delete under a test prefix. **Lab scripts not executed** (window check,
+  installcheck: need the real SPA built and the exes); `desk gate` not run.
+## Earlier (phase 5, PR #14)
 - **Ruling 2026-12-01 (replaces "a 401 on sync wipes at once").** A 401 on sync is "sign in again": the sign-in goes
   (token, cookies), the vault locks, **nothing is erased**. The wipe runs only on a confirmed unlink of **the same
   account**: signed in again as the account this computer's device was registered with, its device list no longer has
@@ -18,16 +37,6 @@
   were never allowed in the SPA. Turn them off in Windows (Settings > System > Notifications > OneLifeStack).
 - **Your call (unchanged): the vault's idle lock is "never" on this computer by default** (`desktop.js`, only when no
   choice was made). A locked vault stops sync, presence and reminders; Windows' own lock screen still guards it.
-## PR #14 review follow-ups (what changed)
-1 Account switch never wipes (above). Tests: same account + device missing: wiped; other account (list or 404
-re-bind): nothing erased; erase and continue (the new account registers): old leftovers cleared, sign-in kept.
-2 `draft-release`: only a hand-run on `develop` or a `v*` tag, never Dependabot or a fork; finds an existing release
-with `gh release list --json tagName,isDraft`; a draft gets files, notes and target updated, a published one is refused.
-8 It takes the `installer` job's artifact (`gh run download`), no second build. **Not run** (the job skips on PRs;
-CI green on the PR says nothing about it). Kept: no draft on every push to `develop`.
-6 Toast: shown again only once the page's `act()` has settled and failed (its "Couldn't save" alert); a press while
-one is in flight is ignored. 7 Updater: the installer is opened write-locked, its SHA-256 checked again through that
-handle, and started while the handle is held; a mismatch never runs. 4 Version 0.1.1 + `changelog.json` (update proof).
 ## Checks (run here 2026-12-02, Predator, worker session, real SPA b9715567 in `dist/`)
 - `cargo test --workspace` 165 passed; `cargo clippy --workspace --all-targets -- -D warnings` clean; `npm run
   test:js` 13/13 (the slow-`act()` test fails on the old `desktop.js`).
@@ -58,7 +67,7 @@ handle, and started while the handle is held; a mismatch never runs. 4 Version 0
   tracker's last take. Presence: input anywhere on the computer in the last 2 min. Reminders become Windows toasts with
   the pop-up's buttons; a press presses the page's own button. A notification with no pop-up is a plain toast.
 ## Not done (and why)
-- Snapshot proof (no account there; never sign up on it). Draft-release job not run (above). `desk gate --no-build`:
+- Snapshot proof (no account there; never sign up on it). Draft-release job (PR #14, issue #15) not run. `desk gate --no-build`:
   needs approval in worker sessions; not run. CI on the PR: not seen from here.
 ## Known limits
 - Every start needs the vault unlocked (the SPA's rule); a `--minimized` start runs no sync until then.

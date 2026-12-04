@@ -1,0 +1,107 @@
+// Issue #19: the lab never writes the owner's Credential Manager targets. Run with `npm run test:js`.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { LAB_ENV, LAB_PREFIX, OWN_PREFIX, cleanupResults, credentialThere, credentialsUnder, deleteCredential, deleteUnder, guardOwnSettings, namesIn } from "../creds.mjs";
+
+const lab = resolve(import.meta.dirname, "..");
+const src = (f) => readFileSync(join(lab, f), "utf8");
+
+test("the lab's prefix is its own, never under the app's", () => {
+  assert.equal(OWN_PREFIX, "com.onelifestack.desktop/");
+  assert.equal(LAB_PREFIX, "com.onelifestack.desktop.lab/");
+  assert.ok(!LAB_PREFIX.startsWith(OWN_PREFIX));
+  assert.deepEqual(LAB_ENV, { OLS_CRED_PREFIX: LAB_PREFIX });
+});
+
+test("deleting under a prefix refuses the app's own", () => {
+  for (const p of ["", OWN_PREFIX, `${OWN_PREFIX}settings/`, "COM.OneLifeStack.Desktop/"]) {
+    assert.throws(() => deleteUnder(p), /the owner's/, p);
+  }
+});
+
+test("cmdkey's listing gives the target names", () => {
+  const listing = [
+    "",
+    "Currently stored credentials:",
+    "",
+    "    Target: LegacyGeneric:target=com.onelifestack.desktop.lab/http://127.0.0.1:49676",
+    "    Type: Generic ",
+    "    User: OneLifeStack",
+    "    Local machine persistence",
+    "    ",
+    "    Target: LegacyGeneric:target=com.onelifestack.desktop/settings/tracking",
+    "    Type: Generic ",
+    "    Target: WindowsLive:target=virtualapp/didlogical",
+    "    Target: Domain:interactive=SERVER\\user",
+    // another display language: the label is translated, the target= part is not
+    "    Ziel: LegacyGeneric:target=com.onelifestack.desktop/settings/paused-until",
+  ].join("\r\n");
+  assert.deepEqual(namesIn(listing), [
+    "com.onelifestack.desktop.lab/http://127.0.0.1:49676",
+    "com.onelifestack.desktop/settings/tracking",
+    "virtualapp/didlogical",
+    "com.onelifestack.desktop/settings/paused-until",
+  ]);
+});
+
+test("when cmdkey can't list, the guard deletes nothing and says not checked", () => {
+  // review (important): a failed first listing must never make the owner's settings look new
+  const path = process.env.PATH;
+  const noCmdkey = () => { process.env.PATH = ""; };
+  try {
+    noCmdkey();
+    assert.throws(() => credentialsUnder(OWN_PREFIX));
+    const check = guardOwnSettings();
+    process.env.PATH = path;
+    assert.equal(check(), null, "a guard whose first listing failed answered");
+    // the first listing worked, the last didn't
+    const check2 = guardOwnSettings();
+    noCmdkey();
+    assert.equal(check2(), null);
+    assert.equal(deleteUnder(LAB_PREFIX), null);
+  } finally {
+    process.env.PATH = path;
+  }
+  assert.deepEqual(cleanupResults(null, null).map(([, ok]) => ok), [null, null]);
+  assert.deepEqual(cleanupResults([], []).map(([, ok]) => ok), [true, true]);
+  assert.deepEqual(cleanupResults(["x"], [`${OWN_PREFIX}settings/tracking`]).map(([, ok]) => ok), [false, false]);
+});
+
+test("the lab scripts parse", () => {
+  for (const f of ["creds.mjs", "wincheck.mjs", "installcheck.mjs", "accountcheck.mjs", "probe-hidden.mjs"]) {
+    execFileSync(process.execPath, ["--check", join(lab, f)], { stdio: "pipe" });
+  }
+});
+
+test("listing and deleting under a prefix work on this computer's Credential Manager", { skip: process.platform !== "win32" }, () => {
+  // a test-only prefix, never the app's own or the lab's
+  const p = `com.onelifestack.desktop.test-js-${process.pid}/`;
+  const a = `${p}device-id/http://127.0.0.1:1`;
+  const b = `${p}settings/tracking`;
+  for (const t of [a, b]) execFileSync("cmdkey", [`/generic:${t}`, "/user:OneLifeStack", "/pass:x"], { stdio: "ignore" });
+  try {
+    assert.deepEqual(credentialsUnder(p).sort(), [a, b]);
+    assert.ok(credentialThere(a) && !credentialThere(`${p}device-id`), "only the exact name counts");
+    assert.deepEqual(deleteUnder(p), []);
+    assert.deepEqual(credentialsUnder(p), []);
+  } finally {
+    for (const t of [a, b]) deleteCredential(t);
+  }
+});
+
+test("every lab script that starts the app gives it the lab's prefix and cleans up after", () => {
+  for (const f of ["wincheck.mjs", "installcheck.mjs", "accountcheck.mjs", "probe-hidden.mjs"]) {
+    const s = src(f);
+    assert.ok(s.includes("...LAB_ENV"), `${f} starts the app without OLS_CRED_PREFIX`);
+    assert.ok(s.includes("deleteUnder(LAB_PREFIX)") && s.includes("guardOwnSettings()"), `${f} doesn't clean up`);
+    // targets are made from the lab's prefix, never the app's own
+    assert.ok(!/`com\.onelifestack\.desktop\/\$\{/.test(s), `${f} names one of the app's own targets`);
+  }
+  // every launch in the window check goes through launch(), which adds it
+  const w = src("wincheck.mjs");
+  assert.equal((w.match(/spawn\(path, argv, \{ env/g) ?? []).length, 1);
+  assert.ok(w.split("function launch(")[1].split("const child")[0].includes("...LAB_ENV"));
+});
