@@ -578,8 +578,10 @@ mod tests {
         let src = include_str!("tokens.rs");
         let body = src.split("pub fn prefix()").nth(1).unwrap().split("pub fn resolve_prefix").next().unwrap();
         assert!(body.contains("#[cfg(not(debug_assertions))]\n        let env: Option<String> = None;"), "a release build reads no variable");
-        // with no variable in the test run, every target is the app's own
-        assert_eq!(prefix(), TARGET_PREFIX);
+        // with no variable in the test run, every target is the app's own (a variable in the developer's shell: the lab's)
+        if std::env::var_os("OLS_CRED_PREFIX").is_none() {
+            assert_eq!(prefix(), TARGET_PREFIX);
+        }
     }
 
     #[test]

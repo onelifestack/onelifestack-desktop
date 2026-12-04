@@ -31,7 +31,7 @@ import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import { mkdirSync, rmSync, writeFileSync, existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { LAB_ENV, LAB_PREFIX, credentialThere, deleteCredential, deleteUnder, guardOwnSettings } from "./creds.mjs";
+import { LAB_ENV, LAB_PREFIX, cleanupResults, credentialThere, deleteCredential, deleteUnder, guardOwnSettings } from "./creds.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const args = process.argv.slice(2);
@@ -1055,14 +1055,9 @@ if (labExe && existsSync(labExe)) {
   }
 }
 
-// issue #19: nothing of the lab's stays in Credential Manager, and the owner's settings are as they were (a release
-// build reads no OLS_CRED_PREFIX: a setting it created in this run, such as a confirm closed as "Not now", goes)
-{
-  const left = deleteUnder(LAB_PREFIX);
-  record(`the lab's Credential Manager targets (${LAB_PREFIX}*) are deleted`, left.length === 0, left.join(", "));
-  const created = ownSettingsCreated();
-  record("no build in this run stored one of the owner's settings", created.length === 0, created.length ? `${created.join(", ")} created in this run: deleted again` : "");
-}
+// issue #19: nothing of the lab's stays in Credential Manager, and no new owner setting (a release build reads no
+// OLS_CRED_PREFIX: a setting that appeared in this run, such as a confirm closed as "Not now", is deleted and is a FAIL)
+for (const [name, ok, detail] of cleanupResults(deleteUnder(LAB_PREFIX), ownSettingsCreated())) record(name, ok, detail);
 
 // the refusal of https://example.com is the check above doing its job, not a problem
 const problems = consoleLines.filter((l) => (/^(error|warning)/i.test(l) || /Content Security Policy/i.test(l)) && !l.includes("https://example.com/api/x"));

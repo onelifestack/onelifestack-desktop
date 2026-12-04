@@ -188,7 +188,8 @@ try {
   rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 1000 });
   deleteUnder(LAB_PREFIX);
   const created = ownSettingsCreated();
-  if (created.length) console.log(`deleted what this run's build stored in the owner's settings: ${created.join(", ")}`);
+  if (created === null) console.log("the owner's settings were not checked (cmdkey couldn't list)");
+  else if (created.length) console.log(`deleted what this run's build stored in the owner's settings: ${created.join(", ")}`);
 }
 
 const problems = consoleLines.filter((l) => /^(error|warning)/i.test(l) || /Content Security Policy|WebAssembly/i.test(l));

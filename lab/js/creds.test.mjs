@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { LAB_ENV, LAB_PREFIX, OWN_PREFIX, credentialThere, credentialsUnder, deleteCredential, deleteUnder, namesIn } from "../creds.mjs";
+import { LAB_ENV, LAB_PREFIX, OWN_PREFIX, cleanupResults, credentialThere, credentialsUnder, deleteCredential, deleteUnder, guardOwnSettings, namesIn } from "../creds.mjs";
 
 const lab = resolve(import.meta.dirname, "..");
 const src = (f) => readFileSync(join(lab, f), "utf8");
@@ -36,13 +36,38 @@ test("cmdkey's listing gives the target names", () => {
     "    Type: Generic ",
     "    Target: WindowsLive:target=virtualapp/didlogical",
     "    Target: Domain:interactive=SERVER\\user",
+    // another display language: the label is translated, the target= part is not
+    "    Ziel: LegacyGeneric:target=com.onelifestack.desktop/settings/paused-until",
   ].join("\r\n");
   assert.deepEqual(namesIn(listing), [
     "com.onelifestack.desktop.lab/http://127.0.0.1:49676",
     "com.onelifestack.desktop/settings/tracking",
     "virtualapp/didlogical",
-    "Domain:interactive=SERVER\\user",
+    "com.onelifestack.desktop/settings/paused-until",
   ]);
+});
+
+test("when cmdkey can't list, the guard deletes nothing and says not checked", () => {
+  // review (important): a failed first listing must never make the owner's settings look new
+  const path = process.env.PATH;
+  const noCmdkey = () => { process.env.PATH = ""; };
+  try {
+    noCmdkey();
+    assert.throws(() => credentialsUnder(OWN_PREFIX));
+    const check = guardOwnSettings();
+    process.env.PATH = path;
+    assert.equal(check(), null, "a guard whose first listing failed answered");
+    // the first listing worked, the last didn't
+    const check2 = guardOwnSettings();
+    noCmdkey();
+    assert.equal(check2(), null);
+    assert.equal(deleteUnder(LAB_PREFIX), null);
+  } finally {
+    process.env.PATH = path;
+  }
+  assert.deepEqual(cleanupResults(null, null).map(([, ok]) => ok), [null, null]);
+  assert.deepEqual(cleanupResults([], []).map(([, ok]) => ok), [true, true]);
+  assert.deepEqual(cleanupResults(["x"], [`${OWN_PREFIX}settings/tracking`]).map(([, ok]) => ok), [false, false]);
 });
 
 test("the lab scripts parse", () => {

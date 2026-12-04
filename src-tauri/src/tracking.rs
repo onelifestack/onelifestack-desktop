@@ -287,6 +287,7 @@ pub fn ask_consent(app: &tauri::AppHandle) {
         .buttons(MessageDialogButtons::OkCancelCustom("Allow".to_string(), "Not now".to_string()))
         .show(move |allow| {
             ASKING.store(false, Ordering::SeqCst);
+            *LAST_ANSWER.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::time::Instant::now());
             answer.state::<Tracking>().set_consent(allow);
             crate::tray::refresh(&answer);
             tell_page(&answer);
@@ -315,12 +316,25 @@ pub fn tracker_status(state: tauri::State<'_, Tracking>) -> TrackerStatus {
 /// The page's Turn on button: the same confirm as the tray's "Turn on tracking…" (the notice, Allow / Not now). The page
 /// can't set the answer: only the person's press in the confirm counts, and the page hears of it by `olstracking`.
 /// Already allowed: no confirm. Answers with the status as it is now (before any answer).
+/// Not within [`PAGE_ASK_PAUSE`] of the last answer, so a page can't put the confirm back up the moment it is answered.
 #[tauri::command]
 pub fn tracker_ask_consent(app: tauri::AppHandle, state: tauri::State<'_, Tracking>) -> TrackerStatus {
-    if state.consent() != Consent::Allowed {
+    let last = *LAST_ANSWER.lock().unwrap_or_else(|p| p.into_inner());
+    if page_may_ask(state.consent(), last.map(|t| t.elapsed())) {
         ask_consent(&app);
     }
     state.status(now_and_offset().0)
+}
+
+/// When the confirm was last answered (any way: at start, the tray, the page).
+static LAST_ANSWER: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+/// How long after an answer the page's Turn on shows no confirm.
+pub const PAGE_ASK_PAUSE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether the page's Turn on shows the confirm: not when tracking is already allowed, nor within [`PAGE_ASK_PAUSE`] of
+/// the last answer (`since_answer`).
+pub fn page_may_ask(consent: Consent, since_answer: Option<std::time::Duration>) -> bool {
+    consent != Consent::Allowed && since_answer.is_none_or(|d| d >= PAGE_ASK_PAUSE)
 }
 
 /// The tracker loop's watch on the pause: true once when it starts or ends (by the tray or by its hour running out).
@@ -776,6 +790,19 @@ mod tests {
         // both commands are registered for the window
         let lib = include_str!("lib.rs");
         assert!(lib.contains("tracking::tracker_status,") && lib.contains("tracking::tracker_ask_consent,"));
+    }
+
+    #[test]
+    fn the_page_cant_put_the_confirm_back_up_at_once() {
+        use std::time::Duration;
+        // review: after "Not now", a page asking again straight away gets no confirm for PAGE_ASK_PAUSE
+        assert!(page_may_ask(Consent::NotAsked, None));
+        assert!(page_may_ask(Consent::Declined, None));
+        assert!(!page_may_ask(Consent::Declined, Some(Duration::from_secs(1))));
+        assert!(!page_may_ask(Consent::Declined, Some(PAGE_ASK_PAUSE - Duration::from_millis(1))));
+        assert!(page_may_ask(Consent::Declined, Some(PAGE_ASK_PAUSE)));
+        assert!(!page_may_ask(Consent::Allowed, None), "already allowed: no confirm");
+        assert!(!page_may_ask(Consent::Allowed, Some(Duration::from_secs(3600))));
     }
 
     #[test]

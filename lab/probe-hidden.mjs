@@ -60,4 +60,5 @@ spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore" });
 await sleep(2000);
 deleteUnder(LAB_PREFIX);
 const created = ownSettingsCreated();
-if (created.length) console.log(`deleted what this run's build stored in the owner's settings: ${created.join(", ")}`);
+if (created === null) console.log("the owner's settings were not checked (cmdkey couldn't list)");
+else if (created.length) console.log(`deleted what this run's build stored in the owner's settings: ${created.join(", ")}`);

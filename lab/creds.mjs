@@ -13,29 +13,30 @@ export const LAB_PREFIX = "com.onelifestack.desktop.lab/";
 /** What a lab launch adds to the app's environment. */
 export const LAB_ENV = { OLS_CRED_PREFIX: LAB_PREFIX };
 
-/** The target names in `cmdkey /list` output ("Target: LegacyGeneric:target=<name>", "Target: <name>"). */
+/** The target names in `cmdkey /list` output: the `...:target=<name>` part, which Windows doesn't translate (the
+ * "Target:" label before it is in the display language). */
 export function namesIn(listing) {
   const names = [];
   for (const line of listing.split(/\r?\n/)) {
-    const m = line.match(/^\s*Target:\s*(.+?)\s*$/);
-    if (!m) continue;
-    const t = m[1].match(/(?:^|:)target=(.+)$/);
-    names.push(t ? t[1] : m[1]);
+    const t = line.match(/:target=(.+?)\s*$/);
+    if (t) names.push(t[1]);
   }
   return names;
 }
 
-/** This user's credential target names starting with `prefix` (none when cmdkey fails). */
+/** This user's credential target names starting with `prefix`. Throws when cmdkey fails: "none" and "couldn't look"
+ * must never be confused (a guard that saw none would take the owner's own settings for new ones). */
 export function credentialsUnder(prefix) {
-  try {
-    return namesIn(execFileSync("cmdkey", ["/list"], { encoding: "utf8" })).filter((n) => n.startsWith(prefix));
-  } catch {
-    return [];
-  }
+  return namesIn(execFileSync("cmdkey", ["/list"], { encoding: "utf8" })).filter((n) => n.startsWith(prefix));
 }
 
+/** Whether this target is there (false when cmdkey fails). */
 export function credentialThere(target) {
-  return credentialsUnder(target).includes(target);
+  try {
+    return credentialsUnder(target).includes(target);
+  } catch {
+    return false;
+  }
 }
 
 export function deleteCredential(target) {
@@ -48,20 +49,48 @@ export function deleteCredential(target) {
   return false;
 }
 
-/** Deletes every target under `prefix` (never the app's own); returns what is left. */
+/** Deletes every target under `prefix` (never the app's own); returns what is left, or null when cmdkey couldn't list. */
 export function deleteUnder(prefix) {
   if (!prefix || prefix.toLowerCase().startsWith(OWN_PREFIX)) throw new Error(`not deleting under ${prefix}: the owner's`);
-  for (const t of credentialsUnder(prefix)) deleteCredential(t);
-  return credentialsUnder(prefix);
+  try {
+    for (const t of credentialsUnder(prefix)) deleteCredential(t);
+    return credentialsUnder(prefix);
+  } catch {
+    return null;
+  }
 }
 
-/** Notes the app's own settings now; the returned function deletes any created since and says which. */
+/** Notes the app's own settings now; the returned function deletes any that appeared since and says which. Either
+ * listing failing: nothing is deleted, and it answers null (not checked). Only new names count: cmdkey can't read a
+ * value, so a setting that was there and changed is not seen. */
 export function guardOwnSettings() {
   const settings = `${OWN_PREFIX}settings/`;
-  const before = new Set(credentialsUnder(settings));
+  let before;
+  try {
+    before = new Set(credentialsUnder(settings));
+  } catch {
+    return () => null;
+  }
   return () => {
-    const created = credentialsUnder(settings).filter((t) => !before.has(t));
+    let created;
+    try {
+      created = credentialsUnder(settings).filter((t) => !before.has(t));
+    } catch {
+      return null;
+    }
     for (const t of created) deleteCredential(t);
     return created;
   };
+}
+
+/** The window check's lines for both (ok: true, false, or null for not checked). */
+export function cleanupResults(left, created) {
+  return [
+    [`the lab's Credential Manager targets (${LAB_PREFIX}*) are deleted`, left === null ? null : left.length === 0, left === null ? "cmdkey couldn't list" : left.join(", ")],
+    [
+      "no build in this run stored one of the owner's settings",
+      created === null ? null : created.length === 0,
+      created === null ? "cmdkey couldn't list" : created.length ? `${created.join(", ")} appeared in this run: deleted again` : "",
+    ],
+  ];
 }

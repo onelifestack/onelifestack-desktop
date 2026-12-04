@@ -16,7 +16,7 @@ import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
-import { LAB_ENV, LAB_PREFIX, deleteUnder, guardOwnSettings } from "./creds.mjs";
+import { LAB_ENV, LAB_PREFIX, cleanupResults, deleteUnder, guardOwnSettings } from "./creds.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const args = process.argv.slice(2);
@@ -275,10 +275,7 @@ try {
 } finally {
   relaunched.forEach(kill);
   rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 1000 });
-  const left = deleteUnder(LAB_PREFIX);
-  record(`the lab's Credential Manager targets (${LAB_PREFIX}*) are deleted`, left.length === 0, left.join(", "));
-  const created = ownSettingsCreated();
-  record("no build in this run stored one of the owner's settings", created.length === 0, created.length ? `${created.join(", ")} created in this run: deleted again` : "");
+  for (const [name, ok, detail] of cleanupResults(deleteUnder(LAB_PREFIX), ownSettingsCreated())) record(name, ok, detail);
 }
 const failed = results.filter((r) => r.ok === false).length;
 const unchecked = results.filter((r) => r.ok === null).length;

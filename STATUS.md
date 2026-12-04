@@ -6,14 +6,17 @@
 - **Fix:** debug builds take `OLS_CRED_PREFIX` for every target; every lab script sets `com.onelifestack.desktop.lab/`
   and deletes it after (`lab/creds.mjs`). A release build never reads it, so the lab also deletes any
   `com.onelifestack.desktop/settings/*` a run created, and records that as a FAIL. **Your call:** this goes beyond what
-  was asked (it deletes under your own prefix; an answer you give in your own app during a run would go too). At start the app deletes loopback leftovers (token, `device-id/`,
+  was asked (it deletes under your own prefix; an answer you give in your own app during a run would go too). It sees
+  only new names (cmdkey can't read values); when cmdkey can't list it deletes nothing and says "not checked". At start the app deletes loopback leftovers (token, `device-id/`,
   `device-account/` for `http://127.0.0.1:*` / `localhost:*`; never settings, never this run's own server).
 - **For the page:** `tracker_status` → `{consent: allowed|declined|not_asked, pausedUntil}`; `tracker_ask_consent` shows
-  the same confirm (no confirm when already allowed). `olstracking` after an answer, a pause start/end, a switch.
+  the same confirm (none when already allowed, nor within 10 s of the last answer). `olstracking` after an answer, a
+  pause start/end, a switch. The pinned SPA doesn't call them yet (onelifestack-app's part).
 - **Not done here:** desktop-pipeline's `wincheck/desk.ps1` is outside this repo: it needs the same `OLS_CRED_PREFIX`.
   `lab/accountcheck.mjs` with a release exe still signs a throwaway account in under the owner's homelab target.
-- Checks 2026-12-04 (worker session, placeholder `dist/`): `cargo test --workspace` 174 + 1 (own process: the
-  prefix) passed; clippy clean; `npm run test:js` 16/17: the presence test needs the SPA's source (`fetch-spa`), not run.
+- Checks 2026-12-04 (worker session, placeholder `dist/`): `cargo test --workspace` 175 + 1 (own process: the
+  prefix) passed; clippy clean; `npm run test:js` 19/20: the presence test needs the SPA's source (`fetch-spa`), not run.
+  Independent review: one important finding (a failed cmdkey listing made the guard delete your settings): fixed.
   Three toast tests were stale since PR #18 (they expected no title/message): updated. test:js now syntax-checks the
   lab scripts and does a real cmdkey list/delete under a test prefix. **Lab scripts not executed** (window check,
   installcheck: need the real SPA built and the exes); `desk gate` not run.
