@@ -8,6 +8,7 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { LAB_ENV, LAB_PREFIX, deleteUnder, guardOwnSettings } from "./creds.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const exe = resolve(process.argv.slice(2).find((a) => !a.startsWith("--")) ?? join(root, "target/release/onelifestack-desktop.exe"));
@@ -28,6 +29,8 @@ function record(name, ok, detail = "") {
 function launch() {
   const env = {
     ...process.env,
+    // a debug build keeps its Credential Manager targets under the lab's prefix (issue #19)
+    ...LAB_ENV,
     WEBVIEW2_USER_DATA_FOLDER: join(scratch, "webview"),
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`,
   };
@@ -128,6 +131,8 @@ if (!existsSync(exe)) { console.error(`no app at ${exe}: build it first`); proce
 rmSync(scratch, { recursive: true, force: true });
 mkdirSync(scratch, { recursive: true });
 mkdirSync(shots, { recursive: true });
+deleteUnder(LAB_PREFIX);
+const ownSettingsCreated = guardOwnSettings();
 
 let app;
 let cdp;
@@ -181,6 +186,9 @@ try {
   if (app) await stop(app);
   await sleep(2000);
   rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 1000 });
+  deleteUnder(LAB_PREFIX);
+  const created = ownSettingsCreated();
+  if (created.length) console.log(`deleted what this run's build stored in the owner's settings: ${created.join(", ")}`);
 }
 
 const problems = consoleLines.filter((l) => /^(error|warning)/i.test(l) || /Content Security Policy|WebAssembly/i.test(l));

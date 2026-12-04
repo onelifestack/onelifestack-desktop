@@ -21,8 +21,9 @@
 // and the pinned SPA's QR-pairing calls are replayed (poll, trade, account calls, register) with a restart: the paired
 // desktop is still signed in, and the trade never reached the fake server (which spends tokens as API.md says). The
 // fake server's credential
-// (com.onelifestack.desktop/http://127.0.0.1:<port>) is deleted at the end whatever happens; the owner's real one
-// (the homelab origin) is never touched: nothing here signs out against it.
+// (com.onelifestack.desktop.lab/http://127.0.0.1:<port>: every launch sets OLS_CRED_PREFIX, issue #19) and everything
+// else under the lab's prefix is deleted at the end whatever happens; the owner's own targets
+// (com.onelifestack.desktop/...) are never used by a debug build, and settings a release build creates in a run go.
 // Usage: node lab/wincheck.mjs [path\to\OneLifeStack.exe] [--lab path\to\debug.exe]
 //        (default target/release/onelifestack-desktop.exe)
 import { spawn, execFileSync } from "node:child_process";
@@ -30,6 +31,7 @@ import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import { mkdirSync, rmSync, writeFileSync, existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { LAB_ENV, LAB_PREFIX, credentialThere, deleteCredential, deleteUnder, guardOwnSettings } from "./creds.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const args = process.argv.slice(2);
@@ -63,6 +65,8 @@ function launch(path = exe, extra = {}, lines = null, argv = []) {
   const env = {
     ...process.env,
     ...extra,
+    // a debug build keeps its Credential Manager targets under the lab's prefix, never the owner's (issue #19)
+    ...LAB_ENV,
     WEBVIEW2_USER_DATA_FOLDER: join(scratch, "webview"),
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`,
   };
@@ -284,6 +288,10 @@ if (!only4 && !existsSync(exe)) { console.error(`no app at ${exe}: build it firs
 rmSync(scratch, { recursive: true, force: true });
 mkdirSync(scratch, { recursive: true });
 mkdirSync(shots, { recursive: true });
+// issue #19: an earlier run's lab targets go; the owner's own settings are noted, so any a release build creates in
+// this run (it reads no OLS_CRED_PREFIX) are deleted at the end
+deleteUnder(LAB_PREFIX);
+const ownSettingsCreated = guardOwnSettings();
 
 let first;
 if (!only4) try {
@@ -365,23 +373,8 @@ function fakeServer() {
   return new Promise((ok) => server.listen(0, "127.0.0.1", () => ok({ server, origin: `http://127.0.0.1:${server.address().port}`, jwt, sig, seen, paired, tokens, state })));
 }
 
-// Credential Manager through cmdkey: whether a generic credential with this target exists (never its secret)
-function credentialThere(target) {
-  try {
-    // the whole list (names only, never secrets; it stays in this process): `/list:<filter>` didn't match a generic
-    // credential's name here (it showed as missing while the restart check proved it was stored). An entry reads
-    // "Target: LegacyGeneric:target=<name>"; the line must end with the name, so a longer one doesn't count.
-    const out = execFileSync("cmdkey", ["/list"], { encoding: "utf8" });
-    return out.split(/\r?\n/).some((l) => l.trim().endsWith(`target=${target}`));
-  } catch {
-    return false;
-  }
-}
-function deleteCredential(target) {
-  try {
-    execFileSync("cmdkey", [`/delete:${target}`], { stdio: "ignore" });
-  } catch {}
-}
+// Credential Manager through cmdkey (lab/creds.mjs): the whole list, names only (`/list:<filter>` didn't match a
+// generic credential's name here); a debug build's targets are under LAB_PREFIX
 
 async function labPage() {
   const cdp = await connect((await pageTarget()).webSocketDebuggerUrl);
@@ -395,7 +388,7 @@ if (labExe && !only4) {
     record("lab build", false, `no app at ${labExe}: cargo build -p onelifestack-desktop --features custom-protocol`);
   } else {
     const fake = await fakeServer();
-    const target = `com.onelifestack.desktop/${fake.origin}`;
+    const target = `${LAB_PREFIX}${fake.origin}`;
     // the debug build plays these two apps in front (two 5 s samples each, with input), so the tracker records real
     // sessions in a headless run (OLS_TRACKER_SCRIPT, debug builds only)
     // tracking is off until allowed (PR #8 follow-up 2): the debug answer for this run, never stored
@@ -451,6 +444,13 @@ if (labExe && !only4) {
       record("lab: once acked, the next batch is new", !!nextB && nextB.id !== batch?.id && !nextB.s.some((s) => batch?.sessions.some((x) => x.start === s)), String(next));
       const settings = await evaluate(cdp, "window.__TAURI_INTERNALS__.invoke('tracker_settings', {}).then((v) => JSON.stringify(v), (e) => 'refused: ' + e)");
       record("lab: tracker_settings answers with the notice and the apps seen", typeof settings === "string" && settings.includes("never records window titles") && settings.includes("lab-two.exe"), String(settings).slice(0, 200));
+      // issue #19: the page reads whether tracking is on; asking while it is allowed shows no confirm and changes nothing
+      const status = await evaluate(cdp, "window.__TAURI_INTERNALS__.invoke('tracker_status').then((v) => JSON.stringify(v), (e) => 'refused: ' + e)");
+      record("lab: tracker_status says tracking is allowed and not paused", status === JSON.stringify({ consent: "allowed", pausedUntil: null }), String(status));
+      const asked = await evaluate(cdp, "window.__TAURI_INTERNALS__.invoke('tracker_ask_consent').then((v) => JSON.stringify(v), (e) => 'refused: ' + e)");
+      record("lab: tracker_ask_consent while allowed answers the status (no confirm)", asked === status, String(asked));
+      // (OLS_TRACKING_CONSENT answers for the run only; the sign-in above is under the lab's prefix, so the app read it)
+      record("lab: the run's answer is not stored", !credentialThere(`${LAB_PREFIX}settings/tracking`), `${LAB_PREFIX}settings/tracking`);
       // the "Apps to ignore" panel the tray opens (drawn by bridge.js): looked at, then closed without saving (Save would
       // write the ignore list, which is one per Windows user, not per server)
       await evaluate(cdp, "window.dispatchEvent(new Event('ols-ignore-apps')); 'ok'");
@@ -719,7 +719,7 @@ const go = (cdp, path) => evaluate(cdp, `history.pushState({}, "", ${JSON.string
 
 if (labExe && existsSync(labExe)) {
   const sync = await syncServer();
-  const target = `com.onelifestack.desktop/${sync.origin}`;
+  const target = `${LAB_PREFIX}${sync.origin}`;
   const lines = [];
   const after = (t, re) => lines.find((l) => l.at >= t && re.test(l.line));
   const env = {
@@ -901,10 +901,10 @@ if (labExe && existsSync(labExe)) {
       ls: JSON.parse(await evaluate(cdp, "JSON.stringify(Object.keys(localStorage))")).filter((k) => !fresh.includes(k)),
       idb: JSON.parse(await evaluate(cdp, "indexedDB.databases().then((d) => JSON.stringify(d.map((x) => x.name)))")),
     });
-    const idTarget = `com.onelifestack.desktop/device-id/${sync.origin}`;
+    const idTarget = `${LAB_PREFIX}device-id/${sync.origin}`;
     record("phase 5 (ruling): this computer's device id is kept (Credential Manager)", credentialThere(idTarget), idTarget);
     // PR #14 review 1: and the account it was paired with, so another account's list is never taken for an unlink
-    const accountTarget = `com.onelifestack.desktop/device-account/${sync.origin}`;
+    const accountTarget = `${LAB_PREFIX}device-account/${sync.origin}`;
     record("PR #14 review: the account the device was paired with is kept (Credential Manager)", credentialThere(accountTarget), accountTarget);
 
     // ---- a password change / sign out everywhere: the session ends, the device is still listed. Ruling 2026-12-01:
@@ -1047,12 +1047,21 @@ if (labExe && existsSync(labExe)) {
     cdp?.close();
     if (app) await stop(app);
     deleteCredential(target);
-    deleteCredential(`com.onelifestack.desktop/device-id/${sync.origin}`);
-    deleteCredential(`com.onelifestack.desktop/device-account/${sync.origin}`);
+    deleteCredential(`${LAB_PREFIX}device-id/${sync.origin}`);
+    deleteCredential(`${LAB_PREFIX}device-account/${sync.origin}`);
     sync.server.close();
     await sleep(2000);
     rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 1000 });
   }
+}
+
+// issue #19: nothing of the lab's stays in Credential Manager, and the owner's settings are as they were (a release
+// build reads no OLS_CRED_PREFIX: a setting it created in this run, such as a confirm closed as "Not now", goes)
+{
+  const left = deleteUnder(LAB_PREFIX);
+  record(`the lab's Credential Manager targets (${LAB_PREFIX}*) are deleted`, left.length === 0, left.join(", "));
+  const created = ownSettingsCreated();
+  record("the owner's own settings are as they were", true, created.length ? `this run's release build created ${created.join(", ")}: deleted` : "");
 }
 
 // the refusal of https://example.com is the check above doing its job, not a problem

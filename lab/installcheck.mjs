@@ -16,6 +16,7 @@ import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
+import { LAB_ENV, LAB_PREFIX, deleteUnder, guardOwnSettings } from "./creds.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const args = process.argv.slice(2);
@@ -117,7 +118,7 @@ while ((Get-Date) -lt $end) {
 // runs with the page's evaluate while it is open.
 async function opensAtWelcome(exe, label, during = null) {
   rmSync(join(scratch, "webview"), { recursive: true, force: true });
-  const child = spawn(exe, [], { stdio: "ignore", env: { ...process.env, WEBVIEW2_USER_DATA_FOLDER: join(scratch, "webview"), WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}` } });
+  const child = spawn(exe, [], { stdio: "ignore", env: { ...process.env, ...LAB_ENV, WEBVIEW2_USER_DATA_FOLDER: join(scratch, "webview"), WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}` } });
   try {
     const page = await until(async () => {
       try {
@@ -178,6 +179,10 @@ if (installed()) {
 const oldV = versionOf(oldSetup);
 const newV = versionOf(newSetup);
 mkdirSync(scratch, { recursive: true });
+// issue #19: Credential Manager is this Windows user's, the owner's: the lab build keeps its targets under the lab's
+// prefix (deleted at the end), and settings the installed release builds create in this run go too
+deleteUnder(LAB_PREFIX);
+const ownSettingsCreated = guardOwnSettings();
 let relaunched = [];
 try {
   // ---- 1. install the previous build ----
@@ -190,7 +195,7 @@ try {
   // ---- 2. update ----
   if (labExe) {
     const feed = await feedServer(newSetup, newV);
-    const env = { ...process.env, OLS_UPDATE_FEED: feed.url, OLS_UPDATE_ANSWER: "install", WEBVIEW2_USER_DATA_FOLDER: join(scratch, "lab-webview") };
+    const env = { ...process.env, ...LAB_ENV, OLS_UPDATE_FEED: feed.url, OLS_UPDATE_ANSWER: "install", WEBVIEW2_USER_DATA_FOLDER: join(scratch, "lab-webview") };
     const app = spawn(labExe, [], { env, stdio: ["ignore", "ignore", "pipe"] });
     const lines = [];
     app.stderr.on("data", (d) => lines.push(...d.toString().split(/\r?\n/).filter(Boolean)));
@@ -270,6 +275,10 @@ try {
 } finally {
   relaunched.forEach(kill);
   rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 1000 });
+  const left = deleteUnder(LAB_PREFIX);
+  record(`the lab's Credential Manager targets (${LAB_PREFIX}*) are deleted`, left.length === 0, left.join(", "));
+  const created = ownSettingsCreated();
+  record("the owner's own settings are as they were", true, created.length ? `this run's release builds created ${created.join(", ")}: deleted` : "");
 }
 const failed = results.filter((r) => r.ok === false).length;
 const unchecked = results.filter((r) => r.ok === null).length;
