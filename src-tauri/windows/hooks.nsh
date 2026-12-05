@@ -21,11 +21,19 @@
   StrCmp $R1 '"' 0 +2
     StrCpy $R0 $R0 -1
 
-  ; nothing to do: no old copy, or this very folder
+  ; a trailing backslash on either side doesn't make it another folder (StrCmp ignores case)
+  StrCpy $R1 $R0 1 -1
+  StrCmp $R1 "\" 0 +2
+    StrCpy $R0 $R0 -1
+  StrCpy $R3 $INSTDIR
+  StrCpy $R1 $R3 1 -1
+  StrCmp $R1 "\" 0 +2
+    StrCpy $R3 $R3 -1
+
+  ; nothing to do: no old copy, or this very folder (both builds' program is onelifestack-desktop.exe, so a file there
+  ; can't tell the old copy from this one: only the folder can)
   StrCmp $R0 "" ols_old_copy_done
-  StrCmp $R0 $INSTDIR ols_old_copy_done
-  ; the same folder spelled another way: the new program is there, so it is not an old copy
-  IfFileExists "$R0\${MAINBINARYNAME}.exe" ols_old_copy_done
+  StrCmp $R0 $R3 ols_old_copy_done
 
   ; An update (/UPDATE) makes no shortcuts of its own for a renamed product, and the old ones are removed below. So
   ; first give the new copy its Start menu shortcut (it carries the id Windows toasts need), and a desktop one if the

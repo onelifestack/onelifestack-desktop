@@ -314,8 +314,9 @@ mod tests {
         let set_id = hook.find(r#"SetLnkAppUserModelId "$SMPROGRAMS\${PRODUCTNAME}.lnk""#).expect("gives it the toast id");
         let del_old = hook.find(r#"Delete "$SMPROGRAMS\OneLifeStack.lnk""#).expect("removes the old shortcut");
         assert!(make_start < set_id && set_id < del_old, "the new shortcut exists before the old one is deleted");
-        assert!(hook.contains(r#"IfFileExists "$R0\${MAINBINARYNAME}.exe""#), "the new program's folder is skipped");
-        assert!(hook.find("StrCmp $R0 $INSTDIR").unwrap() < make_start, "the same-folder skip comes first");
+        // both builds' program is onelifestack-desktop.exe: a file can't tell the folders apart (re-review of fix 1)
+        assert!(!hook.contains(r#"IfFileExists "$R0\${MAINBINARYNAME}.exe""#), "a guard on the shared exe name would skip every real update");
+        assert!(hook.find("StrCmp $R0 $R3").unwrap() < make_start, "the same-folder skip (trailing backslashes trimmed) comes first");
         assert!(guard < del_old && guard < hook.find(r#"Delete "$R0\uninstall.exe""#).unwrap());
         assert_eq!(
             conf()["bundle"]["windows"]["nsis"]["installerHooks"],
