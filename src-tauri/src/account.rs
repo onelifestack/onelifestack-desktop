@@ -33,6 +33,9 @@ enum Refreshed {
     Nothing,
 }
 
+/// Told `true` when a sign-in starts here, `false` when it ends.
+type OnChange = Box<dyn Fn(bool) + Send + Sync>;
+
 pub struct Account {
     accounts: Url,
     client: reqwest::Client,
@@ -47,7 +50,7 @@ pub struct Account {
     /// every token held this run, so no answer to the page can carry one (bridge.rs `redact_values`)
     seen: Arc<Mutex<Vec<String>>>,
     /// told whenever the sign-in starts or ends here (the `olsaccount` event to the page)
-    changed: Arc<OnceLock<Box<dyn Fn(bool) + Send + Sync>>>,
+    changed: Arc<OnceLock<OnChange>>,
     now: fn() -> i64,
 }
 
@@ -77,7 +80,7 @@ impl Account {
     }
 
     /// What to do when the sign-in starts or ends (set once, at start): tell the page.
-    pub fn on_change(&self, f: Box<dyn Fn(bool) + Send + Sync>) {
+    pub fn on_change(&self, f: OnChange) {
         let _ = self.changed.set(f);
     }
 

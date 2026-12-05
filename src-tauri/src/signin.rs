@@ -384,6 +384,37 @@ pub struct AccountStatus {
     pub email: Option<String>,
 }
 
+/// The page's "Sign in with your browser" (desktop.js): opens accounts in the system browser, waits for it (at most
+/// [`WAIT`]; a second press starts it over), keeps the tokens natively and answers who is signed in. Errors are
+/// `timed_out`, `denied` or `refused`; the page shows "Sign-in didn't finish" with Try again.
+#[tauri::command]
+pub async fn account_sign_in(app: tauri::AppHandle, bridge: tauri::State<'_, crate::bridge::Bridge>) -> Result<AccountStatus, String> {
+    use tauri_plugin_opener::OpenerExt;
+    let account = bridge.signin().cloned().ok_or_else(|| "refused".to_string())?;
+    let opener = app.clone();
+    let tokens = sign_in(account.accounts(), move |u| {
+        if let Err(e) = opener.opener().open_url(u.as_str(), None::<&str>) {
+            eprintln!("sign-in: the browser didn't open: {e}");
+        }
+    })
+    .await
+    .map_err(|e| {
+        eprintln!("sign-in: didn't finish ({e:?})");
+        e.code().to_string()
+    })?;
+    // signed in before (a sign-in that still held a token): that session ends now, so it doesn't stay listed
+    let before = account.held_access();
+    if !account.signed_in_with(tokens) {
+        return Err("refused".into());
+    }
+    if let Some(old) = before {
+        bridge.end_session_soon(old);
+    }
+    crate::focus_main(&app);
+    let email = bridge.account_email().await;
+    Ok(AccountStatus { signed_in: true, email })
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

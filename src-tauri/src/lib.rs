@@ -91,6 +91,15 @@ fn settings_vault() -> Box<dyn tokens::Vault> {
     }
 }
 
+/// The script that tells the page the sign-in through accounts started or ended: fixed text, one of two.
+pub fn account_event_js(signed_in: bool) -> &'static str {
+    if signed_in {
+        "window.dispatchEvent(new CustomEvent('olsaccount', { detail: { signedIn: true } }))"
+    } else {
+        "window.dispatchEvent(new CustomEvent('olsaccount', { detail: { signedIn: false } }))"
+    }
+}
+
 /// Shows the main window, restores it if it was minimized and gives it focus.
 pub fn focus_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
@@ -115,6 +124,13 @@ pub fn run() {
     // what earlier lab runs left under the app's own targets (a local server's sign-in, device id, account) goes; the
     // settings, the tracking answer included, are never touched (issue #19)
     tokens::sweep_leftovers_at_start(&base, &accounts);
+    // the device token from Credential Manager (com.onelifestack.desktop/<server origin>), so sync works after a restart
+    // and this computer's device id (com.onelifestack.desktop/device-id/<server origin>), so an unlink can be confirmed
+    // and the account it was registered with (com.onelifestack.desktop/device-account/<server origin>), so another
+    // account's list is never taken for an unlink
+    let bridge = bridge::Bridge::with_account_store(base.clone(), tokens::device_store(&base), tokens::device_id_store(&base), tokens::paired_account_store(&base));
+    // the sign-in through accounts: its access token goes on the page's account calls (plan p1c)
+    bridge.set_signin(std::sync::Arc::new(account::Account::new(accounts.clone(), tokens::refresh_store(&accounts))));
     tauri::Builder::default()
         // one running copy: a second launch brings this one forward (has to be the first plugin); in debug builds a second
         // launch with --lab-quit is the tray's Quit (the window check's lab part: nobody can click the tray)
@@ -135,13 +151,11 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(nav::OpenGate::default())
         .manage(std::sync::Mutex::new(toast::ToastGate::default()))
-        .manage(update::Found::default())        // the device token from Credential Manager (com.onelifestack.desktop/<server origin>), so sync works after a restart
-        // and this computer's device id (com.onelifestack.desktop/device-id/<server origin>), so an unlink can be confirmed
-        // and the account it was registered with (com.onelifestack.desktop/device-account/<server origin>), so another
-        // account's list is never taken for an unlink
-        .manage(bridge::Bridge::with_account_store(base.clone(), tokens::device_store(&base), tokens::device_id_store(&base), tokens::paired_account_store(&base)))
+        .manage(update::Found::default())
+        .manage(bridge)
         .invoke_handler(tauri::generate_handler![
             bridge::api_fetch,
+            signin::account_sign_in,
             files::open_file,
             tracking::tracker_take,
             tracking::tracker_settings,
@@ -171,6 +185,16 @@ pub fn run() {
             // data): the old account's records and settings go, the new sign-in stays
             let switched_app = app.handle().clone();
             app.state::<bridge::Bridge>().on_switched(Box::new(move || revoke::switched(&switched_app)));
+            // the sign-in through accounts started or ended (a sign-in, Sign out, accounts' invalid_grant): the page is
+            // told with the window event `olsaccount` (detail {signedIn}); never a token
+            let account_app = app.handle().clone();
+            if let Some(a) = app.state::<bridge::Bridge>().signin() {
+                a.on_change(Box::new(move |on| {
+                    if let Some(w) = account_app.get_webview_window("main") {
+                        let _ = w.eval(account_event_js(on));
+                    }
+                }));
+            }
             let window = WebviewWindowBuilder::from_config(app.handle(), &conf)?
                 .initialization_script(&script)
                 // presence from this computer's input, the vault's idle lock, reminders as toasts (desktop.js)
@@ -284,7 +308,7 @@ mod tests {
         let cap: Value = serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
         assert_eq!(cap["windows"], serde_json::json!(["main"]));
         // phase 4 added allow-reminder-toast (a reminder as a Windows toast); issue #19 the tracking status and the
-        // page's Turn on (which only shows the confirm); nothing else
+        // page's Turn on (which only shows the confirm); plan p1c the browser sign-in; nothing else
         assert_eq!(
             cap["permissions"],
             serde_json::json!([
@@ -294,12 +318,13 @@ mod tests {
                 "allow-tracker-settings",
                 "allow-tracker-status",
                 "allow-tracker-ask-consent",
-                "allow-reminder-toast"
+                "allow-reminder-toast",
+                "allow-account-sign-in"
             ])
         );
         let build: String = include_str!("../build.rs").split_whitespace().collect();
         assert!(
-            build.contains(r#".commands(&["api_fetch","open_file","tracker_take","tracker_settings","tracker_status","tracker_ask_consent","reminder_toast",])"#),
+            build.contains(r#".commands(&["api_fetch","open_file","tracker_take","tracker_settings","tracker_status","tracker_ask_consent","reminder_toast","account_sign_in",])"#),
             "the app manifest declares exactly these"
         );
         for p in cap["permissions"].as_array().unwrap() {
