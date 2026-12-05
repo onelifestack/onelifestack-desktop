@@ -12,7 +12,8 @@ Preview builds only, unsigned (no code signing, no update signing), until the ow
    the app's own tokens are in Credential Manager: use a Windows user that has never had the app. Results in STATUS.md.
    **0.3.0 (the rename) ships only after** `--old OneLifeStack_0.1.2_x64-setup.exe --new "My Digital Well
    Being_0.3.0_x64-setup.exe" --lab-exe <0.1.2 lab exe> --signin-exe <0.3.0 lab exe>` passes: the in-app update path
-   is what `windows/hooks.nsh` has to survive (the old app quits just after starting the installer).
+   is what `windows/hooks.nsh` has to survive (the old app quits just after starting the installer). Tell people to
+   update from inside the app, or Quit from the tray first: a hand-run setup with 0.1.2 in the tray leaves both copies.
 4. **Draft pre-release (CI):** Actions → Build → Run workflow (or a `v<version>` tag, the owner's) builds the installer
    and puts it in a **draft** pre-release `v<version>`, never marked Latest. A draft is seen by nobody but the repo's
    people, so installed apps find it only once the owner publishes it (as a pre-release) in GitHub's Releases page.

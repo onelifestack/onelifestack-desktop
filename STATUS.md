@@ -6,8 +6,11 @@
   with a lab exe of each version (`npm run build:lab` in a 0.1.2 checkout, e408e48, and here): `npm run installcheck --
   --old OneLifeStack_0.1.2_x64-setup.exe --new "My Digital Well Being_0.3.0_x64-setup.exe" --lab-exe <0.1.2 lab exe>
   --signin-exe <0.3.0 lab exe>`. `--lab-exe` makes the update the app's own way (the old app starts the installer, then
-  quits), the path the hook's 15 s wait is for; without it the run does not cover that. The hook has only passed its
-  source test and compiled. **Give nobody a 0.3.0 installer, and don't update your own copy, until that run passes.**
+  quits; the lab exe runs from the old install folder), the path the hook's 15 s wait is for. The hook has only passed
+  its source test and compiled, and installcheck's new steps have never executed: a first-run FAIL may be the lab's.
+  **Give nobody a 0.3.0 installer, and don't update your own copy, until that run passes.** Then update from inside
+  the app, or Quit from the tray before running the setup: a setup run by hand while 0.1.2 sits in the tray finds its
+  exe busy for 15 s and leaves both copies (the old one still has the unlink wipe).
 - SPA pinned at onelifestack-app 96ef6c23, built for the wellbeing role (`VITE_OLS_WELLBEING_HOST=tauri.localhost`,
   the window's own host; accounts/SSO hosts left empty so sign-in stays the native browser sign-in). Plain everyday
   store (`onelifestack-wellbeing-<userId>`), no vault, no recovery code, sync off until the page turns it on.
@@ -34,7 +37,9 @@
 - Checks 2026-12-05 (real SPA 96ef6c23 in `dist/`): see "Checks" below. `installcheck`: refused (above). Window
   check (`wincheck`): not run (a release exe beside your live install, same single-instance id). `desk gate`: not
   run (needs approval in worker sessions). CI: not seen from here.
-- **Known limits:** signed out, usage waits in memory (nothing takes it) and is lost at Quit. Accounts down: the page
+- **Your call: usage before the first sign-in is lost at Quit.** After the update the app can open at Sign in with
+  tracking on; signed out, nothing takes the records from memory. Plan Review Focus 3 (signed-out usage shows after
+  sign-in) has no test here. **Known limits:** accounts down: the page
   shows local data with the offline note (PR #25), not re-checked in a window here. Toast press with the new name: not
   checked (Windows notifications are off for the app on this computer).
 - **Stale lab journeys:** wincheck `--lab` still expects the unlink wipe (and was already broken by the password

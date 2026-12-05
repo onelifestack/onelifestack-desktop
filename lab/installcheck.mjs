@@ -31,7 +31,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { LAB_ENV, LAB_PREFIX, OWN_PREFIX, cleanupResults, credentialThere, credentialsUnder, deleteUnder, guardOwnSettings, writeLabCredential } from "./creds.mjs";
 
@@ -445,11 +445,15 @@ try {
   if (labExe) {
     const feed = await feedServer(newSetup, newV);
     const env = { ...process.env, ...LAB_ENV, OLS_UPDATE_FEED: feed.url, OLS_UPDATE_ANSWER: "install", WEBVIEW2_USER_DATA_FOLDER: join(scratch, "lab-webview") };
-    const app = spawn(labExe, [], { env, stdio: ["ignore", "ignore", "pipe"] });
+    // the lab exe runs from the old install's folder, under its exe name, as the installed app does: the new
+    // installer's hook then has to delete that file while the app is still quitting (its bounded wait)
+    const oldExe = join(oldDir, "onelifestack-desktop.exe");
+    copyFileSync(labExe, oldExe);
+    const app = spawn(oldExe, [], { env, stdio: ["ignore", "ignore", "pipe"] });
     const lines = [];
     app.stderr.on("data", (d) => lines.push(...d.toString().split(/\r?\n/).filter(Boolean)));
     await sleep(8000);
-    const asked = spawn(labExe, ["--lab-update"], { env, stdio: "ignore" });
+    const asked = spawn(oldExe, ["--lab-update"], { env, stdio: "ignore" });
     const quitIn = await Promise.race([new Promise((ok) => app.once("exit", () => ok(true))), sleep(120000).then(() => false)]);
     kill(asked.pid);
     const v2 = await until(async () => { const v = installed(NEW_KEY); return v?.DisplayVersion === newV ? v : null; }, 180000);
