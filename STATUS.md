@@ -6,15 +6,15 @@
 - **Your call: the pinned SPA is not bumped** (that is phase 2c). It still shows its password form at `/login`;
   `desktop.js` draws "Sign in with your browser" over `/login` and `/register` (OneLifeStack look, words only), and the
   bridge answers any password sign-in (`POST /api/auth/login`, `/register`, the deprecated `/api/auth/token`) with 404
-  `sign_in_in_browser`, so no password leaves through the page. Once signed in, same-origin account calls carry the
-  access token; the device token (QR pairing) path is unchanged.
-- Checks 2026-12-05 (worker session, placeholder `dist/`, after the PR #23 review fixes): `cargo test --workspace`
-  214 + 1 passed; clippy clean; `npm run test:js` 27/28 (presence needs the SPA's source, as before).
+  `sign_in_in_browser`, so no password leaves through the page. Signed in, account calls carry the access token.
+- Checks 2026-12-05 (placeholder `dist/`, after the PR #23 review fixes): `cargo test --workspace` 215 + 1 passed;
+  clippy clean; `npm run test:js` 27/28 (presence needs the SPA's source, as before). Fixes reviewed independently.
 - PR #23 review fixed: no token now (accounts down, 5xx, 429, cool-down) answers the page "network", never a bare call
   whose 401 signs it out; signed in, the account's token goes even with an `ols_session` in the jar, and Sign out
   ends the cookie session too; a dead stand-in takes the account's token (not on session ends or token calls); a refused
-  rotated refresh token signs out; no browser fails at once; 1 refresh/30 s for refusals; ≤ 8 old tokens, ≤ 8 loopback
-  connections. **Open:** a 401 retry resends a POST body.
+  rotated refresh token signs out (its session ended); no browser fails at once; 1 refresh/30 s for refusals; ≤ 64 old
+  tokens; ≤ 8 loopback connections, one deadline each. **Open:** a 401 retry resends a POST body; a 401 on a fresh
+  token's retry still reaches the page (signs it out; `a_second_401_after_the_refresh_is_the_pages`).
 - **Not run:** `installcheck --signin-exe` (new: a planted refresh token under the lab prefix and fake accounts; the
   app must be signed in at start and again after a restart with the rotated token): needs installers and a debug exe.
   **Not checked:** the real accounts server's `/oauth2/authorize` for `ols-desktop` with a loopback redirect (the GET

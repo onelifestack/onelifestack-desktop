@@ -24,8 +24,9 @@ pub const REFRESH_BEFORE: i64 = 60;
 /// After the API refused an access token and a refresh was made for it, no other refresh for a refusal for this long
 /// (review M-5): an API that keeps refusing good tokens can't run the app into `/oauth2/token`'s 60 per 10 minutes.
 pub const REFUSAL_COOL_DOWN: i64 = 30;
-/// How many tokens of this run are kept for redaction (review M-6), besides the ones held now.
-pub const SEEN_MAX: usize = 8;
+/// How many tokens of this run are kept for redaction (review M-6), besides the ones held now: an access token lives
+/// 900 s and a refusal may refresh every 30 s, so 30 refreshes (access and refresh token each) fit in one's life.
+pub const SEEN_MAX: usize = 64;
 
 /// What an account call may carry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +62,8 @@ enum Refreshed {
 
 /// Told `true` when a sign-in starts here, `false` when it ends.
 type OnChange = Box<dyn Fn(bool) + Send + Sync>;
+/// Given the access token of a session nobody here can hold any more, to end it on the server.
+type OnOrphan = Box<dyn Fn(String) + Send + Sync>;
 
 pub struct Account {
     accounts: Url,
@@ -82,6 +85,8 @@ pub struct Account {
     seen: Arc<Mutex<Vec<String>>>,
     /// told whenever the sign-in starts or ends here (the `olsaccount` event to the page)
     changed: Arc<OnceLock<OnChange>>,
+    /// told the access token of a session refreshed here that can't be kept (the bridge ends it on the server)
+    orphaned: Arc<OnceLock<OnOrphan>>,
     now: fn() -> i64,
 }
 
@@ -104,6 +109,7 @@ impl Account {
             writing: Arc::new(Mutex::new(())),
             seen: Arc::new(Mutex::new(seen)),
             changed: Arc::new(OnceLock::new()),
+            orphaned: Arc::new(OnceLock::new()),
             now,
         }
     }
@@ -115,6 +121,11 @@ impl Account {
     /// What to do when the sign-in starts or ends (set once, at start): tell the page.
     pub fn on_change(&self, f: OnChange) {
         let _ = self.changed.set(f);
+    }
+
+    /// How to end a session nobody here can hold (set once, at start: the bridge's `DELETE /api/auth/session`).
+    pub fn on_orphan(&self, f: OnOrphan) {
+        let _ = self.orphaned.set(f);
     }
 
     /// Signed in on this computer: a refresh token is held.
@@ -249,6 +260,7 @@ impl Account {
             }
             self.cooled_until.store(now + REFUSAL_COOL_DOWN, Ordering::SeqCst);
         }
+        let orphaned = self.orphaned.clone();
         let (client, accounts, refresh, access, generation, writing, seen, changed, now) = (
             self.client.clone(),
             self.accounts.clone(),
@@ -287,6 +299,10 @@ impl Account {
                         refresh.set(None);
                     }
                     eprintln!("account: Credential Manager didn't take the new refresh token; signed out here");
+                    // the new session is live on the server and nobody holds it: it ends there too
+                    if let Some(f) = orphaned.get() {
+                        f(t.access.clone());
+                    }
                     if let Some(f) = changed.get() {
                         f(false);
                     }
@@ -559,9 +575,13 @@ mod tests {
         let told = Arc::new(Mutex::new(Vec::new()));
         let t = told.clone();
         a.on_change(Box::new(move |on| t.lock().unwrap().push(on)));
+        let ended = Arc::new(Mutex::new(Vec::new()));
+        let e = ended.clone();
+        a.on_orphan(Box::new(move |access| e.lock().unwrap().push(access)));
         assert_eq!(run(a.bearer()), Bearer::Ended);
         assert!(!a.signed_in());
         assert_eq!(a.held_access(), None, "an access token handed out for a sign-in that can't last");
+        assert_eq!(*ended.lock().unwrap(), vec!["access-new".to_string()], "the new session was left live on the server");
         assert_eq!(*told.lock().unwrap(), vec![false], "the page is told signed-in = false");
         assert!(v.0 .0.lock().unwrap().is_empty(), "the rotated-out refresh token stayed");
         assert!(a.secrets().contains(&"refresh-new".to_string()), "still redacted");
@@ -599,18 +619,19 @@ mod tests {
         let acc = fake_accounts(vec![], Duration::ZERO);
         let v = FakeVault::default();
         let a = signed_in(&acc.base, &v, crate::signin::now_secs() + 900);
-        for i in 0..50 {
+        for i in 0..100 {
             Account::remember(&a.seen, &format!("access-{i}"));
         }
         let s = a.secrets();
         assert!(s.len() <= SEEN_MAX + 2, "{}", s.len());
-        assert!(s.contains(&"access-49".to_string()) && !s.contains(&"access-0".to_string()));
+        assert!(s.contains(&"access-99".to_string()) && !s.contains(&"access-0".to_string()));
         assert!(s.contains(&"refresh-old".to_string()) && s.contains(&"access-old".to_string()), "a held token went unredacted");
         // one seen again moves to the end instead of being dropped as the oldest
         Account::remember(&a.seen, "access-42");
-        for i in 50..56 {
+        for i in 100..(100 + SEEN_MAX - 1) {
             Account::remember(&a.seen, &format!("access-{i}"));
         }
-        assert!(a.secrets().contains(&"access-42".to_string()));
+        let s = a.secrets();
+        assert!(s.contains(&"access-42".to_string()) && !s.contains(&"access-43".to_string()));
     }
 }

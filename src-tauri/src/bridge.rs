@@ -561,6 +561,16 @@ impl Bridge {
 
     /// The sign-in through accounts (set once, at start).
     pub fn set_signin(&self, a: Arc<Account>) {
+        // a refreshed session that can't be kept (Credential Manager refused its refresh token) ends on the server
+        if let Ok(url) = target_url(&self.base, SIGN_OUT_PATH) {
+            let client = self.bare.clone();
+            a.on_orphan(Box::new(move |token| {
+                let (client, url) = (client.clone(), url.clone());
+                tauri::async_runtime::spawn(async move {
+                    let _ = client.delete(url).header("authorization", format!("Bearer {token}")).timeout(ACCOUNT_END_TIMEOUT).send().await;
+                });
+            }));
+        }
         let _ = self.signin.set(a);
     }
 
@@ -1061,6 +1071,7 @@ impl Bridge {
         // session is ended after the logout (best effort). Only with a session cookie in the jar, so a logout that
         // signs nobody out (the window check's) never deletes a stored credential.
         let signing_out_account = slot.is_none()
+            && page_sent.is_none()
             && !omit
             && method == reqwest::Method::POST
             && canonical_path(&path) == LOGOUT_PATH
@@ -2981,8 +2992,8 @@ mod tests {
     fn accounts_down_and_the_api_up_sends_nothing_bare() {
         // review I-1: a lapsed access token (a restart, 15 idle minutes) and accounts unreachable, 5xx or 429: the call
         // never goes out without a token; the page sees "network" and keeps its signed-in account (offline path)
-        let accounts_503 = fake_accounts(vec![(503, String::new())], Duration::ZERO);
-        let accounts_429 = fake_accounts(vec![(429, String::new())], Duration::ZERO);
+        let accounts_503 = fake_accounts(vec![(503, String::new()), (503, String::new())], Duration::ZERO);
+        let accounts_429 = fake_accounts(vec![(429, String::new()), (429, String::new())], Duration::ZERO);
         for (why, accounts) in [("unreachable", unreachable()), ("503", accounts_503.base.clone()), ("429", accounts_429.base.clone())] {
             let f = fake(vec![(401, b"{}".to_vec())]);
             let (b, a) = signed_in_through(f.base.clone(), &accounts, "access-ii99", "refresh-ii99", 0);
@@ -3038,9 +3049,16 @@ mod tests {
         // review I-3: the device token is gone (a sign-out, a 401), the page still holds its stand-in: its sync calls
         // carry the account's token, not nothing. A made-up bearer, a call that ends a session, and a refresh still
         // get none.
-        let f = fake(vec![(200, b"[]".to_vec()), (200, b"{}".to_vec()), (200, b"{}".to_vec()), (204, vec![]), (200, b"{}".to_vec())]);
+        let f = fake(vec![(200, b"[]".to_vec()), (200, b"{}".to_vec()), (200, b"{}".to_vec()), (204, vec![]), (200, b"{}".to_vec()), (204, vec![])]);
         let acc = fake_accounts(vec![], Duration::ZERO);
-        let (b, a) = signed_in_through(f.base.clone(), &acc.base, "access-kk11", "refresh-kk11", later());
+        let disk = Shared::default();
+        disk.set(Some("device-secret-kk11".into()));
+        let b = Bridge::with_store(f.base.clone(), Box::new(disk.clone()));
+        let a = Arc::new(Account::new(acc.base.clone(), Box::new(MemoryTokenStore::default())));
+        assert!(a.signed_in_with(Tokens { access: "access-kk11".into(), refresh: "refresh-kk11".into(), expires_at: later() }));
+        b.set_signin(a.clone());
+        // the device token goes (a 401, a sign-out elsewhere): the page keeps its stand-in
+        b.forget(Slot::Device);
         let origin = f.base.origin().ascii_serialization();
         const JWT_STAND_IN: &str = "eyJhbGciOiJIUzI1NiJ9.eyJzaWQiOiJkZXYifQ.held-by-the-app";
         let jwt_bearer = format!("Bearer {JWT_STAND_IN}");
@@ -3049,6 +3067,9 @@ mod tests {
         run(b.send(req("GET", &format!("{origin}/api/relay/batches"), &[("Authorization", "Bearer made-up")], None))).unwrap();
         run(b.send(req("DELETE", &format!("{origin}/api/auth/session"), &[("Authorization", "Bearer held-by-the-app")], None))).unwrap();
         run(b.send(req("POST", &format!("{origin}/api/auth/token/refresh"), &[("Authorization", "Bearer held-by-the-app")], Some(b"{}")))).unwrap();
+        // with a cookie session in the jar, a stale stand-in's logout (independent review) signs nobody out here either
+        b.jar.add_cookie_str("ols_session=browser; Path=/", &f.base);
+        run(b.send(req("POST", "/api/auth/logout", &[("Authorization", "Bearer held-by-the-app-for-pairing-1")], None))).unwrap();
         let seen = f.seen.lock().unwrap();
         assert_eq!(header_of(&seen[0], "authorization").as_deref(), Some("Bearer access-kk11"));
         assert_eq!(header_of(&seen[1], "authorization").as_deref(), Some("Bearer access-kk11"));

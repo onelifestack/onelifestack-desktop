@@ -240,14 +240,21 @@ impl Drop for Place {
     }
 }
 
-/// One connection: read its request line (at most `timeout`, 8 KiB), judge it, answer. Ours goes to `found`.
+/// One connection: read its request line (within `timeout` from the start, 8 KiB), judge it, answer. Ours goes to
+/// `found`.
 fn serve(mut s: TcpStream, state: &str, found: &mpsc::Sender<Callback>, timeout: Duration) {
     let _ = s.set_nonblocking(false);
     let _ = s.set_read_timeout(Some(timeout));
     let _ = s.set_write_timeout(Some(timeout));
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
+    // one deadline for the whole request line, so a client that trickles a byte at a time can't keep its place
+    let deadline = Instant::now() + timeout;
     while !buf.windows(2).any(|w| w == b"\r\n") && buf.len() < 8192 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || s.set_read_timeout(Some(left)).is_err() {
+            return;
+        }
         match s.read(&mut chunk) {
             Ok(0) | Err(_) => return, // said nothing in time: dropped
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
@@ -763,6 +770,31 @@ pub(crate) mod tests {
         assert_eq!(done.join().unwrap(), Ok("real".to_string()));
         assert!(conns.peak.load(Ordering::SeqCst) <= 2, "{} served at once", conns.peak.load(Ordering::SeqCst));
         drop(silent);
+    }
+
+    #[test]
+    fn a_client_that_trickles_bytes_loses_its_place_at_the_deadline() {
+        // independent review: a byte every 100 ms resets no clock; the one place frees after the timeout
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let conns = Conns::new(1, Duration::from_millis(300));
+        let c = conns.clone();
+        let done = std::thread::spawn(move || wait_for_callback(listener, "st".into(), Duration::from_secs(20), &|| false, c));
+        let trickle = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            for _ in 0..50 {
+                if s.write_all(b"G").is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        assert!(browser_get(port, "/callback?code=real&state=st").contains("200"));
+        assert!(started.elapsed() < Duration::from_secs(3), "the trickling client held the place for {:?}", started.elapsed());
+        assert_eq!(done.join().unwrap(), Ok("real".to_string()));
+        trickle.join().unwrap();
     }
 
     #[test]
