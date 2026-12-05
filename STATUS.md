@@ -7,18 +7,18 @@
   `desktop.js` draws "Sign in with your browser" over `/login` and `/register` (OneLifeStack look, words only), and the
   bridge answers any password sign-in (`POST /api/auth/login`, `/register`, the deprecated `/api/auth/token`) with 404
   `sign_in_in_browser`, so no password leaves through the page. Signed in, account calls carry the access token.
-- Checks 2026-12-05 (placeholder `dist/`, after the PR #23 review fixes): `cargo test --workspace` 215 + 1 passed;
-  clippy clean; `npm run test:js` 27/28 (presence needs the SPA's source, as before). Fixes reviewed independently.
+- Checks 2026-12-05 (placeholder `dist/`, after the PR #23 review fixes): `cargo test --workspace` 216 + 1 passed;
+  clippy clean; `npm run test:js` 27/28 (presence needs the SPA's source, as before). Independent review of 7d5137e;
+  its findings fixed in 086d544 and after (those not reviewed again).
 - PR #23 review fixed: no token now (accounts down, 5xx, 429, cool-down) answers the page "network", never a bare call
   whose 401 signs it out; signed in, the account's token goes even with an `ols_session` in the jar, and Sign out
   ends the cookie session too; a dead stand-in takes the account's token (not on session ends or token calls); a refused
   rotated refresh token signs out (its session ended); no browser fails at once; 1 refresh/30 s for refusals; ≤ 64 old
   tokens; ≤ 8 loopback connections, one deadline each. **Open:** a 401 retry resends a POST body; a 401 on a fresh
-  token's retry still reaches the page (signs it out; `a_second_401_after_the_refresh_is_the_pages`).
-- **Not run:** `installcheck --signin-exe` (new: a planted refresh token under the lab prefix and fake accounts; the
-  app must be signed in at start and again after a restart with the rotated token): needs installers and a debug exe.
-  **Not checked:** the real accounts server's `/oauth2/authorize` for `ols-desktop` with a loopback redirect (the GET
-  needed approval); a browser sign-in by hand; `desk gate`. Tests were written with the code (the review fix: test first).
+  token's retry still reaches the page; absolute-URL calls with no page bearer get no account token (2c); the dead
+  stand-in path is not checked against the SPA's real sync calls (it needs `credentials` other than "omit").
+- **Not run:** `installcheck --signin-exe` (planted refresh token, fake accounts, signed in across a restart): needs
+  installers and a debug exe. **Not checked:** real accounts' `/oauth2/authorize` for `ols-desktop`; a browser sign-in.
 - **Broken by the password refusal, not moved yet:** wincheck `--lab` (its token restart check signs in with `POST
   /api/auth/token`; the phase 4 journey uses the SPA's sign-up/login form) and `lab/accountcheck.mjs` (sign-up through
   the form; with a release exe it signed in under your homelab target). Wincheck's CSRF probe now posts forgot-password.

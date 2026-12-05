@@ -172,7 +172,9 @@ pub fn is_stand_in(v: &str) -> bool {
 
 /// Which slot a page bearer asks for: exactly the stand-in of the token a slot holds now (the device's also answers to
 /// the pairing stand-in it was promoted from). Anything else (a pairing that ended, a made-up value, a stand-in of a
-/// token that is gone) gets no token at all, so a stale stand-in can never act for, or sign out, the sync session.
+/// token that is gone) gets no slot's token, so a stale stand-in can never act for, or sign out, the sync session.
+/// (Signed in through accounts, a stand-in of a token that is gone carries the account's token instead, except on
+/// calls that end a session or carry a token: `Bridge::send`, review I-3.)
 pub fn bearer_slot(page: &str, pairing: Option<&str>, device: &[String]) -> Option<Slot> {
     if pairing == Some(page) {
         Some(Slot::Pairing)
@@ -3042,6 +3044,21 @@ mod tests {
         let ends: Vec<Option<String>> = seen.iter().filter(|r| request_line(r).starts_with("DELETE /api/auth/session ")).map(|r| header_of(r, "authorization")).collect();
         assert!(ends.contains(&Some("Bearer access-jj00".into())), "the account's session wasn't ended: {ends:?}");
         assert!(ends.contains(&Some("Bearer device-secret-9i9i".into())), "sync's session wasn't ended: {ends:?}");
+    }
+
+    #[test]
+    fn a_cookie_logout_off_the_account_path_signs_the_account_out_too() {
+        // review I-2, the fallback: an absolute-URL cookie logout with no bearer (not the account path) while signed in
+        let (f, _open) = gated_fake(vec![("POST /api/auth/logout", 204, vec![]), ("DELETE /api/auth/session", 204, vec![])], "none");
+        let acc = fake_accounts(vec![], Duration::ZERO);
+        let (b, a) = signed_in_through(f.base.clone(), &acc.base, "access-ll22", "refresh-ll22", later());
+        b.jar.add_cookie_str("ols_session=browser; Path=/", &f.base);
+        let origin = f.base.origin().ascii_serialization();
+        run(b.send(req("POST", &format!("{origin}/api/auth/logout"), &[], None))).unwrap();
+        assert!(!a.signed_in(), "the refresh token outlived a cookie logout");
+        let seen = f.seen.lock().unwrap();
+        assert!(request_line(&seen[0]).starts_with("POST /api/auth/logout "));
+        assert!(seen.iter().any(|r| request_line(r).starts_with("DELETE /api/auth/session ") && header_of(r, "authorization").as_deref() == Some("Bearer access-ll22")));
     }
 
     #[test]

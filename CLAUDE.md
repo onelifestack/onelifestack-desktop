@@ -29,8 +29,9 @@ Worked with the `desktop-pipeline` skill, but in the OneLifeStack look: this app
   5 min wait; the page calls `account_sign_in` (desktop.js draws "Sign in with your browser" over `/login`, `/register`;
   the bridge refuses password sign-ins with 404 `sign_in_in_browser`). Refresh token in Credential Manager
   `<prefix>refresh/<accounts origin>`, access token in memory; one refresh at a time (rotation: a reused one ends the
-  sign-in); only `invalid_grant` signs out. Same-origin account calls carry the access token (one retry after a 401);
-  logout is `DELETE /api/auth/session` first, then the tokens go. `olsaccount` tells the window.
+  sign-in); only `invalid_grant` (or Credential Manager refusing a rotation) signs out. Same-origin account calls, and
+  calls with a stand-in that matches no slot, carry the access token, cookie session or not (one retry after a 401); no
+  token now fails the call as "network", never bare. Logout: `DELETE /api/auth/session`, then tokens. `olsaccount`.
 - `src-tauri/src/files.rs`: vault files the webview can't show open in their default app after a native confirm; the
   copy lives in `<local app data>/open-files/<pid>/`, deleted at Quit and at start.
 - `src-tauri/src/tracker.rs` (pure, tested with recorded samples), `tracker_win.rs` (Win32), `tracking.rs` (5 s loop,
