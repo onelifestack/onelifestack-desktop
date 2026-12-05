@@ -1,4 +1,4 @@
-# Builds the screen-time SPA (onelifestack-app apps/web, device mode) at the commit in SPA_COMMIT and puts it in dist\,
+# Builds the My Digital Well Being web app (onelifestack-app apps/web, device mode, wellbeing role) at the commit in SPA_COMMIT and puts it in dist\,
 # which the Tauri build embeds. Never copy a build in by hand: the pin is the only source.
 #   scripts\fetch-spa.ps1                the real SPA
 #   scripts\fetch-spa.ps1 -Placeholder   the small page from placeholder\ (enough to compile and run cargo test)
@@ -71,11 +71,17 @@ Push-Location $web
 try {
   Invoke-Native npm @('ci', '--no-audit', '--no-fund') 'npm ci'
   $env:VITE_OLS_SHELL = 'desktop'
+  # wellbeing role: this window's origin is http://tauri.localhost. The accounts and SSO hosts are empty on purpose (set,
+  # the signed-out page moves to /api/auth/sso/start, which the fetch-only bridge can't serve); empty even if the
+  # builder's environment has them.
+  $env:VITE_OLS_WELLBEING_HOST = 'tauri.localhost'
+  $env:VITE_OLS_ACCOUNTS_HOST = ''
+  $env:VITE_OLS_SSO_HOSTS = ''
   $env:OLS_COMMIT = $commit
   Invoke-Native npm @('run', 'build:device') 'npm run build:device'
 } finally {
   Pop-Location
-  Remove-Item Env:VITE_OLS_SHELL -ErrorAction SilentlyContinue
+  Remove-Item Env:VITE_OLS_SHELL, Env:VITE_OLS_WELLBEING_HOST, Env:VITE_OLS_ACCOUNTS_HOST, Env:VITE_OLS_SSO_HOSTS -ErrorAction SilentlyContinue
   Remove-Item Env:OLS_COMMIT -ErrorAction SilentlyContinue
 }
 

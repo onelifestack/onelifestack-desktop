@@ -10,7 +10,8 @@
     "fetch-spa:ps": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-spa.ps1",
     "wincheck": "node lab/wincheck.mjs",
     "build:lab": "node lab/build-lab.mjs",
-    "installcheck": "node lab/installcheck.mjs",    "test:js": "node --test lab/js/desktop.test.mjs lab/js/creds.test.mjs",
+    "installcheck": "node lab/installcheck.mjs",
+    "test:js": "node --test lab/js/desktop.test.mjs lab/js/creds.test.mjs lab/js/bridge.test.mjs",
     "accountcheck": "node lab/accountcheck.mjs",
     "probe:hidden": "node lab/probe-hidden.mjs"
   },
