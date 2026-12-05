@@ -172,11 +172,12 @@ async function run(label, child) {
     const me = await evaluate(cdp, "fetch('/api/auth/me').then(r => r.status, e => 'rejected: ' + e)");
     record(`${label}: /api reaches the server (GET /api/auth/me)`, me === 401, String(me));
     // a state-changing call the way the SPA makes one (csrf first, then POST): the bridge adds the XSRF header from its
-    // cookie jar, so the server must not refuse it with 403. An empty sign-in changes nothing (400/401). Not a logout:
-    // with no cookie session the bridge sends this computer's token as the account session, so a bare logout here
-    // would sign a stored desktop out (follow-up 2).
-    const post = await evaluate(cdp, "fetch('/api/auth/csrf').then(() => fetch('/api/auth/login', { method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/json' }, body: '{}' })).then(r => r.status, e => 'rejected: ' + e)");
-    record(`${label}: POST through the bridge passes CSRF (POST /api/auth/login, empty)`, typeof post === "number" && post !== 403 && post < 500, String(post));
+    // cookie jar, so the server must not refuse it with 403. An empty forgot-password changes nothing (400). Not a
+    // logout: with no cookie session the bridge sends this computer's token as the account session, so a bare logout
+    // here would sign a stored desktop out (follow-up 2). Not the login either: since p1c the bridge answers a password
+    // sign-in itself (404 sign_in_in_browser), so it would never reach the server.
+    const post = await evaluate(cdp, "fetch('/api/auth/csrf').then(() => fetch('/api/auth/forgot-password', { method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/json' }, body: '{}' })).then(r => r.status, e => 'rejected: ' + e)");
+    record(`${label}: POST through the bridge passes CSRF (POST /api/auth/forgot-password, empty)`, typeof post === "number" && post !== 403 && post !== 404 && post < 500, String(post));
     // the device vault is sql.js (WebAssembly): the CSP must let the page compile wasm ('wasm-unsafe-eval')
     const wasm = await evaluate(cdp, "WebAssembly.compile(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])).then(() => 'compiled', e => 'refused: ' + e.message)");
     record(`${label}: WebAssembly compiles (the sql.js vault)`, wasm === "compiled", String(wasm));

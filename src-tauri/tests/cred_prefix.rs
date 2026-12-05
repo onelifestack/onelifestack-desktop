@@ -41,7 +41,7 @@ fn a_debug_run_with_the_variable_never_touches_the_apps_own_targets() {
     let v = Recording::default();
     // every slot the app keeps, for the real server and a lab one
     for b in [&base, &lab] {
-        for target in [tokens::target_name(b), tokens::device_id_target(b), tokens::paired_account_target(b)] {
+        for target in [tokens::target_name(b), tokens::device_id_target(b), tokens::paired_account_target(b), tokens::refresh_target(b)] {
             let s = PersistentTokenStore::load(v.clone(), target);
             s.set(Some("planted-lab-secret-19".into()));
             s.get();
@@ -56,8 +56,12 @@ fn a_debug_run_with_the_variable_never_touches_the_apps_own_targets() {
     t.resume();
     t.reset(1_000, false);
     // the start's sweep, given the app's own names: a lab run deletes none of them
-    let owners = vec![format!("{TARGET_PREFIX}device-id/http://127.0.0.1:49676"), format!("{TARGET_PREFIX}settings/tracking")];
-    assert!(tokens::sweep_leftovers(&v, tokens::prefix(), &owners, &base).is_empty());
+    let owners = vec![
+        format!("{TARGET_PREFIX}device-id/http://127.0.0.1:49676"),
+        format!("{TARGET_PREFIX}refresh/http://127.0.0.1:49677"),
+        format!("{TARGET_PREFIX}settings/tracking"),
+    ];
+    assert!(tokens::sweep_leftovers(&v, tokens::prefix(), &owners, &[&base]).is_empty());
     let touched = v.1.lock().unwrap().clone();
     assert!(touched.len() >= 20, "{touched:?}");
     for target in &touched {

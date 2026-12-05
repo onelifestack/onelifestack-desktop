@@ -252,6 +252,21 @@ mod tests {
     }
 
     #[test]
+    fn a_revoked_computer_keeps_no_sign_in_through_accounts() {
+        // plan p1c: the refresh token (Credential Manager) and the access token go with the rest
+        let (v, b, t) = setup();
+        let accounts = url::Url::parse("https://homelab.tail38d2ad.ts.net:8447").unwrap();
+        let target = crate::tokens::refresh_target(&accounts);
+        let a = std::sync::Arc::new(crate::account::Account::new(accounts, Box::new(crate::tokens::PersistentTokenStore::load(v.clone(), target.clone()))));
+        assert!(a.signed_in_with(crate::signin::Tokens { access: "access-revoked".into(), refresh: "refresh-revoked".into(), expires_at: i64::MAX }));
+        b.set_signin(a.clone());
+        wipe_native(&b, &t, None, 60_000, false);
+        assert!(!a.signed_in());
+        assert_eq!(a.held_access(), None);
+        assert_eq!(v.read(&target).unwrap(), None, "the refresh token stayed in Credential Manager");
+    }
+
+    #[test]
     fn the_lab_wipes_its_own_token_and_never_the_users_settings() {
         let (v, b, t) = setup();
         wipe_native(&b, &t, None, 60_000, true);
