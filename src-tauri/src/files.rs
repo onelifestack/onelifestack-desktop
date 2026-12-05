@@ -70,12 +70,12 @@ pub fn extension_for(mime: &str) -> Option<&'static str> {
     MAP.iter().find(|(m, _)| *m == t).map(|(_, e)| *e)
 }
 
-/// The copy's name: "OneLifeStack file.docx", then "OneLifeStack file (2).docx" and so on within a run.
+/// The copy's name: "My Digital Well Being file.docx", then "My Digital Well Being file (2).docx" and so on within a run.
 pub fn file_name(ext: &str, n: u64) -> String {
     if n <= 1 {
-        format!("OneLifeStack file.{ext}")
+        format!("My Digital Well Being file.{ext}")
     } else {
-        format!("OneLifeStack file ({n}).{ext}")
+        format!("My Digital Well Being file ({n}).{ext}")
     }
 }
 
@@ -193,7 +193,7 @@ pub async fn open_file(app: AppHandle, file: FileToOpen) -> Result<(), String> {
     let answer = app.clone();
     app.dialog()
         .message(prompt_text(&name, Some(&app_name)))
-        .title("OneLifeStack")
+        .title("My Digital Well Being")
         .kind(MessageDialogKind::Info)
         .buttons(MessageDialogButtons::OkCancelCustom("Open".to_string(), "Cancel".to_string()))
         .show(move |open| {
@@ -241,10 +241,10 @@ mod tests {
 
     #[test]
     fn the_copy_and_the_prompt_have_plain_names() {
-        assert_eq!(file_name("docx", 1), "OneLifeStack file.docx");
-        assert_eq!(file_name("docx", 3), "OneLifeStack file (3).docx");
-        assert_eq!(prompt_text("OneLifeStack file.docx", Some("Word")), "Open OneLifeStack file.docx in Word?");
-        assert_eq!(prompt_text("OneLifeStack file.zip", None), "Open OneLifeStack file.zip in its app?");
+        assert_eq!(file_name("docx", 1), "My Digital Well Being file.docx");
+        assert_eq!(file_name("docx", 3), "My Digital Well Being file (3).docx");
+        assert_eq!(prompt_text("My Digital Well Being file.docx", Some("Word")), "Open My Digital Well Being file.docx in Word?");
+        assert_eq!(prompt_text("My Digital Well Being file.zip", None), "Open My Digital Well Being file.zip in its app?");
     }
 
     #[test]
@@ -254,7 +254,7 @@ mod tests {
         let path = write_copy(&first.dir, &first.next_name("docx"), b"planted-file-bytes").unwrap();
         assert!(path.starts_with(local.join(FOLDER)));
         assert_eq!(std::fs::read(&path).unwrap(), b"planted-file-bytes");
-        assert_eq!(first.next_name("docx"), "OneLifeStack file (2).docx");
+        assert_eq!(first.next_name("docx"), "My Digital Well Being file (2).docx");
         // quit without cleaning up (a crash): the next start deletes it
         let again = OpenFiles::start(&local);
         assert!(!path.exists());
@@ -281,7 +281,7 @@ mod tests {
     fn the_copy_is_marked_as_from_the_internet() {
         // PR #8 follow-up 10: Mark of the Web (ZoneId=3), so Office opens it in Protected View and SmartScreen asks
         let local = std::env::temp_dir().join(format!("ols-open-files-zone-{}", std::process::id()));
-        let path = write_copy(&local, "OneLifeStack file.docx", b"planted-file-bytes").unwrap();
+        let path = write_copy(&local, "My Digital Well Being file.docx", b"planted-file-bytes").unwrap();
         let zone = std::fs::read_to_string(format!("{}:Zone.Identifier", path.display())).unwrap();
         assert!(zone.contains("[ZoneTransfer]") && zone.contains("ZoneId=3"), "{zone}");
         assert_eq!(std::fs::read(&path).unwrap(), b"planted-file-bytes");

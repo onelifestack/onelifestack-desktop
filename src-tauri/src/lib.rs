@@ -56,7 +56,7 @@ fn open_outside(app: &AppHandle, url: &url::Url) {
     let target = url.to_string();
     app.dialog()
         .message(nav::prompt_text(url))
-        .title("OneLifeStack")
+        .title("My Digital Well Being")
         .kind(MessageDialogKind::Info)
         .buttons(MessageDialogButtons::OkCancelCustom("Open".to_string(), "Cancel".to_string()))
         .show(move |open| {
@@ -212,7 +212,7 @@ pub fn run() {
                     NewWindowResponse::Deny
                 })
                 .build()?;
-            // closing the window keeps OneLifeStack in the tray; Quit there ends it
+            // closing the window keeps My Digital Well Being in the tray; Quit there ends it
             let w = window.clone();
             window.on_window_event(move |e| {
                 if let WindowEvent::CloseRequested { api, .. } = e {
@@ -237,7 +237,7 @@ pub fn run() {
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("error while building OneLifeStack")
+        .expect("error while building My Digital Well Being")
         .run(|app, event| match event {
             // Quit: first the tracker's open session ends and the page gets a last take (it nudges, then waits for the
             // ack, at most LAST_TAKE_WAIT, on another thread so the page's take is still answered); then the real exit
@@ -286,16 +286,43 @@ mod tests {
     fn identity() {
         let c = conf();
         assert_eq!(c["identifier"], "com.onelifestack.desktop");
-        assert_eq!(c["productName"], "OneLifeStack");
+        assert_eq!(c["productName"], "My Digital Well Being");
     }
 
     #[test]
-    fn main_window_is_built_in_setup_with_the_brand_background() {
+    fn the_installer_hook_cleans_up_the_old_onelifestack_copy_and_nothing_more() {
+        let hook = include_str!("../windows/hooks.nsh");
+        let lower = hook.to_lowercase();
+        assert!(hook.contains("!macro NSIS_HOOK_POSTINSTALL"));
+        let old_key = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\OneLifeStack";
+        assert!(hook.contains(old_key), "reads the old copy's uninstall entry");
+        // what the old uninstaller would do to the person's data, and anything that runs a program or removes a tree
+        for (what, needle) in [
+            ("a recursive remove", concat!("/", "r")),
+            ("running a program", concat!("exec", "wait")),
+            ("the app's data folder name", concat!("com.onelifestack", ".desktop")),
+            ("the app's data folders", concat!("app", "data")),
+        ] {
+            assert!(!lower.contains(needle), "the hook must not use {what}");
+        }
+        // an old copy that is running stays whole: the guard comes before anything is unregistered
+        let guard = hook.find("IfErrors").expect("a guard on the deletes");
+        let first_key = hook.find("DeleteRegKey").expect("removes the old registration");
+        assert!(guard < first_key, "IfErrors comes before the DeleteRegKeys");
+        assert_eq!(
+            conf()["bundle"]["windows"]["nsis"]["installerHooks"],
+            "windows/hooks.nsh",
+            "the bundle uses the hook"
+        );
+    }
+
+    #[test]
+    fn main_window_is_built_in_setup_with_the_classic_background() {
         let w = &conf()["app"]["windows"][0];
         assert_eq!(w["label"], "main");
         assert_eq!(w["create"], false, "setup() builds it, with the /api bridge");
         assert_eq!(w["dragDropEnabled"], false);
-        assert_eq!(w["backgroundColor"], "#f2f7f1");
+        assert_eq!(w["backgroundColor"], "#ffffff");
     }
 
     #[test]

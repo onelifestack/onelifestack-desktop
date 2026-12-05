@@ -1,0 +1,48 @@
+; Installer hook (tauri.conf.json: bundle.windows.nsis.installerHooks).
+;
+; Why: the app used to be called "OneLifeStack" and is now "My Digital Well Being". The install folder, the
+; uninstall entry, the Start menu and desktop shortcuts and the remembered folder are all named after the product, so
+; an update from the old app would install a SECOND copy next to the old one. After this install has finished, this
+; removes the old copy by hand.
+;
+; Why not run the old uninstaller: it can be told to delete the person's app data (the WebView's folder named after
+; the app's identifier), and that must survive the rename. So this only deletes the old program files, shortcuts and
+; registry entries, one by one, and never a whole folder tree, never the app's data folders, and it starts no program.
+;
+; If the old copy is still running its exe can't be deleted: then nothing is touched, and the next install tries again.
+
+!macro NSIS_HOOK_POSTINSTALL
+  ; where the old copy lives (Tauri wrote it, quoted or not)
+  ReadRegStr $R0 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\OneLifeStack" "InstallLocation"
+  StrCpy $R1 $R0 1
+  StrCmp $R1 '"' 0 +2
+    StrCpy $R0 $R0 "" 1
+  StrCpy $R1 $R0 1 -1
+  StrCmp $R1 '"' 0 +2
+    StrCpy $R0 $R0 -1
+
+  ; nothing to do: no old copy, or this very folder
+  StrCmp $R0 "" ols_old_copy_done
+  StrCmp $R0 $INSTDIR ols_old_copy_done
+
+  ; its program files, by exact name; a file that isn't there is fine
+  ClearErrors
+  IfFileExists "$R0\OneLifeStack.exe" 0 ols_old_no_exe_1
+    Delete "$R0\OneLifeStack.exe"
+  ols_old_no_exe_1:
+  IfFileExists "$R0\onelifestack-desktop.exe" 0 ols_old_no_exe_2
+    Delete "$R0\onelifestack-desktop.exe"
+  ols_old_no_exe_2:
+  ; a delete failed: the old copy is running. Leave everything as it is.
+  IfErrors ols_old_copy_done
+
+  Delete "$R0\uninstall.exe"
+  ; only goes if the folder is empty now
+  RMDir "$R0"
+  Delete "$SMPROGRAMS\OneLifeStack.lnk"
+  Delete "$DESKTOP\OneLifeStack.lnk"
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\OneLifeStack"
+  DeleteRegKey HKCU "Software\OneLifeStack\OneLifeStack"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "OneLifeStack"
+  ols_old_copy_done:
+!macroend
