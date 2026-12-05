@@ -331,7 +331,8 @@ pub fn device_store(base: &Url) -> Box<dyn TokenStore> {
 }
 
 /// The Credential Manager target of this computer's device id on a server (`com.onelifestack.desktop/device-id/<origin>`):
-/// not a secret, kept beside the token only kept: a device no longer on the list erases nothing here (bridge.rs).
+/// not a secret, kept beside the token; no decision rests on it: a device no longer on the list erases nothing here
+/// (bridge.rs).
 pub fn device_id_target(base: &Url) -> String {
     format!("{}device-id/{}", prefix(), base.origin().ascii_serialization())
 }
