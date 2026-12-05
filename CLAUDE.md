@@ -54,19 +54,17 @@ Worked with the `desktop-pipeline` skill, but in the OneLifeStack look: this app
   manifest in `build.rs`); no `core:default`, no plugin permissions.
 - `src-tauri/src/tray.rs`: today's total, Pause tracking for 1 hour / Resume (or Turn on tracking…), Apps to ignore…,
   Open, Quit. Closing the window hides it to the tray; tracking, sync, presence and reminders go on until Quit.
-- `tauri-plugin-autostart` is registered with `--minimized` (start hidden in the tray) and never enabled; the window
-  has no permission for it (onboarding, phase 2).
-- One running copy (`tauri-plugin-single-instance`). The window is declared with `"create": false` and built in
-  `setup()` so the bridge script is attached.
+- `tauri-plugin-autostart`: registered with `--minimized`, never enabled, no permission (onboarding, phase 2). One
+  running copy (single-instance). The window is `"create": false`, built in `setup()` so the bridge script is attached.
 
 ## Checks
 - `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings` (needs `dist/`: fetch-spa first).
 - Window check on Windows: `npm run wincheck` (`lab/wincheck.mjs`) against a built exe, with one restart; `--lab <debug
   exe>` adds the token's restart check and the phase 4 journey against local fake servers
   (`cargo build -p onelifestack-desktop --features custom-protocol`); `npm run installcheck -- ... --signin-exe <debug
-  exe>` checks the sign-in outlives a restart (lab prefix, fake accounts); `npm run test:js` tests `desktop.js`;
-  `lab/accountcheck.mjs` signs up a throwaway account and goes past the recovery words (needs a server open to sign-ups;
-  it refuses a server with no owner yet unless `--may-own`).
+  exe>` checks the sign-in outlives a restart (lab prefix, fake accounts); `npm run test:js` tests `desktop.js`.
+  Since p1c the bridge refuses password sign-in, so `lab/accountcheck.mjs` and wincheck's `--lab` sign-in journeys
+  (`POST /api/auth/token`, the SPA's login/sign-up form) fail until moved to a planted refresh token (STATUS.md).
 - `desk gate --no-build` from desktop-pipeline: the kit, app.json/tokens, commit-email and typecheck/vitest checks don't
   apply (no kit, no own React code, OneLifeStack identity); the rest do (drag and drop, per-user NSIS, one copy, pinned
   actions, read-only token, STATUS/CLAUDE length, no tracked secrets). Its "unsafe-eval" and `core:default` rules do

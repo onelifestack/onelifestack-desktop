@@ -219,10 +219,13 @@ async function evaluateIn(exe, env, expression) {
     await sleep(3000);
     const ws = new WebSocket(page.webSocketDebuggerUrl);
     await new Promise((ok, bad) => { ws.onopen = ok; ws.onerror = bad; });
-    const value = await new Promise((ok) => {
-      ws.addEventListener("message", (m) => { const msg = JSON.parse(m.data); if (msg.id === 1) ok(msg.result?.result?.value); });
-      ws.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { expression, awaitPromise: true, returnByValue: true } }));
-    });
+    const value = await Promise.race([
+      new Promise((ok) => {
+        ws.addEventListener("message", (m) => { const msg = JSON.parse(m.data); if (msg.id === 1) ok(msg.result?.result?.value); });
+        ws.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { expression, awaitPromise: true, returnByValue: true } }));
+      }),
+      sleep(60000).then(() => "no answer in 60 s"),
+    ]);
     ws.close();
     return { value };
   } finally {
@@ -231,7 +234,7 @@ async function evaluateIn(exe, env, expression) {
   }
 }
 
-if (!oldSetup || !newSetup || !existsSync(oldSetup) || !existsSync(newSetup)) {
+if (!oldSetup || !newSetup || !existsSync(oldSetup) || !existsSync(newSetup) || (signinExe && !existsSync(signinExe)) || (labExe && !existsSync(labExe))) {
   console.error("usage: npm run installcheck -- --old <previous>-setup.exe --new <this>-setup.exe [--lab-exe <debug exe at the previous version>] [--signin-exe <debug exe at this version>]");
   process.exit(2);
 }
@@ -330,6 +333,7 @@ try {
   // ---- 3b. signed in through accounts, across a restart (plan p1c; a debug build at the new version, lab prefix) ----
   if (signinExe) {
     const s = await signInServers();
+    // its own try: a failure here is recorded and the uninstall below still runs
     try {
       const target = `${LAB_PREFIX}refresh/${s.accounts}`;
       writeLabCredential(target, "lab-refresh-1");
@@ -347,6 +351,8 @@ try {
         second.value === 200 && s.seen.refreshes.at(-1) === "lab-refresh-2" && s.seen.bearers.includes("Bearer lab-access-2"),
         `${second.error ?? `answer ${second.value}`}; refreshes in order: ${s.seen.refreshes.map((r) => (r ?? "none").replace(/^lab-refresh-/, "#")).join(", ")}`,
       );
+    } catch (e) {
+      record("lab build: signed in through accounts across a restart", false, String(e.message).slice(0, 200));
     } finally {
       s.close();
     }

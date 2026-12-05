@@ -16,8 +16,11 @@
   POST body; absolute-URL sync calls get no account token (sync on the accounts sign-in waits for 2c).
 - **Not run:** `installcheck --signin-exe` (new: a planted refresh token under the lab prefix and fake accounts; the
   app must be signed in at start and again after a restart with the rotated token): needs installers and a debug exe.
-  **Not checked:** the real accounts server's `/oauth2/authorize` for `ols-desktop` with a loopback redirect; a browser
-  sign-in by hand; `desk gate`. Tests were written with the code, not before it.
+  **Not checked:** the real accounts server's `/oauth2/authorize` for `ols-desktop` with a loopback redirect (the GET
+  needed approval); a browser sign-in by hand; `desk gate`. Tests were written with the code (the review fix: test first).
+- **Broken by the password refusal, not moved yet:** wincheck `--lab` (its token restart check signs in with `POST
+  /api/auth/token`; the phase 4 journey uses the SPA's sign-up/login form) and `lab/accountcheck.mjs` (sign-up through
+  the form; with a release exe it signed in under your homelab target). Wincheck's CSRF probe now posts forgot-password.
 ## Issue #19 (0.1.2): the lab wrote the owner's tracking answer
 - Debug builds take `OLS_CRED_PREFIX`; lab scripts use `com.onelifestack.desktop.lab/` and delete it after, and delete
   (and FAIL on) any `com.onelifestack.desktop/settings/*` a run created. **Your call:** that deletes under your prefix.
@@ -60,11 +63,8 @@
   Erase, a new vault, the new account's registration clearing the old leftovers): Rust tests only. On PR #14's code
   the window journey erased nothing either (the SPA's screen comes before any device list): the bridge tests are the
   proof of the "same account only" rule.
-- **Real toast press: not proven. Missing: Windows notifications for OneLifeStack are off for this Windows user
-  (`DisabledForUser`), so no toast is shown to press; installcheck's UI Automation press on the installed build (the
-  real WinRT `Activated` handler) skipped itself.** The lab's `OLS_TOAST_ANSWER` calls `toast::activated()` directly and
-  the `include_str!` checks read source text: neither is a press. Turning notifications on for the app and running
-  installcheck again would prove it.
+- **Real toast press: not proven:** Windows notifications for OneLifeStack are off for this user (`DisabledForUser`),
+  so installcheck's UI Automation press skipped itself. `OLS_TOAST_ANSWER` and the `include_str!` checks are no press.
 ## Not done (and why)
 - Snapshot proof (no account there; never sign up on it). Draft-release job (PR #14, issue #15) not run. `desk gate --no-build`:
   needs approval in worker sessions; not run. CI on the PR: not seen from here.
