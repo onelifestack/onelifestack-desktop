@@ -28,6 +28,8 @@ pub const DEFAULT_ACCOUNTS_BASE: &str = "https://homelab.tail38d2ad.ts.net:8447"
 pub const WAIT: Duration = Duration::from_secs(5 * 60);
 /// How long one connection to the listener may take to say what it wants (browsers open sockets that say nothing).
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// At most this many connections are served at once (review M-7); more wait in the listener's backlog, unaccepted.
+const MAX_CONNECTIONS: usize = 8;
 const AUTHORIZE: &str = "/oauth2/authorize";
 const TOKEN: &str = "/oauth2/token";
 const CALLBACK: &str = "/callback";
@@ -205,11 +207,44 @@ fn answer(s: &mut TcpStream, status: &str, page: &str) {
     let _ = s.write_all(head.as_bytes()).and_then(|_| s.write_all(page.as_bytes()));
 }
 
-/// One connection: read its request line (at most [`READ_TIMEOUT`], 8 KiB), judge it, answer. Ours goes to `found`.
-fn serve(mut s: TcpStream, state: &str, found: &mpsc::Sender<Callback>) {
+/// The connections being served: how many at once, at most `max`, each for at most `timeout`.
+struct Conns {
+    max: usize,
+    timeout: Duration,
+    active: std::sync::atomic::AtomicUsize,
+    /// the most served at once (tests)
+    peak: std::sync::atomic::AtomicUsize,
+}
+
+impl Conns {
+    fn new(max: usize, timeout: Duration) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self { max, timeout, active: 0.into(), peak: 0.into() })
+    }
+    fn full(&self) -> bool {
+        self.active.load(Ordering::SeqCst) >= self.max
+    }
+}
+
+/// Frees a connection's place when its thread ends, however it ends.
+struct Place(std::sync::Arc<Conns>);
+impl Place {
+    fn take(c: &std::sync::Arc<Conns>) -> Self {
+        let n = c.active.fetch_add(1, Ordering::SeqCst) + 1;
+        c.peak.fetch_max(n, Ordering::SeqCst);
+        Self(c.clone())
+    }
+}
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// One connection: read its request line (at most `timeout`, 8 KiB), judge it, answer. Ours goes to `found`.
+fn serve(mut s: TcpStream, state: &str, found: &mpsc::Sender<Callback>, timeout: Duration) {
     let _ = s.set_nonblocking(false);
-    let _ = s.set_read_timeout(Some(READ_TIMEOUT));
-    let _ = s.set_write_timeout(Some(READ_TIMEOUT));
+    let _ = s.set_read_timeout(Some(timeout));
+    let _ = s.set_write_timeout(Some(timeout));
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
     while !buf.windows(2).any(|w| w == b"\r\n") && buf.len() < 8192 {
@@ -233,9 +268,10 @@ fn serve(mut s: TcpStream, state: &str, found: &mpsc::Sender<Callback>) {
 }
 
 /// Waits on `listener` for this sign-in's callback: each connection on its own thread, so a silent socket can't hold up
-/// the real one. Returns at the first answer with the right state, at `wait`, or when `cancelled()`; the listener is
-/// dropped (the port closes) as this returns.
-fn wait_for_callback(listener: TcpListener, state: String, wait: Duration, cancelled: &dyn Fn() -> bool) -> Result<String, SignInError> {
+/// the real one, at most `conns.max` at once (the rest wait unaccepted until a place frees, at most `conns.timeout`).
+/// Returns at the first answer with the right state, at `wait`, or when `cancelled()`; the listener is dropped (the port
+/// closes) as this returns.
+fn wait_for_callback(listener: TcpListener, state: String, wait: Duration, cancelled: &dyn Fn() -> bool, conns: std::sync::Arc<Conns>) -> Result<String, SignInError> {
     listener.set_nonblocking(true).map_err(|e| SignInError::Refused(e.to_string()))?;
     let (tx, rx) = mpsc::channel::<Callback>();
     let until = Instant::now() + wait;
@@ -254,10 +290,18 @@ fn wait_for_callback(listener: TcpListener, state: String, wait: Duration, cance
         if Instant::now() >= until {
             return Err(SignInError::TimedOut);
         }
+        if conns.full() {
+            std::thread::sleep(Duration::from_millis(25));
+            continue;
+        }
         match listener.accept() {
             Ok((s, _)) => {
-                let (tx, state) = (tx.clone(), state.clone());
-                std::thread::spawn(move || serve(s, &state, &tx));
+                let (tx, state, place) = (tx.clone(), state.clone(), Place::take(&conns));
+                let timeout = conns.timeout;
+                std::thread::spawn(move || {
+                    let _place = place;
+                    serve(s, &state, &tx, timeout)
+                });
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(25)),
             Err(_) => std::thread::sleep(Duration::from_millis(25)),
@@ -334,7 +378,7 @@ pub async fn token_request(client: &reqwest::Client, accounts: &Url, form: &[(&s
 pub async fn sign_in_with(
     client: &reqwest::Client,
     accounts: &Url,
-    open: impl Fn(&Url),
+    open: impl Fn(&Url) -> Result<(), String>,
     wait: Duration,
     cancelled: impl Fn() -> bool + Send + 'static,
 ) -> Result<Tokens, SignInError> {
@@ -343,8 +387,10 @@ pub async fn sign_in_with(
     let redirect = format!("http://127.0.0.1:{port}{CALLBACK}");
     let state = random(24);
     let pkce = Pkce::new();
-    open(&authorize_url(accounts, &redirect, &state, &pkce.challenge, &device_name()));
-    let code = tauri::async_runtime::spawn_blocking(move || wait_for_callback(listener, state, wait, &cancelled))
+    // no browser, no sign-in: it fails now (the port closes), not after WAIT (review M-2)
+    open(&authorize_url(accounts, &redirect, &state, &pkce.challenge, &device_name())).map_err(|e| SignInError::Refused(format!("the browser didn't open: {e}")))?;
+    let conns = Conns::new(MAX_CONNECTIONS, READ_TIMEOUT);
+    let code = tauri::async_runtime::spawn_blocking(move || wait_for_callback(listener, state, wait, &cancelled, conns))
         .await
         .map_err(|e| SignInError::Refused(e.to_string()))??;
     let form = [
@@ -362,7 +408,7 @@ pub async fn sign_in_with(
 }
 
 /// Signs in at `accounts`, waiting at most [`WAIT`] for the browser; `open` shows the authorize page.
-pub async fn sign_in(accounts: &Url, open: impl Fn(&Url)) -> Result<Tokens, SignInError> {
+pub async fn sign_in(accounts: &Url, open: impl Fn(&Url) -> Result<(), String>) -> Result<Tokens, SignInError> {
     let mine = begin();
     sign_in_with(&accounts_client(), accounts, open, WAIT, move || !current(mine)).await
 }
@@ -392,11 +438,7 @@ pub async fn account_sign_in(app: tauri::AppHandle, bridge: tauri::State<'_, cra
     use tauri_plugin_opener::OpenerExt;
     let account = bridge.signin().cloned().ok_or_else(|| "refused".to_string())?;
     let opener = app.clone();
-    let tokens = sign_in(account.accounts(), move |u| {
-        if let Err(e) = opener.opener().open_url(u.as_str(), None::<&str>) {
-            eprintln!("sign-in: the browser didn't open: {e}");
-        }
-    })
+    let tokens = sign_in(account.accounts(), move |u| opener.opener().open_url(u.as_str(), None::<&str>).map_err(|e| e.to_string()))
     .await
     .map_err(|e| {
         eprintln!("sign-in: didn't finish ({e:?})");
@@ -487,10 +529,13 @@ pub(crate) mod tests {
 
     /// What `open` saw: the authorize URL.
     type Opened = Arc<Mutex<Option<Url>>>;
-    fn opener() -> (Opened, impl Fn(&Url)) {
+    fn opener() -> (Opened, impl Fn(&Url) -> Result<(), String>) {
         let seen: Opened = Arc::new(Mutex::new(None));
         let s = seen.clone();
-        (seen, move |u: &Url| *s.lock().unwrap() = Some(u.clone()))
+        (seen, move |u: &Url| {
+            *s.lock().unwrap() = Some(u.clone());
+            Ok(())
+        })
     }
     fn wait_opened(o: &Opened) -> Url {
         let end = Instant::now() + Duration::from_secs(5);
@@ -677,6 +722,47 @@ pub(crate) mod tests {
         let a = begin();
         let b = begin();
         assert!(!current(a) && current(b));
+    }
+
+    #[test]
+    fn a_browser_that_does_not_open_fails_the_sign_in_at_once() {
+        // review M-2: refused now, not after five minutes, and the port is closed
+        let acc = fake_accounts(vec![], Duration::ZERO);
+        let port = Arc::new(Mutex::new(None));
+        let p = port.clone();
+        let started = Instant::now();
+        let r = run(sign_in_with(
+            &accounts_client(),
+            &acc.base,
+            move |u: &Url| {
+                *p.lock().unwrap() = Url::parse(&query(u, "redirect_uri")).unwrap().port();
+                Err("no default browser".into())
+            },
+            Duration::from_secs(30),
+            || false,
+        ));
+        assert!(matches!(&r, Err(SignInError::Refused(_))), "{r:?}");
+        assert_eq!(r.unwrap_err().code(), "refused");
+        assert!(started.elapsed() < Duration::from_secs(5), "it waited for the browser");
+        assert!(TcpStream::connect(("127.0.0.1", port.lock().unwrap().unwrap())).is_err(), "the port stayed open");
+        assert!(acc.forms.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_listener_serves_a_few_connections_at_once_and_still_takes_the_real_one() {
+        // review M-7: a flood of silent sockets starts at most `max` threads; the callback is taken once a place frees
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let conns = Conns::new(2, Duration::from_millis(300));
+        let c = conns.clone();
+        let done = std::thread::spawn(move || wait_for_callback(listener, "st".into(), Duration::from_secs(20), &|| false, c));
+        let silent: Vec<TcpStream> = (0..12).map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap()).collect();
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(conns.peak.load(Ordering::SeqCst) <= 2, "{} served at once", conns.peak.load(Ordering::SeqCst));
+        assert!(browser_get(port, "/callback?code=real&state=st").contains("200"));
+        assert_eq!(done.join().unwrap(), Ok("real".to_string()));
+        assert!(conns.peak.load(Ordering::SeqCst) <= 2, "{} served at once", conns.peak.load(Ordering::SeqCst));
+        drop(silent);
     }
 
     #[test]

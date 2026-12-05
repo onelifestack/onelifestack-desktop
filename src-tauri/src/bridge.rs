@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use crate::account::Account;
+use crate::account::{Account, Bearer};
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
@@ -162,6 +162,12 @@ fn page_bearer(h: &[(String, String)]) -> Option<String> {
         let v = v.trim();
         v.get(..7).filter(|p| p.eq_ignore_ascii_case("bearer ")).map(|_| v[7..].trim().to_string())
     })
+}
+
+/// A value shaped like a stand-in this side hands the page (`held-by-the-app…`, or a JWT's header and claims with
+/// `held-by-the-app` for its signature), as opposed to a made-up bearer.
+pub fn is_stand_in(v: &str) -> bool {
+    v.starts_with(HELD) || v.rsplit_once('.').is_some_and(|(head, sig)| sig == HELD && head.split('.').count() == 2)
 }
 
 /// Which slot a page bearer asks for: exactly the stand-in of the token a slot holds now (the device's also answers to
@@ -565,7 +571,7 @@ impl Bridge {
     /// The account signed in through accounts, as `GET /api/auth/me` answers it with its access token: its email.
     pub async fn account_email(&self) -> Option<String> {
         let a = self.signin.get()?;
-        let token = a.bearer().await?;
+        let token = a.bearer().await.token()?;
         let url = target_url(&self.base, "/api/auth/me").ok()?;
         let res = self.bare.get(url).header("authorization", format!("Bearer {token}")).header("accept", "application/json").send().await.ok()?;
         if !res.status().is_success() {
@@ -582,7 +588,7 @@ impl Bridge {
     pub async fn sign_out_account(&self) {
         let Some(a) = self.signin.get() else { return };
         self.endings.fetch_add(1, Ordering::SeqCst);
-        if let (Some(token), Ok(url)) = (a.bearer().await, target_url(&self.base, SIGN_OUT_PATH)) {
+        if let (Some(token), Ok(url)) = (a.bearer().await.token(), target_url(&self.base, SIGN_OUT_PATH)) {
             let _ = self.bare.delete(url).header("authorization", format!("Bearer {token}")).timeout(LATE_END_TIMEOUT).send().await;
         }
         a.forget();
@@ -910,6 +916,17 @@ impl Bridge {
         self.end_session_later(token);
     }
 
+    /// The account's cookie session in the jar ends on the server (`POST /api/auth/logout` with the jar's cookies and
+    /// its XSRF header), best effort, at most [`LATE_END_TIMEOUT`].
+    async fn end_cookie_session(&self) {
+        let Ok(url) = target_url(&self.base, LOGOUT_PATH) else { return };
+        let mut rb = self.client.post(url.clone()).header("accept", "application/json").timeout(LATE_END_TIMEOUT);
+        if let Some(t) = self.jar.cookies(&url).and_then(|h| h.to_str().ok().and_then(xsrf_token)) {
+            rb = rb.header("x-xsrf-token", t);
+        }
+        let _ = rb.send().await;
+    }
+
     /// Like [`Bridge::end_late_session`], but nobody waits for it: it runs on its own, for at most [`ACCOUNT_END_TIMEOUT`].
     fn end_session_later(&self, token: String) {
         let Ok(url) = target_url(&self.base, SIGN_OUT_PATH) else { return };
@@ -974,15 +991,34 @@ impl Bridge {
                 }
             }
         }
-        // an account call (same origin, no bearer of the page's) while no cookie session is here: the sign-in through
-        // accounts is its session (plan p1c), else this computer's token (a QR-paired desktop). Never on the public
-        // sign-in and new-device pairing calls, and never with credentials "omit".
-        let account_call = page_sent.is_none() && !omit && req.url.starts_with('/') && !self.has_session_cookie(&url) && !public_call(&method, &path);
-        let signin = self.signin.get().filter(|a| account_call && a.signed_in()).cloned();
+        // signed in through accounts, the page's stand-in that stands for nothing held now (the device token it stood
+        // for went with a sign-out or a 401) is no bearer of the page's: the call takes the account's token (review
+        // I-3). Never for a call that ends a session or carries or spends a token: a stale stand-in never signs the
+        // account out, and never trades or refreshes with the account's token.
+        let signed_in = self.signin.get().filter(|a| a.signed_in()).cloned();
+        let dead_stand_in = slot.is_none()
+            && signed_in.is_some()
+            && !omit
+            && page_sent.as_deref().is_some_and(is_stand_in)
+            && !ends_session(&method, &path)
+            && !carries_token(&method, &path)
+            && !spends_token(&method, &path);
+        let page_sent = if dead_stand_in { None } else { page_sent };
+        // an account call: same origin (or a dead stand-in's sync call), no bearer of the page's, never on the public
+        // sign-in and new-device pairing calls, never with credentials "omit". Signed in through accounts, its token
+        // goes whatever cookie session the jar holds (review I-2); else, with no cookie session here, this computer's
+        // token (a QR-paired desktop).
+        let from_here = page_sent.is_none() && !omit && (req.url.starts_with('/') || dead_stand_in) && !public_call(&method, &path);
+        let account_call = from_here && !self.has_session_cookie(&url);
+        let signin = signed_in.filter(|_| from_here);
         if signin.is_some() {
             // the page's Sign out (`POST /api/auth/logout`) or "stop syncing" (`DELETE /api/auth/session`): the server's
-            // session ends with the access token first, then the tokens here go, whatever it answered (p1a M-1)
+            // session ends with the access token first, then the tokens here go, whatever it answered (p1a M-1). A
+            // cookie session in the jar is logged out on the server too, before the cookies go.
             if ends_session(&method, &path) {
+                if self.has_session_cookie(&url) {
+                    self.end_cookie_session().await;
+                }
                 self.sign_out_account().await;
                 // a QR pairing's token, if this computer still holds one, goes with it (its session is ended later)
                 if let Some(t) = self.device.get() {
@@ -995,13 +1031,19 @@ impl Bridge {
             slot = self.device.get().map(|_| Slot::Device);
         }
         // the account's access token for this call (refreshed first when it has under a minute left)
-        let account_sent = match &signin {
+        let account_bearer = match &signin {
             Some(a) => a.bearer().await,
-            None => None,
+            None => Bearer::Ended,
         };
+        // signed in, but no token now (accounts unreachable, a 5xx or 429): the call doesn't go out bare, whose 401 the
+        // page would read as signed out; it fails as offline, so the page's offline path runs (review I-1)
+        if signin.is_some() && account_bearer == Bearer::Unavailable {
+            return Err("network".into());
+        }
         // that refresh refused (invalid_grant): accounts ended the sign-in, handled below as a 401's refresh would be.
-        // No token goes, and nothing about a network failure (the sign-in is kept then).
-        let mut account_ended = signin.as_ref().is_some_and(|a| account_sent.is_none() && !a.signed_in());
+        // No token goes.
+        let mut account_ended = signin.is_some() && account_bearer == Bearer::Ended;
+        let account_sent = account_bearer.token();
         let sent = slot.and_then(|s| self.store(s).get());
         if let Some(t) = &sent {
             headers.push(("authorization".into(), format!("Bearer {t}")));
@@ -1051,8 +1093,10 @@ impl Bridge {
         if let (Some(a), Some(stale)) = (&signin, account_sent.clone()) {
             if matches!(&res, Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED) {
                 match a.after_refusal(&stale).await {
-                    Some(fresh) => res = send_once(Some(&fresh)).await,
-                    None => account_ended = !a.signed_in(),
+                    Bearer::Token(fresh) => res = send_once(Some(&fresh)).await,
+                    // no new token now (no network, a cool-down): the 401 is not the page's to see (review I-1)
+                    Bearer::Unavailable => return Err("network".into()),
+                    Bearer::Ended => account_ended = true,
                 }
             }
         }
@@ -1079,6 +1123,8 @@ impl Bridge {
             if let Some(t) = t {
                 self.end_session_later(t);
             }
+            // the sign-in through accounts goes with it (review I-2): its refresh token never outlives a Sign out
+            self.sign_out_account().await;
         }
         // accounts ended the sign-in (signed out everywhere, a password change, the session ended in Signed-in devices):
         // the account's tokens are gone already (account.rs); the cookies go too, and the page locks and asks to sign in,
@@ -2924,9 +2970,94 @@ mod tests {
         b.on_session_ended(Box::new(move || {
             e.fetch_add(1, Ordering::SeqCst);
         }));
-        assert_eq!(run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap().status, 401);
+        // the API refused the token, and accounts can't be reached for a new one: the page gets no 401 (it would sign
+        // out), it gets what an unreachable server gives (review I-1)
+        assert_eq!(run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap_err(), "network");
         assert!(a.signed_in(), "a refresh that couldn't reach accounts signed out");
         assert_eq!(ended.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn accounts_down_and_the_api_up_sends_nothing_bare() {
+        // review I-1: a lapsed access token (a restart, 15 idle minutes) and accounts unreachable, 5xx or 429: the call
+        // never goes out without a token; the page sees "network" and keeps its signed-in account (offline path)
+        let accounts_503 = fake_accounts(vec![(503, String::new())], Duration::ZERO);
+        let accounts_429 = fake_accounts(vec![(429, String::new())], Duration::ZERO);
+        for (why, accounts) in [("unreachable", unreachable()), ("503", accounts_503.base.clone()), ("429", accounts_429.base.clone())] {
+            let f = fake(vec![(401, b"{}".to_vec())]);
+            let (b, a) = signed_in_through(f.base.clone(), &accounts, "access-ii99", "refresh-ii99", 0);
+            let ended = Arc::new(AtomicU64::new(0));
+            let e = ended.clone();
+            b.on_session_ended(Box::new(move || {
+                e.fetch_add(1, Ordering::SeqCst);
+            }));
+            assert_eq!(run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap_err(), "network", "{why}");
+            run(b.send(req("GET", &format!("{}api/relay/batches", f.base), &[("Authorization", "Bearer held-by-the-app")], None))).unwrap_err();
+            assert!(f.seen.lock().unwrap().is_empty(), "{why}: a call went out with no token");
+            assert!(a.signed_in(), "{why}");
+            assert_eq!(ended.load(Ordering::SeqCst), 0, "{why}: the page was asked to sign in");
+        }
+    }
+
+    #[test]
+    fn a_logout_with_a_cookie_session_signs_the_account_out() {
+        // review I-2: the jar holds an ols_session (the SPA's token→session trade) while signed in through accounts: the
+        // account's token still goes on account calls, and Sign out ends the cookie session, the account's session and
+        // the refresh token, and sync's token
+        let (f, _open) = gated_fake(vec![("GET /api/auth/me", 200, br#"{"id":"u1","email":"a@b.c"}"#.to_vec()), ("POST /api/auth/logout", 204, vec![]), ("DELETE /api/auth/session", 204, vec![])], "none");
+        let acc = fake_accounts(vec![], Duration::ZERO);
+        let disk = Shared::default();
+        disk.set(Some("device-secret-9i9i".into()));
+        let b = Bridge::with_store(f.base.clone(), Box::new(disk.clone()));
+        let a = Arc::new(Account::new(acc.base.clone(), Box::new(MemoryTokenStore::default())));
+        assert!(a.signed_in_with(Tokens { access: "access-jj00".into(), refresh: "refresh-jj00".into(), expires_at: later() }));
+        b.set_signin(a.clone());
+        b.jar.add_cookie_str("ols_session=browser; Path=/", &f.base);
+        b.jar.add_cookie_str("XSRF-TOKEN=x1; Path=/", &f.base);
+        run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap();
+        assert_eq!(run(b.send(req("POST", "/api/auth/logout", &[("Accept", "application/json")], None))).unwrap().status, 204);
+        assert!(!a.signed_in(), "the refresh token outlived Sign out");
+        assert_eq!(disk.get(), None, "sync's token outlived Sign out");
+        assert!(!b.has_session_cookie(&f.base));
+        let end = std::time::Instant::now() + Duration::from_secs(3);
+        while f.seen.lock().unwrap().len() < 4 && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let seen = f.seen.lock().unwrap();
+        assert_eq!(header_of(&seen[0], "authorization").as_deref(), Some("Bearer access-jj00"), "the account's token, cookie or not");
+        let logout = seen.iter().find(|r| request_line(r).starts_with("POST /api/auth/logout ")).expect("the cookie session was never logged out");
+        assert!(header_of(logout, "cookie").is_some_and(|c| c.contains("ols_session=browser")));
+        assert_eq!(header_of(logout, "x-xsrf-token").as_deref(), Some("x1"));
+        let ends: Vec<Option<String>> = seen.iter().filter(|r| request_line(r).starts_with("DELETE /api/auth/session ")).map(|r| header_of(r, "authorization")).collect();
+        assert!(ends.contains(&Some("Bearer access-jj00".into())), "the account's session wasn't ended: {ends:?}");
+        assert!(ends.contains(&Some("Bearer device-secret-9i9i".into())), "sync's session wasn't ended: {ends:?}");
+    }
+
+    #[test]
+    fn a_dead_stand_in_takes_the_accounts_token() {
+        // review I-3: the device token is gone (a sign-out, a 401), the page still holds its stand-in: its sync calls
+        // carry the account's token, not nothing. A made-up bearer, a call that ends a session, and a refresh still
+        // get none.
+        let f = fake(vec![(200, b"[]".to_vec()), (200, b"{}".to_vec()), (200, b"{}".to_vec()), (204, vec![]), (200, b"{}".to_vec())]);
+        let acc = fake_accounts(vec![], Duration::ZERO);
+        let (b, a) = signed_in_through(f.base.clone(), &acc.base, "access-kk11", "refresh-kk11", later());
+        let origin = f.base.origin().ascii_serialization();
+        const JWT_STAND_IN: &str = "eyJhbGciOiJIUzI1NiJ9.eyJzaWQiOiJkZXYifQ.held-by-the-app";
+        let jwt_bearer = format!("Bearer {JWT_STAND_IN}");
+        run(b.send(req("GET", &format!("{origin}/api/devices"), &[("Authorization", "Bearer held-by-the-app")], None))).unwrap();
+        run(b.send(req("POST", &format!("{origin}/api/relay/batches"), &[("Authorization", jwt_bearer.as_str())], Some(b"{}")))).unwrap();
+        run(b.send(req("GET", &format!("{origin}/api/relay/batches"), &[("Authorization", "Bearer made-up")], None))).unwrap();
+        run(b.send(req("DELETE", &format!("{origin}/api/auth/session"), &[("Authorization", "Bearer held-by-the-app")], None))).unwrap();
+        run(b.send(req("POST", &format!("{origin}/api/auth/token/refresh"), &[("Authorization", "Bearer held-by-the-app")], Some(b"{}")))).unwrap();
+        let seen = f.seen.lock().unwrap();
+        assert_eq!(header_of(&seen[0], "authorization").as_deref(), Some("Bearer access-kk11"));
+        assert_eq!(header_of(&seen[1], "authorization").as_deref(), Some("Bearer access-kk11"));
+        assert_eq!(header_of(&seen[2], "authorization"), None, "a made-up bearer got the account's token");
+        assert_eq!(header_of(&seen[3], "authorization"), None, "a stale stand-in ended a session with the account's token");
+        assert_eq!(header_of(&seen[4], "authorization"), None, "a stale stand-in refreshed with the account's token");
+        assert!(a.signed_in(), "a stale stand-in signed the account out");
+        assert!(is_stand_in("held-by-the-app-for-pairing-3") && is_stand_in(JWT_STAND_IN));
+        assert!(!is_stand_in("made-up") && !is_stand_in("a.b.c") && !is_stand_in("x.held-by-the-app"));
     }
 
     #[test]
@@ -2974,10 +3105,11 @@ mod tests {
             let body = String::from_utf8(B64.decode(&r.body).unwrap()).unwrap();
             assert!(!body.contains(SIG) && !body.contains("planted-refresh-9999"), "{body}");
         }
-        // the page's own bearer never stands for the account
+        // a made-up bearer of the page's never stands for the account (a dead stand-in does since review I-3:
+        // `a_dead_stand_in_takes_the_accounts_token`)
         let f = fake(vec![(200, b"{}".to_vec())]);
         let (b, _) = signed_in_through(f.base.clone(), &acc.base, &access, "planted-refresh-9999", later());
-        run(b.send(req("GET", "/api/x", &[("Authorization", "Bearer held-by-the-app")], None))).unwrap();
+        run(b.send(req("GET", "/api/x", &[("Authorization", "Bearer made-up-by-the-page")], None))).unwrap();
         assert_eq!(header_of(&f.seen.lock().unwrap()[0], "authorization"), None);
     }
 }

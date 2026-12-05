@@ -11,7 +11,7 @@
 //!   computer is back online, Review Focus 3).
 //! - **Sign out on the server first** (`DELETE /api/auth/session` with the access token, the bridge's part), then the
 //!   tokens go here ([`Account::forget`]); offline, they go all the same.
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use url::Url;
@@ -21,6 +21,32 @@ use crate::tokens::TokenStore;
 
 /// An access token with less than this left is refreshed before it is used.
 pub const REFRESH_BEFORE: i64 = 60;
+/// After the API refused an access token and a refresh was made for it, no other refresh for a refusal for this long
+/// (review M-5): an API that keeps refusing good tokens can't run the app into `/oauth2/token`'s 60 per 10 minutes.
+pub const REFUSAL_COOL_DOWN: i64 = 30;
+/// How many tokens of this run are kept for redaction (review M-6), besides the ones held now.
+pub const SEEN_MAX: usize = 8;
+
+/// What an account call may carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Bearer {
+    /// an access token
+    Token(String),
+    /// not signed in, or accounts ended the sign-in now: the page is signed out
+    Ended,
+    /// signed in, but no token now (accounts unreachable, a 5xx or 429, a cool-down): the call must not go out bare,
+    /// or its 401 would read as signed out to the page (review I-1)
+    Unavailable,
+}
+
+impl Bearer {
+    pub fn token(self) -> Option<String> {
+        match self {
+            Self::Token(t) => Some(t),
+            _ => None,
+        }
+    }
+}
 
 /// What a refresh came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +73,8 @@ pub struct Account {
     gate: Arc<tokio::sync::Mutex<()>>,
     /// bumped by every sign-in and sign-out: a refresh that started before one stores nothing
     generation: Arc<AtomicU64>,
+    /// no refresh for a refusal before this (Unix seconds; review M-5)
+    cooled_until: Arc<AtomicI64>,
     /// held around a generation check or bump and the writes that follow it (review nit 5): a sign-out or new sign-in
     /// never lands between a refresh's check and its store
     writing: Arc<Mutex<()>>,
@@ -72,6 +100,7 @@ impl Account {
             access: Arc::new(Mutex::new(None)),
             gate: Arc::new(tokio::sync::Mutex::new(())),
             generation: Arc::new(AtomicU64::new(0)),
+            cooled_until: Arc::new(AtomicI64::new(0)),
             writing: Arc::new(Mutex::new(())),
             seen: Arc::new(Mutex::new(seen)),
             changed: Arc::new(OnceLock::new()),
@@ -93,16 +122,27 @@ impl Account {
         self.refresh.get().is_some()
     }
 
+    /// The last [`SEEN_MAX`] tokens of this run, newest last (one seen again moves to the end).
     fn remember(seen: &Mutex<Vec<String>>, t: &str) {
-        let mut s = seen.lock().unwrap_or_else(|p| p.into_inner());
-        if !t.is_empty() && !s.iter().any(|x| x == t) {
-            s.push(t.to_string());
+        if t.is_empty() {
+            return;
         }
+        let mut s = seen.lock().unwrap_or_else(|p| p.into_inner());
+        s.retain(|x| x != t);
+        s.push(t.to_string());
+        let over = s.len().saturating_sub(SEEN_MAX);
+        s.drain(..over);
     }
 
-    /// Every token held this run (access and refresh), for the bridge's redaction.
+    /// The tokens held now and the last ones of this run (access and refresh), for the bridge's redaction.
     pub fn secrets(&self) -> Vec<String> {
-        self.seen.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        let mut all = self.seen.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        for t in [self.refresh.get(), self.held_access()].into_iter().flatten() {
+            if !all.contains(&t) {
+                all.push(t);
+            }
+        }
+        all
     }
 
     /// A sign-in finished: the refresh token goes to Credential Manager first, then the access token is used. False when
@@ -113,6 +153,7 @@ impl Account {
         {
             let _w = self.writing.lock().unwrap_or_else(|p| p.into_inner());
             self.generation.fetch_add(1, Ordering::SeqCst);
+            self.cooled_until.store(0, Ordering::SeqCst);
             self.refresh.set(Some(t.refresh.clone()));
             if self.refresh.get().as_deref() != Some(t.refresh.as_str()) {
                 *self.access.lock().unwrap_or_else(|p| p.into_inner()) = None;
@@ -155,31 +196,39 @@ impl Account {
         self.access.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|(t, _)| t.clone())
     }
 
-    /// An access token for an API call: the one held when it has more than a minute left, else a refreshed one. None
-    /// when not signed in, or when no refresh is possible now (no network) or accounts ended the sign-in.
-    pub async fn bearer(&self) -> Option<String> {
-        if !self.signed_in() {
-            return None;
-        }
-        if let Some(t) = self.fresh() {
-            return Some(t);
-        }
-        match self.refresh_now(None).await {
-            Refreshed::Access(t) => Some(t),
-            _ => None,
+    /// What a refresh came to, for a caller: ended only when the sign-in is over now.
+    fn as_bearer(&self, r: Refreshed) -> Bearer {
+        match r {
+            Refreshed::Access(t) => Bearer::Token(t),
+            Refreshed::SignedOut => Bearer::Ended,
+            Refreshed::Nothing if self.signed_in() => Bearer::Unavailable,
+            Refreshed::Nothing => Bearer::Ended,
         }
     }
 
-    /// The API refused `stale` (401): a new access token, unless the sign-in is over. When another caller already
-    /// replaced `stale` meanwhile, that one is used without a second refresh.
-    pub async fn after_refusal(&self, stale: &str) -> Option<String> {
+    /// An access token for an API call: the one held when it has more than a minute left, else a refreshed one.
+    /// [`Bearer::Ended`] when not signed in or accounts ended the sign-in; [`Bearer::Unavailable`] when no refresh is
+    /// possible now (no network, a 5xx, a 429).
+    pub async fn bearer(&self) -> Bearer {
         if !self.signed_in() {
-            return None;
+            return Bearer::Ended;
         }
-        match self.refresh_now(Some(stale.to_string())).await {
-            Refreshed::Access(t) => Some(t),
-            _ => None,
+        if let Some(t) = self.fresh() {
+            return Bearer::Token(t);
         }
+        let r = self.refresh_now(None).await;
+        self.as_bearer(r)
+    }
+
+    /// The API refused `stale` (401): a new access token, unless the sign-in is over. When another caller already
+    /// replaced `stale` meanwhile, that one is used without a second refresh. At most one refresh for a refusal per
+    /// [`REFUSAL_COOL_DOWN`]; within it, [`Bearer::Unavailable`].
+    pub async fn after_refusal(&self, stale: &str) -> Bearer {
+        if !self.signed_in() {
+            return Bearer::Ended;
+        }
+        let r = self.refresh_now(Some(stale.to_string())).await;
+        self.as_bearer(r)
     }
 
     /// One refresh at a time. Waits for the gate; then, if a refresh that finished meanwhile already gave a usable token
@@ -191,6 +240,15 @@ impl Account {
             return Refreshed::Access(t);
         }
         let Some(sent) = self.refresh.get() else { return Refreshed::Nothing };
+        if stale.is_some() {
+            // an API that refuses even a fresh token: one refresh per cool-down, so the token endpoint's limit holds
+            let now = (self.now)();
+            if now < self.cooled_until.load(Ordering::SeqCst) {
+                eprintln!("account: the API refused a fresh token again; no refresh for {REFUSAL_COOL_DOWN} s");
+                return Refreshed::Nothing;
+            }
+            self.cooled_until.store(now + REFUSAL_COOL_DOWN, Ordering::SeqCst);
+        }
         let (client, accounts, refresh, access, generation, writing, seen, changed, now) = (
             self.client.clone(),
             self.accounts.clone(),
@@ -210,18 +268,29 @@ impl Account {
                 Ok(t) => {
                     Self::remember(&seen, &t.access);
                     Self::remember(&seen, &t.refresh);
-                    let _w = writing.lock().unwrap_or_else(|p| p.into_inner());
-                    // a sign-out (or a new sign-in) since this started wins: what came back is not kept
-                    if generation.load(Ordering::SeqCst) != started || refresh.get().as_deref() != Some(sent.as_str()) {
-                        return Refreshed::Nothing;
+                    {
+                        let _w = writing.lock().unwrap_or_else(|p| p.into_inner());
+                        // a sign-out (or a new sign-in) since this started wins: what came back is not kept
+                        if generation.load(Ordering::SeqCst) != started || refresh.get().as_deref() != Some(sent.as_str()) {
+                            return Refreshed::Nothing;
+                        }
+                        // the rotated refresh token is stored before the access token is handed out
+                        refresh.set(Some(t.refresh.clone()));
+                        if refresh.get().as_deref() == Some(t.refresh.as_str()) {
+                            *access.lock().unwrap_or_else(|p| p.into_inner()) = Some((t.access.clone(), t.expires_at));
+                            return Refreshed::Access(t.access);
+                        }
+                        // Credential Manager refused it (review M-1): the old refresh token is rotated out, so this
+                        // sign-in can't survive a restart; it ends here now, as a refused first sign-in does
+                        generation.fetch_add(1, Ordering::SeqCst);
+                        *access.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                        refresh.set(None);
                     }
-                    // the rotated refresh token is stored before the access token is handed out
-                    refresh.set(Some(t.refresh.clone()));
-                    if refresh.get().as_deref() != Some(t.refresh.as_str()) {
-                        eprintln!("account: Credential Manager didn't take the new refresh token; signed in until Quit");
+                    eprintln!("account: Credential Manager didn't take the new refresh token; signed out here");
+                    if let Some(f) = changed.get() {
+                        f(false);
                     }
-                    *access.lock().unwrap_or_else(|p| p.into_inner()) = Some((t.access.clone(), t.expires_at));
-                    Refreshed::Access(t.access)
+                    Refreshed::SignedOut
                 }
                 Err(TokenError::InvalidGrant) => {
                     let ended = {
@@ -308,7 +377,7 @@ mod tests {
         let acc = fake_accounts(vec![], Duration::ZERO);
         let v = FakeVault::default();
         let a = signed_in(&acc.base, &v, crate::signin::now_secs() + 900);
-        assert_eq!(run(a.bearer()).as_deref(), Some("access-old"));
+        assert_eq!(run(a.bearer()), Bearer::Token("access-old".into()));
         assert!(acc.forms.lock().unwrap().is_empty());
     }
 
@@ -317,7 +386,7 @@ mod tests {
         let acc = fake_accounts(vec![(200, token_json("access-new", "refresh-new"))], Duration::ZERO);
         let v = FakeVault::default();
         let a = signed_in(&acc.base, &v, crate::signin::now_secs() + 30);
-        assert_eq!(run(a.bearer()).as_deref(), Some("access-new"));
+        assert_eq!(run(a.bearer()), Bearer::Token("access-new".into()));
         assert_eq!(v.read(&refresh_target(&acc.base)).unwrap().as_deref(), Some("refresh-new"));
         let form = acc.forms.lock().unwrap()[0].clone();
         assert!(form.contains("grant_type=refresh_token") && form.contains("refresh_token=refresh-old") && form.contains("client_id=ols-desktop"), "{form}");
@@ -336,15 +405,17 @@ mod tests {
         });
         let v = FakeVault::default();
         let a = signed_in(&base, &v, crate::signin::now_secs() - 1);
-        assert_eq!(run(a.bearer()), None);
+        assert_eq!(run(a.bearer()), Bearer::Unavailable, "offline is not signed out");
         assert!(a.signed_in(), "offline is not signed out");
         assert_eq!(v.read(&refresh_target(&base)).unwrap().as_deref(), Some("refresh-old"));
-        // a 5xx with no error code is the same
-        let acc = fake_accounts(vec![(503, String::new())], Duration::ZERO);
-        let v = FakeVault::default();
-        let a = signed_in(&acc.base, &v, 0);
-        assert_eq!(run(a.after_refusal("access-old")), None);
-        assert!(a.signed_in());
+        // a 5xx with no error code is the same, and so is a 429 (review I-1)
+        for status in [503, 429] {
+            let acc = fake_accounts(vec![(status, String::new())], Duration::ZERO);
+            let v = FakeVault::default();
+            let a = signed_in(&acc.base, &v, 0);
+            assert_eq!(run(a.bearer()), Bearer::Unavailable, "{status}");
+            assert!(a.signed_in(), "{status}");
+        }
     }
 
     #[test]
@@ -356,7 +427,7 @@ mod tests {
         let t = told.clone();
         a.on_change(Box::new(move |on| t.lock().unwrap().push(on)));
         // the API said 401 (signed out everywhere): the refresh is refused for good
-        assert_eq!(run(a.after_refusal("access-old")), None);
+        assert_eq!(run(a.after_refusal("access-old")), Bearer::Ended);
         assert!(!a.signed_in());
         assert!(v.0.lock().unwrap().is_empty(), "the refresh token stayed in Credential Manager");
         assert_eq!(a.held_access(), None);
@@ -365,7 +436,7 @@ mod tests {
         let acc = fake_accounts(vec![(400, r#"{"error":"invalid_client"}"#.into())], Duration::ZERO);
         let v = FakeVault::default();
         let a = signed_in(&acc.base, &v, 0);
-        assert_eq!(run(a.bearer()), None);
+        assert_eq!(run(a.bearer()), Bearer::Unavailable);
         assert!(a.signed_in());
     }
 
@@ -377,7 +448,7 @@ mod tests {
         let mut handles = Vec::new();
         for _ in 0..6 {
             let a = a.clone();
-            handles.push(std::thread::spawn(move || run(a.bearer())));
+            handles.push(std::thread::spawn(move || run(a.bearer()).token()));
         }
         for h in handles {
             assert_eq!(h.join().unwrap().as_deref(), Some("access-new"));
@@ -388,8 +459,8 @@ mod tests {
         let v = FakeVault::default();
         let a = Arc::new(signed_in(&acc.base, &v, crate::signin::now_secs() + 900));
         let (a1, a2) = (a.clone(), a.clone());
-        let h1 = std::thread::spawn(move || run(a1.after_refusal("access-old")));
-        let h2 = std::thread::spawn(move || run(a2.after_refusal("access-old")));
+        let h1 = std::thread::spawn(move || run(a1.after_refusal("access-old")).token());
+        let h2 = std::thread::spawn(move || run(a2.after_refusal("access-old")).token());
         assert_eq!(h1.join().unwrap().as_deref(), Some("access-b"));
         assert_eq!(h2.join().unwrap().as_deref(), Some("access-b"));
         assert_eq!(acc.forms.lock().unwrap().len(), 1);
@@ -406,7 +477,7 @@ mod tests {
             let _ = tokio_timeout(Duration::from_millis(50), a1.bearer()).await;
         });
         // the next caller waits for that refresh instead of sending the old (rotated-out) token again
-        assert_eq!(run(a.bearer()).as_deref(), Some("access-new"));
+        assert_eq!(run(a.bearer()), Bearer::Token("access-new".into()));
         assert_eq!(acc.forms.lock().unwrap().len(), 1, "the old refresh token was sent twice");
         assert_eq!(v.read(&refresh_target(&acc.base)).unwrap().as_deref(), Some("refresh-new"));
     }
@@ -433,7 +504,7 @@ mod tests {
         let h = std::thread::spawn(move || run(a1.bearer()));
         std::thread::sleep(Duration::from_millis(100));
         a.forget();
-        assert_eq!(h.join().unwrap(), None);
+        assert_eq!(h.join().unwrap(), Bearer::Ended);
         assert!(!a.signed_in());
         assert!(v.0.lock().unwrap().is_empty(), "a late refresh brought the sign-in back");
         assert!(a.secrets().contains(&"access-late".to_string()), "still redacted");
@@ -458,5 +529,88 @@ mod tests {
         assert!(!a.signed_in_with(Tokens { access: "x".into(), refresh: "y".into(), expires_at: i64::MAX }));
         assert!(!a.signed_in());
         assert_eq!(a.held_access(), None);
+    }
+
+    #[test]
+    fn credential_manager_refusing_the_rotated_token_signs_out_and_tells_the_page() {
+        // review M-1: the first write (the sign-in) is taken, the rotation's is refused
+        #[derive(Clone, Default)]
+        struct RefusesSecond(FakeVault, Arc<Mutex<u32>>);
+        impl Vault for RefusesSecond {
+            fn read(&self, t: &str) -> Result<Option<String>, String> {
+                self.0.read(t)
+            }
+            fn write(&self, t: &str, s: &str) -> Result<(), String> {
+                let mut n = self.1.lock().unwrap();
+                *n += 1;
+                if *n > 1 {
+                    return Err("1312".into());
+                }
+                self.0.write(t, s)
+            }
+            fn delete(&self, t: &str) -> Result<(), String> {
+                self.0.delete(t)
+            }
+        }
+        let acc = fake_accounts(vec![(200, token_json("access-new", "refresh-new"))], Duration::ZERO);
+        let v = RefusesSecond::default();
+        let a = Account::new(acc.base.clone(), Box::new(PersistentTokenStore::load(v.clone(), refresh_target(&acc.base))));
+        assert!(a.signed_in_with(Tokens { access: "access-old".into(), refresh: "refresh-old".into(), expires_at: 0 }));
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let t = told.clone();
+        a.on_change(Box::new(move |on| t.lock().unwrap().push(on)));
+        assert_eq!(run(a.bearer()), Bearer::Ended);
+        assert!(!a.signed_in());
+        assert_eq!(a.held_access(), None, "an access token handed out for a sign-in that can't last");
+        assert_eq!(*told.lock().unwrap(), vec![false], "the page is told signed-in = false");
+        assert!(v.0 .0.lock().unwrap().is_empty(), "the rotated-out refresh token stayed");
+        assert!(a.secrets().contains(&"refresh-new".to_string()), "still redacted");
+    }
+
+    static CLOCK: AtomicI64 = AtomicI64::new(1_000_000);
+    fn clock() -> i64 {
+        CLOCK.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn refusals_of_fresh_tokens_refresh_at_most_once_per_cool_down() {
+        // review M-5: an API that keeps refusing good tokens can't run the app into the token endpoint's limit
+        let acc = fake_accounts(vec![(200, token_json("access-new", "refresh-new")), (200, token_json("access-2nd", "refresh-2nd"))], Duration::ZERO);
+        let v = FakeVault::default();
+        let a = Account::with_clock(acc.base.clone(), Box::new(PersistentTokenStore::load(v.clone(), refresh_target(&acc.base))), clock);
+        assert!(a.signed_in_with(Tokens { access: "access-old".into(), refresh: "refresh-old".into(), expires_at: clock() + 900 }));
+        assert_eq!(run(a.after_refusal("access-old")), Bearer::Token("access-new".into()));
+        // the brand-new token refused at once: no second refresh within the cool-down; the sign-in is kept
+        assert_eq!(run(a.after_refusal("access-new")), Bearer::Unavailable);
+        assert_eq!(run(a.after_refusal("access-new")), Bearer::Unavailable);
+        assert_eq!(acc.forms.lock().unwrap().len(), 1);
+        assert!(a.signed_in());
+        // a plain call still gets the held token
+        assert_eq!(run(a.bearer()), Bearer::Token("access-new".into()));
+        CLOCK.fetch_add(REFUSAL_COOL_DOWN, Ordering::SeqCst);
+        assert_eq!(run(a.after_refusal("access-new")), Bearer::Token("access-2nd".into()));
+        assert_eq!(acc.forms.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_tokens_kept_for_redaction_are_capped_but_the_held_ones_stay() {
+        // review M-6: a long run keeps the last few; a refresh token that never rotates stays redacted however many
+        // access tokens came after it
+        let acc = fake_accounts(vec![], Duration::ZERO);
+        let v = FakeVault::default();
+        let a = signed_in(&acc.base, &v, crate::signin::now_secs() + 900);
+        for i in 0..50 {
+            Account::remember(&a.seen, &format!("access-{i}"));
+        }
+        let s = a.secrets();
+        assert!(s.len() <= SEEN_MAX + 2, "{}", s.len());
+        assert!(s.contains(&"access-49".to_string()) && !s.contains(&"access-0".to_string()));
+        assert!(s.contains(&"refresh-old".to_string()) && s.contains(&"access-old".to_string()), "a held token went unredacted");
+        // one seen again moves to the end instead of being dropped as the oldest
+        Account::remember(&a.seen, "access-42");
+        for i in 50..56 {
+            Account::remember(&a.seen, &format!("access-{i}"));
+        }
+        assert!(a.secrets().contains(&"access-42".to_string()));
     }
 }

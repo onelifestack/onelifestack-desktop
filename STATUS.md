@@ -8,12 +8,13 @@
   bridge answers any password sign-in (`POST /api/auth/login`, `/register`, the deprecated `/api/auth/token`) with 404
   `sign_in_in_browser`, so no password leaves through the page. Once signed in, same-origin account calls carry the
   access token; the device token (QR pairing) path is unchanged.
-- Checks 2026-12-05 (worker session, placeholder `dist/`): `cargo test --workspace` 206 + 1 passed; clippy clean;
-  `npm run test:js` 27/28 (presence needs the SPA's source, as before). A real CredWrite under the lab prefix passes.
-- Independent review (diff only): 1 important, fixed (an `invalid_grant` on the refresh *before* a call, e.g. the first
-  call after a restart, didn't lock the page); a refresh/sign-out race closed. **Open:** a cookie session in the jar
-  (SPA's token→session trade) bypasses the account path, so its logout leaves the refresh token; a 401 retry resends a
-  POST body; absolute-URL sync calls get no account token (sync on the accounts sign-in waits for 2c).
+- Checks 2026-12-05 (worker session, placeholder `dist/`, after the PR #23 review fixes): `cargo test --workspace`
+  214 + 1 passed; clippy clean; `npm run test:js` 27/28 (presence needs the SPA's source, as before).
+- PR #23 review fixed: no token now (accounts down, 5xx, 429, cool-down) answers the page "network", never a bare call
+  whose 401 signs it out; signed in, the account's token goes even with an `ols_session` in the jar, and Sign out
+  ends the cookie session too; a dead stand-in takes the account's token (not on session ends or token calls); a refused
+  rotated refresh token signs out; no browser fails at once; 1 refresh/30 s for refusals; ≤ 8 old tokens, ≤ 8 loopback
+  connections. **Open:** a 401 retry resends a POST body.
 - **Not run:** `installcheck --signin-exe` (new: a planted refresh token under the lab prefix and fake accounts; the
   app must be signed in at start and again after a restart with the rotated token): needs installers and a debug exe.
   **Not checked:** the real accounts server's `/oauth2/authorize` for `ols-desktop` with a loopback redirect (the GET
