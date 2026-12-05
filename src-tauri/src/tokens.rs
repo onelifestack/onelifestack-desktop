@@ -331,7 +331,7 @@ pub fn device_store(base: &Url) -> Box<dyn TokenStore> {
 }
 
 /// The Credential Manager target of this computer's device id on a server (`com.onelifestack.desktop/device-id/<origin>`):
-/// not a secret, kept beside the token so a confirmed unlink can be told from an ended session (bridge.rs).
+/// not a secret, kept beside the token only kept: a device no longer on the list erases nothing here (bridge.rs).
 pub fn device_id_target(base: &Url) -> String {
     format!("{}device-id/{}", prefix(), base.origin().ascii_serialization())
 }
@@ -350,7 +350,7 @@ pub fn device_id_store(base: &Url) -> Box<dyn TokenStore> {
 }
 
 /// The Credential Manager target of the account this computer's device was registered with
-/// (`com.onelifestack.desktop/device-account/<origin>`): not a secret; an unlink is judged only on that account's list.
+/// (`com.onelifestack.desktop/device-account/<origin>`): not a secret; only kept, no decision rests on it.
 pub fn paired_account_target(base: &Url) -> String {
     format!("{}device-account/{}", prefix(), base.origin().ascii_serialization())
 }

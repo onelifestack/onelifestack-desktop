@@ -489,7 +489,7 @@ pub struct Bridge {
     /// makes "check the count, then store" one step against a sign-out
     signed_out: Mutex<()>,
     /// called when sync's calls are refused with this computer's sign-in on them (401): the session ended (signed out
-    /// elsewhere, a password change, or an unlink not confirmed yet). Its token and cookies are forgotten here; the app
+    /// elsewhere, a password change, or an unlink). Its token and cookies are forgotten here; the app
     /// locks the vault and asks to sign in, and erases nothing (Ruling 2026-12-01, the SPA's own rule; revoke.rs)
     session_ended: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// this computer's device id on the server, learnt from its registration and the device list (`current`); only
@@ -1028,7 +1028,7 @@ impl Bridge {
         // the session cookie that goes on this call (PR #10 follow-up 6: its 401 speaks for that one only)
         let cookie_sent = if sent.is_none() && account_sent.is_none() && !omit { self.session_cookie(&url) } else { None };
         let ours = (sent.is_some() && slot == Some(Slot::Device)) || cookie_sent.is_some() || account_sent.is_some();
-        // the device calls whose answers say which device is this computer's (learnt, or confirmed unlinked)
+        // the device calls whose answers say which device is this computer's (learnt; a device off the list erases nothing)
         let devices_call = canonical_path(&path) == DEVICES_PATH;
         let rebind = method == reqwest::Method::POST && devices_call && body.as_deref().is_some_and(|b| contains_bytes(b, b"\"rebind\""));
         let client = if omit { &self.bare } else { &self.client };
@@ -1179,7 +1179,7 @@ impl Bridge {
             let still_ours = if sent.is_some() { forgot } else { cookie_sent.is_some() && self.session_cookie(&self.base) == cookie_sent };
             let quiet = self.sign_outs.load(Ordering::SeqCst) == started && self.endings.load(Ordering::SeqCst) == endings_before;
             // Ruling 2026-12-01 (the SPA's own rule): that is not yet an unlink. This computer's sign-in goes (token and
-            // cookies), the app locks the vault and asks to sign in; nothing is erased until the unlink is confirmed
+            // cookies), the app locks the vault and asks to sign in; nothing is erased (a device no longer on the list erases nothing here either; the page registers again)
             if ours && still_ours && quiet && is_sync_call(&path) {
                 self.forget_sign_in();
                 if let Some(f) = self.session_ended.get() {

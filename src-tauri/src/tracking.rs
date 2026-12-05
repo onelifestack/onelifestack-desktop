@@ -150,7 +150,7 @@ impl Tracking {
         true
     }
 
-    /// Revoked (revoke.rs): what waits for the page, the open session, the ignore list, a pause and the answer go;
+    /// Starts over (no unlink or sign-out calls this; tests do): what waits for the page, the open session, the ignore list, a pause and the answer go;
     /// tracking is off until asked again. With `keep_stored`, the settings in Credential Manager stay (the lab's fake
     /// server shares this Windows user's settings with the real app: they are never the lab's to delete).
     pub fn reset(&self, now: i64, keep_stored: bool) {

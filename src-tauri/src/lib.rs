@@ -125,9 +125,9 @@ pub fn run() {
     // settings, the tracking answer included, are never touched (issue #19)
     tokens::sweep_leftovers_at_start(&base, &accounts);
     // the device token from Credential Manager (com.onelifestack.desktop/<server origin>), so sync works after a restart
-    // and this computer's device id (com.onelifestack.desktop/device-id/<server origin>), so an unlink can be confirmed
-    // and the account it was registered with (com.onelifestack.desktop/device-account/<server origin>), so another
-    // account's list is never taken for an unlink
+    // and this computer's device id (com.onelifestack.desktop/device-id/<server origin>), and the account it was
+    // registered with (com.onelifestack.desktop/device-account/<server origin>); both only kept: a device no longer on
+    // the list erases nothing here, the page registers again
     let bridge = bridge::Bridge::with_account_store(base.clone(), tokens::device_store(&base), tokens::device_id_store(&base), tokens::paired_account_store(&base));
     // the sign-in through accounts: its access token goes on the page's account calls (plan p1c)
     bridge.set_signin(std::sync::Arc::new(account::Account::new(accounts.clone(), tokens::refresh_store(&accounts))));
