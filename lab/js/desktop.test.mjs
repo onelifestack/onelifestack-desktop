@@ -469,5 +469,7 @@ test("the sign-in step shows words only, never what the page or Rust hands it", 
   assert.ok(!SCRIPT.includes("innerHTML"));
   assert.ok(!SCRIPT.includes("insertAdjacentHTML"));
   const part = SCRIPT.split("// ---- signing in once")[1];
-  assert.ok(part.includes("WORDS[state.why] || WORDS.refused"));
+  // only known codes pick words (review nit: never a state's words, never the code itself)
+  assert.ok(part.includes(`WORDS[["timed_out", "denied"].includes(state.why) ? state.why : "refused"]`));
+  assert.ok(!part.includes("WORDS[state.why]"));
 });

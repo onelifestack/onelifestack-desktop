@@ -235,7 +235,7 @@
     const words = failed ? null : WORDS[state.step];
     const title = el("h1", failed ? "Sign-in didn't finish" : words.title, { margin: "0", font: "600 26px/1.2 Newsreader, Georgia, serif", color: "#2f6b4a" });
     title.id = PANEL + "-title";
-    const body = el("p", failed ? WORDS[state.why] || WORDS.refused : words.body, { margin: "0", color: "#3d5446" });
+    const body = el("p", failed ? WORDS[["timed_out", "denied"].includes(state.why) ? state.why : "refused"] : words.body, { margin: "0", color: "#3d5446" });
     if (failed) body.setAttribute("role", "alert");
     const main = button(failed ? "Try again" : words.button, true, signIn);
     const back = button("Back", false, () => history.back());

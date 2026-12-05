@@ -999,6 +999,9 @@ impl Bridge {
             Some(a) => a.bearer().await,
             None => None,
         };
+        // that refresh refused (invalid_grant): accounts ended the sign-in, handled below as a 401's refresh would be.
+        // No token goes, and nothing about a network failure (the sign-in is kept then).
+        let mut account_ended = signin.as_ref().is_some_and(|a| account_sent.is_none() && !a.signed_in());
         let sent = slot.and_then(|s| self.store(s).get());
         if let Some(t) = &sent {
             headers.push(("authorization".into(), format!("Bearer {t}")));
@@ -1045,7 +1048,6 @@ impl Bridge {
         let mut res = send_once(account_sent.as_deref()).await;
         // the account's access token refused (401): refreshed once (one refresh at a time; another caller's counts) and
         // the call sent again. Only accounts' invalid_grant ends the sign-in (Review Focus 5); no network keeps it.
-        let mut account_ended = false;
         if let (Some(a), Some(stale)) = (&signin, account_sent.clone()) {
             if matches!(&res, Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED) {
                 match a.after_refusal(&stale).await {
@@ -2891,6 +2893,26 @@ mod tests {
         assert_eq!(ended.load(Ordering::SeqCst), 1, "the page wasn't asked to sign in again");
         assert_eq!(*told.lock().unwrap(), vec![false], "olsaccount");
         assert_eq!(f.seen.lock().unwrap().len(), 1, "nothing sent again");
+    }
+
+    #[test]
+    fn signed_out_everywhere_found_by_the_first_refresh_ends_the_sign_in_here() {
+        // review (important): after a restart (no access token held) or 15 idle minutes, the refresh comes before the
+        // call; its invalid_grant must lock the page just as a 401's does
+        let f = fake(vec![(401, b"{}".to_vec())]);
+        let acc = fake_accounts(vec![(400, r#"{"error":"invalid_grant"}"#.into())], Duration::ZERO);
+        let (b, a) = signed_in_through(f.base.clone(), &acc.base, "access-dd55", "refresh-dd55", 0);
+        let ended = Arc::new(AtomicU64::new(0));
+        let e = ended.clone();
+        b.on_session_ended(Box::new(move || {
+            e.fetch_add(1, Ordering::SeqCst);
+        }));
+        let r = run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap();
+        assert_eq!(r.status, 401);
+        assert!(!a.signed_in());
+        assert_eq!(ended.load(Ordering::SeqCst), 1, "the page wasn't asked to sign in again");
+        let seen = f.seen.lock().unwrap();
+        assert_eq!(header_of(&seen[0], "authorization"), None, "a dead token went out");
     }
 
     #[test]

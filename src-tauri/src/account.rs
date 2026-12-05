@@ -47,6 +47,9 @@ pub struct Account {
     gate: Arc<tokio::sync::Mutex<()>>,
     /// bumped by every sign-in and sign-out: a refresh that started before one stores nothing
     generation: Arc<AtomicU64>,
+    /// held around a generation check or bump and the writes that follow it (review nit 5): a sign-out or new sign-in
+    /// never lands between a refresh's check and its store
+    writing: Arc<Mutex<()>>,
     /// every token held this run, so no answer to the page can carry one (bridge.rs `redact_values`)
     seen: Arc<Mutex<Vec<String>>>,
     /// told whenever the sign-in starts or ends here (the `olsaccount` event to the page)
@@ -69,6 +72,7 @@ impl Account {
             access: Arc::new(Mutex::new(None)),
             gate: Arc::new(tokio::sync::Mutex::new(())),
             generation: Arc::new(AtomicU64::new(0)),
+            writing: Arc::new(Mutex::new(())),
             seen: Arc::new(Mutex::new(seen)),
             changed: Arc::new(OnceLock::new()),
             now,
@@ -106,13 +110,16 @@ impl Account {
     pub fn signed_in_with(&self, t: Tokens) -> bool {
         Self::remember(&self.seen, &t.access);
         Self::remember(&self.seen, &t.refresh);
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        self.refresh.set(Some(t.refresh.clone()));
-        if self.refresh.get().as_deref() != Some(t.refresh.as_str()) {
-            *self.access.lock().unwrap_or_else(|p| p.into_inner()) = None;
-            return false;
+        {
+            let _w = self.writing.lock().unwrap_or_else(|p| p.into_inner());
+            self.generation.fetch_add(1, Ordering::SeqCst);
+            self.refresh.set(Some(t.refresh.clone()));
+            if self.refresh.get().as_deref() != Some(t.refresh.as_str()) {
+                *self.access.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                return false;
+            }
+            *self.access.lock().unwrap_or_else(|p| p.into_inner()) = Some((t.access, t.expires_at));
         }
-        *self.access.lock().unwrap_or_else(|p| p.into_inner()) = Some((t.access, t.expires_at));
         if let Some(f) = self.changed.get() {
             f(true);
         }
@@ -122,10 +129,14 @@ impl Account {
     /// Signed out (the bridge ended the server's session first, or accounts said `invalid_grant`): both tokens go, and a
     /// refresh on its way stores nothing.
     pub fn forget(&self) {
-        let was = self.signed_in() || self.access.lock().unwrap_or_else(|p| p.into_inner()).is_some();
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        *self.access.lock().unwrap_or_else(|p| p.into_inner()) = None;
-        self.refresh.set(None);
+        let was = {
+            let _w = self.writing.lock().unwrap_or_else(|p| p.into_inner());
+            let was = self.signed_in() || self.access.lock().unwrap_or_else(|p| p.into_inner()).is_some();
+            self.generation.fetch_add(1, Ordering::SeqCst);
+            *self.access.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            self.refresh.set(None);
+            was
+        };
         if was {
             if let Some(f) = self.changed.get() {
                 f(false);
@@ -180,12 +191,13 @@ impl Account {
             return Refreshed::Access(t);
         }
         let Some(sent) = self.refresh.get() else { return Refreshed::Nothing };
-        let (client, accounts, refresh, access, generation, seen, changed, now) = (
+        let (client, accounts, refresh, access, generation, writing, seen, changed, now) = (
             self.client.clone(),
             self.accounts.clone(),
             self.refresh.clone(),
             self.access.clone(),
             self.generation.clone(),
+            self.writing.clone(),
             self.seen.clone(),
             self.changed.clone(),
             self.now,
@@ -198,6 +210,7 @@ impl Account {
                 Ok(t) => {
                     Self::remember(&seen, &t.access);
                     Self::remember(&seen, &t.refresh);
+                    let _w = writing.lock().unwrap_or_else(|p| p.into_inner());
                     // a sign-out (or a new sign-in) since this started wins: what came back is not kept
                     if generation.load(Ordering::SeqCst) != started || refresh.get().as_deref() != Some(sent.as_str()) {
                         return Refreshed::Nothing;
@@ -211,11 +224,18 @@ impl Account {
                     Refreshed::Access(t.access)
                 }
                 Err(TokenError::InvalidGrant) => {
-                    if generation.load(Ordering::SeqCst) == started && refresh.get().as_deref() == Some(sent.as_str()) {
+                    let ended = {
+                        let _w = writing.lock().unwrap_or_else(|p| p.into_inner());
+                        let ours = generation.load(Ordering::SeqCst) == started && refresh.get().as_deref() == Some(sent.as_str());
+                        if ours {
+                            generation.fetch_add(1, Ordering::SeqCst);
+                            *access.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                            refresh.set(None);
+                        }
+                        ours
+                    };
+                    if ended {
                         eprintln!("account: accounts ended this sign-in (invalid_grant); signed out here");
-                        generation.fetch_add(1, Ordering::SeqCst);
-                        *access.lock().unwrap_or_else(|p| p.into_inner()) = None;
-                        refresh.set(None);
                         if let Some(f) = changed.get() {
                             f(false);
                         }

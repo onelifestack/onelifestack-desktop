@@ -8,8 +8,12 @@
   bridge answers any password sign-in (`POST /api/auth/login`, `/register`, the deprecated `/api/auth/token`) with 404
   `sign_in_in_browser`, so no password leaves through the page. Once signed in, same-origin account calls carry the
   access token; the device token (QR pairing) path is unchanged.
-- Checks 2026-12-05 (worker session, placeholder `dist/`): `cargo test --workspace` 205 + 1 passed; clippy clean;
+- Checks 2026-12-05 (worker session, placeholder `dist/`): `cargo test --workspace` 206 + 1 passed; clippy clean;
   `npm run test:js` 27/28 (presence needs the SPA's source, as before). A real CredWrite under the lab prefix passes.
+- Independent review (diff only): 1 important, fixed (an `invalid_grant` on the refresh *before* a call, e.g. the first
+  call after a restart, didn't lock the page); a refresh/sign-out race closed. **Open:** a cookie session in the jar
+  (SPA's token→session trade) bypasses the account path, so its logout leaves the refresh token; a 401 retry resends a
+  POST body; absolute-URL sync calls get no account token (sync on the accounts sign-in waits for 2c).
 - **Not run:** `installcheck --signin-exe` (new: a planted refresh token under the lab prefix and fake accounts; the
   app must be signed in at start and again after a restart with the rotated token): needs installers and a debug exe.
   **Not checked:** the real accounts server's `/oauth2/authorize` for `ols-desktop` with a loopback redirect; a browser
@@ -18,8 +22,7 @@
 - Debug builds take `OLS_CRED_PREFIX`; lab scripts use `com.onelifestack.desktop.lab/` and delete it after, and delete
   (and FAIL on) any `com.onelifestack.desktop/settings/*` a run created. **Your call:** that deletes under your prefix.
 - `tracker_status` / `tracker_ask_consent` / `olstracking` for the page; the pinned SPA doesn't call them yet.
-- `wincheck/desk.ps1` (desktop-pipeline) still needs `OLS_CRED_PREFIX`; `accountcheck.mjs` with a release exe still
-  signs in under the owner's homelab target.
+- `wincheck/desk.ps1` (desktop-pipeline) still needs `OLS_CRED_PREFIX`.
 ## Earlier (phase 5, PR #14)
 - **Ruling 2026-12-01 (replaces "a 401 on sync wipes at once").** A 401 on sync is "sign in again": the sign-in goes
   (token, cookies), the vault locks, **nothing is erased**. The wipe runs only on a confirmed unlink of **the same
@@ -62,10 +65,6 @@
   real WinRT `Activated` handler) skipped itself.** The lab's `OLS_TOAST_ANSWER` calls `toast::activated()` directly and
   the `include_str!` checks read source text: neither is a press. Turning notifications on for the app and running
   installcheck again would prove it.
-## Phase 4 (what runs where, unchanged)
-- Hidden in the tray: the page keeps running (sync 30 s, presence 60 s, reminders 15 s); Quit ends it after the
-  tracker's last take. Presence: input anywhere on the computer in the last 2 min. Reminders become Windows toasts with
-  the pop-up's buttons; a press presses the page's own button. A notification with no pop-up is a plain toast.
 ## Not done (and why)
 - Snapshot proof (no account there; never sign up on it). Draft-release job (PR #14, issue #15) not run. `desk gate --no-build`:
   needs approval in worker sessions; not run. CI on the PR: not seen from here.
