@@ -25,8 +25,12 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2"
-# the update check (src/update.rs): an installer runs only if its SHA-256 is the release's
+# the update check (src/update.rs): an installer runs only if its SHA-256 is the release's; PKCE's S256 (src/signin.rs)
 sha2 = "0.11"
+# the sign-in's PKCE verifier and state (src/signin.rs): the system's random source
+getrandom = "0.3"
+# one refresh at a time (src/account.rs): the runtime Tauri already uses
+tokio = { version = "1", features = ["sync", "macros"] }
 # the device token in Windows Credential Manager (src/tokens.rs): CredWriteW / CredReadW / CredDeleteW;
 # the default app's name for a file type (src/files.rs): AssocQueryStringW;
 # the tracker (src/tracker_win.rs): the foreground window's process, its exe's version info, idle time, the time zone

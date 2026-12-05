@@ -4,6 +4,7 @@
 //! (phase 2) asks.
 //! Phase 2: the bearer token is kept in Windows Credential Manager (tokens.rs), and opening the system browser asks the
 //! person first.
+pub mod account;
 pub mod bridge;
 #[cfg(windows)]
 mod endsession;
@@ -11,6 +12,7 @@ pub mod files;
 pub mod nav;
 pub mod presence;
 pub mod revoke;
+pub mod signin;
 pub mod toast;
 pub mod tokens;
 pub mod tracker;
@@ -102,6 +104,9 @@ pub fn focus_main(app: &AppHandle) {
 
 pub fn run() {
     let base = bridge::resolve_base(bridge::base_override().as_deref());
+    // where this computer signs in, once, through the browser (signin.rs); the refresh token is kept in Credential
+    // Manager (<prefix>refresh/<accounts origin>), the access token in memory (account.rs)
+    let accounts = signin::resolve_accounts(signin::accounts_override().as_deref());
     // a debug build in the window check's lab keeps its Credential Manager targets under a prefix of its own
     // (OLS_CRED_PREFIX), never the owner's (issue #19)
     if tokens::prefix() != tokens::TARGET_PREFIX {
@@ -109,7 +114,7 @@ pub fn run() {
     }
     // what earlier lab runs left under the app's own targets (a local server's sign-in, device id, account) goes; the
     // settings, the tracking answer included, are never touched (issue #19)
-    tokens::sweep_leftovers_at_start(&base);
+    tokens::sweep_leftovers_at_start(&base, &accounts);
     tauri::Builder::default()
         // one running copy: a second launch brings this one forward (has to be the first plugin); in debug builds a second
         // launch with --lab-quit is the tray's Quit (the window check's lab part: nobody can click the tray)

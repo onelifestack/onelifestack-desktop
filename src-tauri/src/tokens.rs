@@ -355,12 +355,31 @@ pub fn paired_account_target(base: &Url) -> String {
     format!("{}device-account/{}", prefix(), base.origin().ascii_serialization())
 }
 
+/// The Credential Manager target of the account's refresh token (`com.onelifestack.desktop/refresh/<accounts origin>`):
+/// the sign-in through accounts (account.rs), kept so the app stays signed in across restarts and updates.
+pub fn refresh_target(accounts: &Url) -> String {
+    format!("{}refresh/{}", prefix(), accounts.origin().ascii_serialization())
+}
+
+/// The refresh token's slot: Credential Manager on Windows, memory elsewhere.
+pub fn refresh_store(accounts: &Url) -> Box<dyn TokenStore> {
+    #[cfg(windows)]
+    {
+        Box::new(PersistentTokenStore::load(CredentialManager, refresh_target(accounts)))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = accounts;
+        Box::new(MemoryTokenStore::default())
+    }
+}
+
 /// Whether a target is a leftover of an earlier lab run (issue #19): under the app's own [`TARGET_PREFIX`], a bare
-/// token, `device-id/` or `device-account/` target whose server is `http://127.0.0.1:<port>` or
+/// token, `device-id/`, `device-account/` or `refresh/` target whose server is `http://127.0.0.1:<port>` or
 /// `http://localhost:<port>`. Settings and every other target are never leftovers.
 pub fn is_loopback_leftover(target: &str) -> bool {
     let Some(rest) = target.strip_prefix(TARGET_PREFIX) else { return false };
-    let origin = rest.strip_prefix("device-id/").or_else(|| rest.strip_prefix("device-account/")).unwrap_or(rest);
+    let origin = ["device-id/", "device-account/", "refresh/"].iter().find_map(|p| rest.strip_prefix(p)).unwrap_or(rest);
     let Some(port) = origin.strip_prefix("http://127.0.0.1:").or_else(|| origin.strip_prefix("http://localhost:")) else {
         return false;
     };
@@ -368,15 +387,20 @@ pub fn is_loopback_leftover(target: &str) -> bool {
 }
 
 /// At start: deletes the lab leftovers among `targets` (the names under [`TARGET_PREFIX`]), except the targets of
-/// `keep` (the server this run talks to: a debug build run by hand on a local server keeps its sign-in). Only when this
-/// run's [`prefix`] is the app's own: a lab run never touches the app's targets. Returns what was deleted.
-pub fn sweep_leftovers(vault: &dyn Vault, run_prefix: &str, targets: &[String], keep: &Url) -> Vec<String> {
+/// `keep` (the server and accounts this run talks to: a debug build run by hand on a local server keeps its sign-in).
+/// Only when this run's [`prefix`] is the app's own: a lab run never touches the app's targets. Returns what was deleted.
+pub fn sweep_leftovers(vault: &dyn Vault, run_prefix: &str, targets: &[String], keep: &[&Url]) -> Vec<String> {
     if run_prefix != TARGET_PREFIX {
         return Vec::new();
     }
-    let origin = keep.origin().ascii_serialization();
-    // what follows the prefix in this run's own server's targets
-    let kept = [origin.clone(), format!("device-id/{origin}"), format!("device-account/{origin}")];
+    // what follows the prefix in this run's own server's (and accounts') targets
+    let kept: Vec<String> = keep
+        .iter()
+        .flat_map(|k| {
+            let origin = k.origin().ascii_serialization();
+            [origin.clone(), format!("device-id/{origin}"), format!("device-account/{origin}"), format!("refresh/{origin}")]
+        })
+        .collect();
     let ours = |t: &str| t.strip_prefix(TARGET_PREFIX).is_some_and(|rest| kept.iter().any(|k| k == rest));
     let mut gone = Vec::new();
     for t in targets.iter().filter(|t| is_loopback_leftover(t) && !ours(t)) {
@@ -390,7 +414,7 @@ pub fn sweep_leftovers(vault: &dyn Vault, run_prefix: &str, targets: &[String], 
 
 /// The lab leftovers of earlier runs go (issue #19): Credential Manager's targets under the app's own prefix, listed,
 /// and [`sweep_leftovers`] on them. Nothing elsewhere than Windows.
-pub fn sweep_leftovers_at_start(base: &Url) {
+pub fn sweep_leftovers_at_start(base: &Url, accounts: &Url) {
     #[cfg(windows)]
     {
         if prefix() != TARGET_PREFIX {
@@ -398,7 +422,7 @@ pub fn sweep_leftovers_at_start(base: &Url) {
         }
         match wincred::list(TARGET_PREFIX) {
             Ok(names) => {
-                for t in sweep_leftovers(&CredentialManager, prefix(), &names, base) {
+                for t in sweep_leftovers(&CredentialManager, prefix(), &names, &[base, accounts]) {
                     eprintln!("leftovers: deleted {t}");
                 }
             }
@@ -406,7 +430,7 @@ pub fn sweep_leftovers_at_start(base: &Url) {
         }
     }
     #[cfg(not(windows))]
-    let _ = base;
+    let _ = (base, accounts);
 }
 
 /// The account the device was paired with: Credential Manager on Windows, memory elsewhere.
@@ -609,12 +633,14 @@ mod tests {
             "com.onelifestack.desktop/device-account/http://127.0.0.1:49676",
             "com.onelifestack.desktop/http://localhost:8080",
             "com.onelifestack.desktop/device-id/http://localhost:1",
+            "com.onelifestack.desktop/refresh/http://127.0.0.1:49677",
         ] {
             assert!(is_loopback_leftover(t), "{t}");
         }
         for t in [
             "com.onelifestack.desktop/https://homelab.tail38d2ad.ts.net:8445",
             "com.onelifestack.desktop/device-id/https://homelab.tail38d2ad.ts.net:8445",
+            "com.onelifestack.desktop/refresh/https://homelab.tail38d2ad.ts.net:8447",
             "com.onelifestack.desktop/settings/tracking",
             "com.onelifestack.desktop/settings/ignored-apps",
             "com.onelifestack.desktop/settings/paused-until",
@@ -641,20 +667,29 @@ mod tests {
             "com.onelifestack.desktop/device-id/https://homelab.tail38d2ad.ts.net:8445",
             "com.onelifestack.desktop/device-account/https://homelab.tail38d2ad.ts.net:8445",
             "com.onelifestack.desktop/settings/tracking",
+            "com.onelifestack.desktop/refresh/https://homelab.tail38d2ad.ts.net:8447",
             "com.onelifestack.desktop/http://127.0.0.1:5000",
             "com.onelifestack.desktop/device-id/http://127.0.0.1:5000",
+            "com.onelifestack.desktop/refresh/http://127.0.0.1:5001",
         ];
-        let gone = ["com.onelifestack.desktop/device-id/http://127.0.0.1:49676", "com.onelifestack.desktop/device-account/http://127.0.0.1:49676", "com.onelifestack.desktop/http://localhost:3000"];
+        let gone = [
+            "com.onelifestack.desktop/device-id/http://127.0.0.1:49676",
+            "com.onelifestack.desktop/device-account/http://127.0.0.1:49676",
+            "com.onelifestack.desktop/http://localhost:3000",
+            "com.onelifestack.desktop/refresh/http://127.0.0.1:49677",
+        ];
         for t in keep.iter().chain(gone.iter()) {
             v.write(t, "x").unwrap();
         }
         let names: Vec<String> = v.0.lock().unwrap().keys().cloned().collect();
-        // this run talks to 127.0.0.1:5000 (a debug build run by hand): its own sign-in stays
+        // this run talks to 127.0.0.1:5000 with accounts on :5001 (a debug build run by hand): its own sign-in stays
         let base = Url::parse("http://127.0.0.1:5000").unwrap();
+        let accounts = Url::parse("http://127.0.0.1:5001").unwrap();
+        let keep_urls = [&base, &accounts];
         // a lab run (another prefix) touches nothing of the app's
-        assert!(sweep_leftovers(&v, LAB_PREFIX, &names, &base).is_empty());
+        assert!(sweep_leftovers(&v, LAB_PREFIX, &names, &keep_urls).is_empty());
         assert_eq!(v.0.lock().unwrap().len(), keep.len() + gone.len());
-        let mut deleted = sweep_leftovers(&v, TARGET_PREFIX, &names, &base);
+        let mut deleted = sweep_leftovers(&v, TARGET_PREFIX, &names, &keep_urls);
         deleted.sort();
         let mut want: Vec<String> = gone.iter().map(|s| s.to_string()).collect();
         want.sort();
@@ -664,7 +699,7 @@ mod tests {
         let mut kept: Vec<String> = keep.iter().map(|s| s.to_string()).collect();
         kept.sort();
         assert_eq!(left, kept, "the tracking answer and the real server's sign-in stay");
-        assert!(include_str!("lib.rs").contains("tokens::sweep_leftovers_at_start(&base);"), "the app sweeps at start");
+        assert!(include_str!("lib.rs").contains("tokens::sweep_leftovers_at_start(&base, &accounts);"), "the app sweeps at start");
     }
 
     #[test]
