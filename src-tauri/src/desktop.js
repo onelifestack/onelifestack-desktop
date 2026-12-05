@@ -19,6 +19,10 @@
 //   sign-in and sign-up routes (/login, /register) a step of its own says so, with "Sign in with your browser"
 //   (account_sign_in). Done: the page starts again at "/", signed in (the bridge puts the access token on its calls).
 //   Not done (the tab closed, 5 minutes, cancelled): "Sign-in didn't finish" with Try again. The page never sees a token.
+// - Offline. bridge.js sends `olsnetwork` ({ online }) after each bridged call. When the server can't be reached the page
+//   opens from its local store (its own offline path); a small pill at the bottom left says "Offline · showing what's on
+//   this computer" (id ols-offline, role status, clicks go through it) until a call is answered again. window.__olsOffline().
+// What this script and bridge.js draw uses the web app's Classic look (light or dark by the system, Google Sans).
 (() => {
   const invoke = (cmd, args) => {
     const i = window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke;
@@ -181,18 +185,58 @@
     return true;
   };
 
+  // ---- the Classic look for what this script draws (bridge.js has the same palette for its viewer) ----
+  const FONT = '"Google Sans", Roboto, "Segoe UI", system-ui, sans-serif';
+  function palette() {
+    const dark = !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+    return dark
+      ? { bg: "#202124", text: "#e8eaed", sub: "#9aa0a6", line: "#5f6368", accent: "#8ab4f8", onAccent: "#202124" }
+      : { bg: "#ffffff", text: "#202124", sub: "#5f6368", line: "#dadce0", accent: "#1a73e8", onAccent: "#ffffff" };
+  }
+
+  // ---- the offline note: a quiet pill while the server can't be reached ----
+  const OFFLINE = "ols-offline";
+  let pill = null;
+  const offlineShown = () => !!(pill && document.contains(pill));
+  function setOffline(offline) {
+    if (!document.body) return;
+    if (!offline) {
+      if (pill) pill.remove();
+      pill = null;
+      return;
+    }
+    if (offlineShown()) return;
+    const c = palette();
+    pill = document.createElement("div");
+    pill.id = OFFLINE;
+    pill.setAttribute("role", "status");
+    pill.setAttribute("aria-live", "polite");
+    pill.textContent = "Offline · showing what's on this computer";
+    // small, and never in the way: clicks go through it
+    Object.assign(pill.style, {
+      position: "fixed", left: "12px", bottom: "12px", zIndex: "2147483644", pointerEvents: "none", padding: "5px 12px",
+      borderRadius: "999px", background: c.bg, color: c.sub, border: "1px solid " + c.line, font: "13px/1.4 " + FONT,
+    });
+    document.body.appendChild(pill);
+  }
+  // bridge.js tells after each bridged call; the page may have re-rendered body's children, so each event re-attaches
+  window.addEventListener("olsnetwork", (e) => {
+    if (e && e.detail && typeof e.detail.online === "boolean") setOffline(!e.detail.online);
+  });
+  window.__olsOffline = () => offlineShown();
+
   // ---- signing in once, through the browser (plan p1c) ----
   const SIGN_IN_PATHS = ["/login", "/register"];
   const PANEL = "ols-sign-in";
   const WORDS = {
     ready: {
-      title: "Sign in to OneLifeStack",
+      title: "Sign in to My Digital Well Being",
       body: "You sign in once, in your browser. This computer then stays signed in, also after updates. No account yet? You can create one there.",
       button: "Sign in with your browser",
     },
     waiting: {
       title: "Finish signing in in your browser",
-      body: "Your browser opened the OneLifeStack sign-in. Come back here once you're done.",
+      body: "Your browser opened the sign-in page. Come back here once you're done.",
       button: "Open the browser again",
     },
     timed_out: "Your browser didn't come back within 5 minutes.",
@@ -212,8 +256,9 @@
     return e;
   }
   function button(label, primary, onClick) {
+    const c = palette();
     const b = el("button", label, {
-      border: primary ? "0" : "1px solid #2f6b4a", background: primary ? "#2f6b4a" : "transparent", color: primary ? "#fff" : "#2f6b4a",
+      border: primary ? "0" : "1px solid " + c.accent, background: primary ? c.accent : "transparent", color: primary ? c.onAccent : c.accent,
       borderRadius: "999px", padding: "10px 22px", font: "inherit", cursor: "pointer",
     });
     b.type = "button";
@@ -222,9 +267,10 @@
   }
   function render() {
     if (panel) panel.remove();
+    const c = palette();
     const wrap = el("div", undefined, {
       position: "fixed", inset: "0", zIndex: "2147483645", display: "flex", alignItems: "center", justifyContent: "center",
-      background: "#f2f7f1", color: "#1b2b21", font: "16px/1.5 Figtree, system-ui, sans-serif", padding: "24px",
+      background: c.bg, color: c.text, font: "16px/1.5 " + FONT, padding: "24px",
     });
     wrap.id = PANEL;
     wrap.setAttribute("role", "dialog");
@@ -233,9 +279,9 @@
     const card = el("div", undefined, { maxWidth: "26rem", display: "flex", flexDirection: "column", gap: "14px", textAlign: "center" });
     const failed = state.step === "failed";
     const words = failed ? null : WORDS[state.step];
-    const title = el("h1", failed ? "Sign-in didn't finish" : words.title, { margin: "0", font: "600 26px/1.2 Newsreader, Georgia, serif", color: "#2f6b4a" });
+    const title = el("h1", failed ? "Sign-in didn't finish" : words.title, { margin: "0", font: "600 26px/1.2 " + FONT, color: c.accent });
     title.id = PANEL + "-title";
-    const body = el("p", failed ? WORDS[["timed_out", "denied"].includes(state.why) ? state.why : "refused"] : words.body, { margin: "0", color: "#3d5446" });
+    const body = el("p", failed ? WORDS[["timed_out", "denied"].includes(state.why) ? state.why : "refused"] : words.body, { margin: "0", color: c.sub });
     if (failed) body.setAttribute("role", "alert");
     const main = button(failed ? "Try again" : words.button, true, signIn);
     const back = button("Back", false, () => history.back());

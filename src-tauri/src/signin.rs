@@ -128,7 +128,7 @@ pub fn device_name() -> String {
     if n.is_empty() {
         "Desktop app".into()
     } else {
-        format!("OneLifeStack on {n}")
+        format!("My Digital Well Being on {n}")
     }
 }
 
@@ -190,14 +190,14 @@ fn judge(request_line: &str, state: &str) -> Callback {
     }
 }
 
-const DONE_PAGE: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>OneLifeStack</title></head>\
+const DONE_PAGE: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>My Digital Well Being</title></head>\
 <body style=\"font:16px/1.5 Figtree,system-ui,sans-serif;background:#f2f7f1;color:#1b2b21;display:grid;place-items:center;min-height:90vh\">\
 <main style=\"max-width:28rem;text-align:center\"><h1 style=\"font:600 24px Newsreader,Georgia,serif;color:#2f6b4a\">You're signed in</h1>\
-<p>You can close this tab and go back to OneLifeStack.</p></main></body></html>";
-const STOPPED_PAGE: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>OneLifeStack</title></head>\
+<p>You can close this tab and go back to My Digital Well Being.</p></main></body></html>";
+const STOPPED_PAGE: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>My Digital Well Being</title></head>\
 <body style=\"font:16px/1.5 Figtree,system-ui,sans-serif;background:#f2f7f1;color:#1b2b21;display:grid;place-items:center;min-height:90vh\">\
 <main style=\"max-width:28rem;text-align:center\"><h1 style=\"font:600 24px Newsreader,Georgia,serif\">Sign-in didn't finish</h1>\
-<p>Close this tab and try again in OneLifeStack.</p></main></body></html>";
+<p>Close this tab and try again in My Digital Well Being.</p></main></body></html>";
 
 fn answer(s: &mut TcpStream, status: &str, page: &str) {
     let head = format!(
@@ -572,7 +572,7 @@ pub(crate) mod tests {
     fn the_authorize_url_asks_for_the_desktop_client_with_pkce() {
         let a = resolve_accounts(None);
         assert_eq!(a.as_str(), "https://homelab.tail38d2ad.ts.net:8447/");
-        let u = authorize_url(&a, "http://127.0.0.1:5123/callback", "st", "ch", "OneLifeStack on PC");
+        let u = authorize_url(&a, "http://127.0.0.1:5123/callback", "st", "ch", "My Digital Well Being on PC");
         assert_eq!(u.origin(), a.origin());
         assert_eq!(u.path(), "/oauth2/authorize");
         for (k, v) in [
@@ -583,7 +583,7 @@ pub(crate) mod tests {
             ("state", "st"),
             ("code_challenge", "ch"),
             ("code_challenge_method", "S256"),
-            ("device_name", "OneLifeStack on PC"),
+            ("device_name", "My Digital Well Being on PC"),
         ] {
             assert_eq!(query(&u, k), v, "{k}");
         }

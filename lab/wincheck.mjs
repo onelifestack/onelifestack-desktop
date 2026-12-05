@@ -859,7 +859,7 @@ if (labExe && existsSync(labExe)) {
     const centerOff = /DisabledFor/.test(inCenter.note ?? "");
     record(
       "phase 5: the toast in Action Center has its tag and only generic words",
-      centerOff ? null : !!ours && ours.xml.includes("Reminder from OneLifeStack") && !/Lab break|Stand up/.test(ours.xml),
+      centerOff ? null : !!ours && ours.xml.includes("Reminder from My Digital Well Being") && !/Lab break|Stand up/.test(ours.xml),
       ours ? ours.xml.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 120) : `not there; ${inCenter.note ?? ""}`,
     );
     const popup = await evaluate(cdp, "(document.querySelector('[aria-live=\"polite\"]') || {}).innerText || ''");

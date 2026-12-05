@@ -2,7 +2,8 @@
 // origin (accounts) and as fetch(server + "/api/...") with a bearer (sync). In this window the page's origin is the app
 // and its CSP keeps it there, so both go to the native side (api_fetch), which sends them to the configured server and
 // supplies the cookies, the XSRF header and the bearer token itself. Everything else is the browser's own fetch.
-// Bodies travel as base64 both ways (files, form data). A failure rejects like a network error does.
+// Bodies travel as base64 both ways (files, form data). A failure rejects like a network error does. After each bridged
+// call the window gets `olsnetwork` ({ online }: false when the native call failed, true on any HTTP answer).
 (() => {
   const SERVER = __OLS_SERVER_ORIGIN__;
   const realFetch = window.fetch.bind(window);
@@ -40,6 +41,15 @@
     return bytes;
   }
 
+  // after each bridged call: did the server answer? (desktop.js shows a quiet "Offline" note; no token or URL goes in)
+  function tell(online) {
+    try {
+      window.dispatchEvent(new CustomEvent("olsnetwork", { detail: { online } }));
+    } catch {
+      // nobody to tell
+    }
+  }
+
   window.fetch = async function fetch(input, init) {
     const url = bridged(input);
     if (url === null) return realFetch(input, init);
@@ -56,8 +66,10 @@
       // credentials "omit" (endTokenSession) means no cookies from the native jar either
       res = await invoke("api_fetch", { request: { method: req.method, url, headers, body, credentials: req.credentials } });
     } catch {
+      tell(false);
       throw new TypeError("Failed to fetch");
     }
+    tell(true);
     if (req.signal.aborted) throw aborted();
     // a Response can't carry an informational status (and fetch never shows one)
     if (res.status < 200) throw new TypeError("Failed to fetch");
@@ -73,6 +85,14 @@
   // Anything else (a Word file, a spreadsheet, a zip) goes to the native side (open_file), which asks "Open <file> in
   // <app>?" and opens a temporary copy in that app; a type it has no app for shows in the viewer after all. The type is
   // the Blob's own, remembered (with the Blob) when the page made the URL.
+  // the Classic look (same palette as desktop.js), light or dark as the system is at the time of drawing
+  const FONT = '"Google Sans", Roboto, "Segoe UI", system-ui, sans-serif';
+  function palette() {
+    const dark = !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+    return dark
+      ? { bg: "#202124", text: "#e8eaed", sub: "#9aa0a6", line: "#5f6368", accent: "#8ab4f8", onAccent: "#202124", error: "#f28b82" }
+      : { bg: "#ffffff", text: "#202124", sub: "#5f6368", line: "#dadce0", accent: "#1a73e8", onAccent: "#ffffff", error: "#d93025" };
+  }
   const VIEWER = "ols-file-viewer";
   const blobs = new Map();
   const realCreate = URL.createObjectURL.bind(URL);
@@ -120,6 +140,7 @@
   function view(href) {
     closeViewer();
     document.getElementById(VIEWER)?.remove();
+    const c = palette();
     const wrap = document.createElement("div");
     wrap.id = VIEWER;
     wrap.setAttribute("role", "dialog");
@@ -127,15 +148,15 @@
     wrap.setAttribute("aria-label", "File");
     Object.assign(wrap.style, {
       position: "fixed", inset: "0", zIndex: "2147483647", display: "flex", flexDirection: "column",
-      background: "#f2f7f1", color: "#1b2b21", font: "15px/1.4 Figtree, system-ui, sans-serif",
+      background: c.bg, color: c.text, font: "15px/1.4 " + FONT,
     });
     const bar = document.createElement("div");
-    Object.assign(bar.style, { display: "flex", justifyContent: "flex-end", padding: "8px 12px", borderBottom: "1px solid #d5e3d6" });
+    Object.assign(bar.style, { display: "flex", justifyContent: "flex-end", padding: "8px 12px", borderBottom: "1px solid " + c.line });
     const close = document.createElement("button");
     close.type = "button";
     close.textContent = "Close";
     Object.assign(close.style, {
-      background: "#2f6b4a", color: "#fff", border: "0", borderRadius: "999px", padding: "6px 16px", font: "inherit", cursor: "pointer",
+      background: c.accent, color: c.onAccent, border: "0", borderRadius: "999px", padding: "6px 16px", font: "inherit", cursor: "pointer",
     });
     const frame = document.createElement("iframe");
     if ((blobs.get(href) || {}).type !== "application/pdf") frame.setAttribute("sandbox", "");
@@ -175,6 +196,7 @@
     if (!invoke) return;
     invoke("tracker_settings", {}).then((view) => {
       document.getElementById(IGNORE_PANEL)?.remove();
+      const c = palette();
       const wrap = document.createElement("div");
       wrap.id = IGNORE_PANEL;
       wrap.setAttribute("role", "dialog");
@@ -182,19 +204,19 @@
       wrap.setAttribute("aria-label", "Apps to ignore");
       Object.assign(wrap.style, {
         position: "fixed", inset: "0", zIndex: "2147483646", display: "flex", alignItems: "center", justifyContent: "center",
-        background: "rgba(27,43,33,0.35)", font: "15px/1.45 Figtree, system-ui, sans-serif", color: "#1b2b21",
+        background: "rgba(32,33,36,0.45)", font: "15px/1.45 " + FONT, color: c.text,
       });
       const card = document.createElement("div");
       Object.assign(card.style, {
-        background: "#f2f7f1", borderRadius: "16px", padding: "20px 22px", width: "min(440px, 92vw)", maxHeight: "80vh",
+        background: c.bg, border: "1px solid " + c.line, borderRadius: "16px", padding: "20px 22px", width: "min(440px, 92vw)", maxHeight: "80vh",
         display: "flex", flexDirection: "column", gap: "12px", boxShadow: "0 12px 40px rgba(0,0,0,0.18)",
       });
       const h = document.createElement("h2");
       h.textContent = "Apps to ignore";
-      Object.assign(h.style, { margin: "0", font: "600 20px/1.2 Newsreader, Georgia, serif" });
+      Object.assign(h.style, { margin: "0", font: "600 20px/1.2 " + FONT, color: c.accent });
       const notice = document.createElement("p");
       notice.textContent = view.notice + " Apps you tick here aren't counted at all.";
-      Object.assign(notice.style, { margin: "0", color: "#3d5446", fontSize: "14px" });
+      Object.assign(notice.style, { margin: "0", color: c.sub, fontSize: "14px" });
       const list = document.createElement("div");
       Object.assign(list.style, { overflowY: "auto", display: "flex", flexDirection: "column", gap: "4px", minHeight: "40px" });
       const names = new Map(view.seen.map((a) => [a.appId, a.name]));
@@ -203,7 +225,7 @@
       if (!ids.length) {
         const empty = document.createElement("p");
         empty.textContent = "No apps seen yet. Use your computer for a moment, then come back here.";
-        Object.assign(empty.style, { margin: "0", color: "#3d5446" });
+        Object.assign(empty.style, { margin: "0", color: c.sub });
         list.appendChild(empty);
       }
       for (const id of ids) {
@@ -220,7 +242,7 @@
         list.appendChild(row);
       }
       const problem = document.createElement("p");
-      Object.assign(problem.style, { margin: "0", color: "#9b2c2c", fontSize: "14px" });
+      Object.assign(problem.style, { margin: "0", color: c.error, fontSize: "14px" });
       const bar = document.createElement("div");
       Object.assign(bar.style, { display: "flex", justifyContent: "flex-end", gap: "8px" });
       const button = (label, primary) => {
@@ -228,7 +250,7 @@
         b.type = "button";
         b.textContent = label;
         Object.assign(b.style, {
-          border: primary ? "0" : "1px solid #2f6b4a", background: primary ? "#2f6b4a" : "transparent", color: primary ? "#fff" : "#2f6b4a",
+          border: primary ? "0" : "1px solid " + c.accent, background: primary ? c.accent : "transparent", color: primary ? c.onAccent : c.accent,
           borderRadius: "999px", padding: "7px 18px", font: "inherit", cursor: "pointer",
         });
         return b;

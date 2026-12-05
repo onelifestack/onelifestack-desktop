@@ -1,5 +1,5 @@
 //! The tray icon: today's total (a line, not a button), "Pause tracking for 1 hour" / "Resume tracking", "Apps to
-//! ignore…", "Check for updates…" (it says "Update to <version>…" once a check found one), "About OneLifeStack…" (the
+//! ignore…", "Check for updates…" (it says "Update to <version>…" once a check found one), "About My Digital Well Being…" (the
 //! version and "Unsigned preview build"), Open and Quit. A left click opens too. The tracker's loop keeps the first two
 //! current (`show_state`).
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -24,7 +24,7 @@ pub const RESUME: &str = "Resume tracking";
 pub const TURN_ON: &str = "Turn on tracking…";
 pub const IGNORE: &str = "Apps to ignore…";
 pub const CHECK: &str = "Check for updates…";
-pub const ABOUT: &str = "About OneLifeStack…";
+pub const ABOUT: &str = "About My Digital Well Being…";
 /// One hour, in ms.
 pub const PAUSE_MS: i64 = 3_600_000;
 
@@ -99,9 +99,9 @@ pub fn show_state(app: &AppHandle, today: &str, paused: bool, allowed: bool) {
     }
     if let Some(tray) = app.tray_by_id("main") {
         let tip = match (allowed, paused) {
-            (false, _) => "OneLifeStack · tracking is off".to_string(),
-            (true, true) => format!("OneLifeStack · {today} · paused"),
-            (true, false) => format!("OneLifeStack · {today}"),
+            (false, _) => "My Digital Well Being · tracking is off".to_string(),
+            (true, true) => format!("My Digital Well Being · {today} · paused"),
+            (true, false) => format!("My Digital Well Being · {today}"),
         };
         let _ = tray.set_tooltip(Some(tip));
     }
@@ -166,7 +166,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
     let menu = Menu::with_items(app, &[&today, &line, &pause, &ignore, &line2, &update, &about, &line3, &open, &quit])?;
     app.manage(TrayItems { today, pause, update });
     let mut tray = TrayIconBuilder::with_id("main")
-        .tooltip("OneLifeStack")
+        .tooltip("My Digital Well Being")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, e| match action(e.id().as_ref()) {
@@ -198,7 +198,7 @@ mod tests {
     fn menu_is_today_pause_ignore_update_about_open_quit() {
         assert_eq!(
             ITEMS.iter().map(|(_, l)| *l).collect::<Vec<_>>(),
-            ["Today: 0 min", "Pause tracking for 1 hour", "Apps to ignore…", "Check for updates…", "About OneLifeStack…", "Open", "Quit"]
+            ["Today: 0 min", "Pause tracking for 1 hour", "Apps to ignore…", "Check for updates…", "About My Digital Well Being…", "Open", "Quit"]
         );
         // phase 5: the update check and About (version, "Unsigned preview build")
         assert_eq!(action("update"), Some(Action::Update));

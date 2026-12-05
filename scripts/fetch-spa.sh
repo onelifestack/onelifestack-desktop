@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the screen-time SPA (onelifestack-app apps/web, device mode) at the commit in SPA_COMMIT and puts it in dist/,
+# Builds the My Digital Well Being web app (onelifestack-app apps/web, device mode, wellbeing role) at the commit in SPA_COMMIT and puts it in dist/,
 # which the Tauri build embeds. Never copy a build in by hand: the pin is the only source.
 #   scripts/fetch-spa.sh                the real SPA
 #   scripts/fetch-spa.sh --placeholder  the small page from placeholder/ (enough to compile and run cargo test)
@@ -46,7 +46,11 @@ if [ "$head" != "$commit" ]; then echo "checked out $head, wanted $commit" >&2; 
 
 cd "$cache/apps/web"
 npm ci --no-audit --no-fund
-VITE_OLS_SHELL=desktop OLS_COMMIT="$commit" npm run build:device
+# wellbeing role: this window's origin is http://tauri.localhost. The accounts and SSO hosts are empty on purpose (set,
+# the signed-out page moves to /api/auth/sso/start, which the fetch-only bridge can't serve); empty even if the
+# builder's environment has them.
+VITE_OLS_SHELL=desktop VITE_OLS_WELLBEING_HOST=tauri.localhost VITE_OLS_ACCOUNTS_HOST= VITE_OLS_SSO_HOSTS= \
+  OLS_COMMIT="$commit" npm run build:device
 
 rm -rf "$out"; cp -R "$cache/apps/web/dist-device" "$out"
 printf '%s\n' "$commit" > "$out/spa-commit.txt"

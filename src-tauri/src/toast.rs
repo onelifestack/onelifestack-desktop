@@ -20,9 +20,9 @@ use tauri::{AppHandle, Manager};
 /// The page's buttons and what the toast hands back for each: the reminders engine's three answers.
 pub const ACTIONS: &[(&str, &str)] = &[("Done", "done"), ("Snooze 10 min", "snoozed"), ("Skip", "skipped")];
 /// What a reminder's toast says when the page sent no title.
-pub const REMINDER_TEXT: &str = "Reminder from OneLifeStack";
+pub const REMINDER_TEXT: &str = "Reminder from My Digital Well Being";
 /// All a notification that isn't a reminder's says (Focus's timer, say).
-pub const PLAIN_TEXT: &str = "Notification from OneLifeStack";
+pub const PLAIN_TEXT: &str = "Notification from My Digital Well Being";
 /// The toasts' group in Action Center (the tag is the toast's number).
 pub const GROUP: &str = "ols";
 
@@ -299,9 +299,9 @@ mod tests {
         // no message: the title alone; no title: the generic words
         let b = checked(&t).unwrap();
         assert!(toast_xml(&b, "Stretch", "  ").contains("<text>Stretch</text></binding>"));
-        assert!(toast_xml(&b, "", "a message").contains("<text>Reminder from OneLifeStack</text></binding>"));
+        assert!(toast_xml(&b, "", "a message").contains("<text>Reminder from My Digital Well Being</text></binding>"));
         // a notification that isn't a reminder's never shows its words
-        assert_eq!(toast_xml(&[], "Focus", "done"), r#"<toast launch="open"><visual><binding template="ToastGeneric"><text>Notification from OneLifeStack</text></binding></visual></toast>"#);
+        assert_eq!(toast_xml(&[], "Focus", "done"), r#"<toast launch="open"><visual><binding template="ToastGeneric"><text>Notification from My Digital Well Being</text></binding></visual></toast>"#);
         // the page sends the pop-up's words, both when it first shows and when a toast is shown again
         let js = include_str!("desktop.js");
         // each call's arguments run up to its `.catch(` (a `)` comes earlier: `reminderButtons(s.el)`)

@@ -1,21 +1,21 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "OneLifeStack",
-  "version": "0.2.0",
+  "productName": "My Digital Well Being",
+  "version": "0.3.0",
   "identifier": "com.onelifestack.desktop",
   "build": { "frontendDist": "../dist" },
   "app": {
     "windows": [
       {
         "label": "main",
-        "title": "OneLifeStack",
+        "title": "My Digital Well Being",
         "width": 1200,
         "height": 800,
         "minWidth": 720,
         "minHeight": 480,
         "dragDropEnabled": false,
         "create": false,
-        "backgroundColor": "#f2f7f1"
+        "backgroundColor": "#ffffff"
       }
     ],
     "security": {
@@ -28,11 +28,11 @@
     "category": "Productivity",
     "publisher": "OneLifeStack",
     "copyright": "© 2026 OneLifeStack",
-    "shortDescription": "Your time, across your devices.",
+    "shortDescription": "See where your time goes, on this computer and your others.",
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],
     "windows": {
       "webviewInstallMode": { "type": "downloadBootstrapper" },
-      "nsis": { "installMode": "currentUser", "installerIcon": "icons/icon.ico" }
+      "nsis": { "installMode": "currentUser", "installerIcon": "icons/icon.ico", "installerHooks": "windows/hooks.nsh" }
     }
   }
 }

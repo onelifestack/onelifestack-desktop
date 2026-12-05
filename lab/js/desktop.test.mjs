@@ -84,7 +84,7 @@ function popup(title, message, labels, pressed) {
 }
 
 // `answer(cmd, args)`: what a command answers (a value, or a thrown error rejects); by default every call resolves
-function page({ stored = {}, path = "/", answer = async () => undefined } = {}) {
+function page({ stored = {}, path = "/", answer = async () => undefined, dark = false } = {}) {
   const body = new El("body");
   const storage = new Map(Object.entries(stored));
   const invoked = [];
@@ -124,6 +124,7 @@ function page({ stored = {}, path = "/", answer = async () => undefined } = {}) 
         return answer(cmd, args);
       },
     },
+    matchMedia: () => ({ matches: dark }),
     addEventListener: events.addEventListener.bind(events),
     dispatchEvent: events.dispatchEvent.bind(events),
   };
@@ -383,7 +384,12 @@ test("the page's sign-in and sign-up routes show 'Sign in with your browser'; ot
     const p = page({ path });
     const panel = panelOf(p);
     assert.ok(panel, path);
-    assert.match(panel.textContent, /Sign in to OneLifeStack/);
+    assert.match(panel.textContent, /Sign in to My Digital Well Being/);
+    assert.ok(
+      panel.textContent.includes(
+        "You sign in once, in your browser. This computer then stays signed in, also after updates. No account yet? You can create one there.",
+      ),
+    );
     assert.deepEqual(buttonsOf(panel).map(labelOf), ["Sign in with your browser", "Back"]);
     assert.equal(p.ctx.__olsSignInPanel().step, "ready");
   }
@@ -396,6 +402,7 @@ test("Sign in with your browser asks Rust, and a sign-in that finished starts th
   buttonsOf(panelOf(p))[0].click();
   assert.deepEqual(p.invoked, [{ cmd: "account_sign_in", args: {} }]);
   assert.match(panelOf(p).textContent, /Finish signing in in your browser/);
+  assert.ok(panelOf(p).textContent.includes("Your browser opened the sign-in page. Come back here once you're done."));
   assert.equal(p.moves.length, 0);
   finish({ signedIn: true, email: "a@b.c" });
   await sleep(10);
@@ -462,6 +469,65 @@ test("signed in from elsewhere this run (olsaccount): the sign-in page starts ag
   // the events Rust sends are fixed text (lib.rs account_event_js)
   const lib = readFileSync(resolve(import.meta.dirname, "../../src-tauri/src/lib.rs"), "utf8");
   assert.ok(lib.includes("new CustomEvent('olsaccount', { detail: { signedIn: true } })"));
+});
+
+// ---- the offline note ----
+
+const pillOf = (p) => p.body.children.find((c) => c.id === "ols-offline");
+const network = (p, online) => p.ctx.dispatchEvent(new p.ctx.CustomEvent("olsnetwork", { detail: { online } }));
+
+test("the offline note: not shown before any event; online:false shows it, online:true removes it", () => {
+  const p = page();
+  assert.equal(pillOf(p), undefined);
+  assert.equal(p.ctx.__olsOffline(), false);
+  network(p, false);
+  const pill = pillOf(p);
+  assert.ok(pill);
+  assert.equal(pill.textContent, "Offline · showing what's on this computer");
+  assert.equal(pill.role, "status");
+  assert.equal(pill.attrs["aria-live"], "polite");
+  assert.equal(pill.style.pointerEvents, "none");
+  assert.equal(p.ctx.__olsOffline(), true);
+  network(p, false);
+  assert.equal(p.body.children.filter((c) => c.id === "ols-offline").length, 1, "a second event added a second note");
+  network(p, true);
+  assert.equal(pillOf(p), undefined);
+  assert.equal(p.ctx.__olsOffline(), false);
+});
+
+test("the offline note comes back when the page's re-render took it away", () => {
+  const p = page();
+  network(p, false);
+  pillOf(p).remove(); // the SPA re-rendered document.body's children
+  assert.equal(p.ctx.__olsOffline(), false);
+  network(p, false);
+  assert.ok(pillOf(p));
+  assert.equal(p.ctx.__olsOffline(), true);
+});
+
+test("the Classic look: light and dark palettes, Google Sans, no Newsreader or Figtree", () => {
+  const light = page({ path: "/login" });
+  const lp = panelOf(light);
+  assert.equal(lp.style.background, "#ffffff");
+  assert.equal(lp.style.color, "#202124");
+  assert.match(lp.style.font, /Google Sans/);
+  const title = lp.querySelectorAll("h1")[0];
+  assert.equal(title.style.color, "#1a73e8");
+  assert.match(title.style.font, /Google Sans/);
+  assert.equal(buttonsOf(lp)[0].style.background, "#1a73e8");
+  assert.equal(buttonsOf(lp)[0].style.color, "#ffffff");
+  const dark = page({ path: "/login", dark: true });
+  const dp = panelOf(dark);
+  assert.equal(dp.style.background, "#202124");
+  assert.equal(dp.style.color, "#e8eaed");
+  assert.equal(dp.querySelectorAll("h1")[0].style.color, "#8ab4f8");
+  assert.equal(buttonsOf(dp)[0].style.color, "#202124");
+  network(dark, false);
+  assert.equal(pillOf(dark).style.background, "#202124");
+  for (const file of ["desktop.js", "bridge.js"]) {
+    const src = readFileSync(resolve(import.meta.dirname, "../../src-tauri/src", file), "utf8");
+    assert.ok(!/Newsreader|Figtree|#2f6b4a|#f2f7f1/.test(src), file);
+  }
 });
 
 test("the sign-in step shows words only, never what the page or Rust hands it", () => {

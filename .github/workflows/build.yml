@@ -149,8 +149,8 @@ jobs:
               echo "::error::$tag is published already; bump the version"; exit 1 ;;
             draft)
               gh release upload "$tag" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
-              gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft --prerelease --latest=false --target "$GITHUB_SHA" --title "OneLifeStack $v (unsigned preview)" --notes "$notes" ;;
+              gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft --prerelease --latest=false --target "$GITHUB_SHA" --title "My Digital Well Being $v (unsigned preview)" --notes "$notes" ;;
             *)
-              gh release create "$tag" "${files[@]}" --repo "$GITHUB_REPOSITORY" --draft --prerelease --latest=false --target "$GITHUB_SHA" --title "OneLifeStack $v (unsigned preview)" --notes "$notes" ;;
+              gh release create "$tag" "${files[@]}" --repo "$GITHUB_REPOSITORY" --draft --prerelease --latest=false --target "$GITHUB_SHA" --title "My Digital Well Being $v (unsigned preview)" --notes "$notes" ;;
           esac
           echo "draft pre-release $tag at $GITHUB_SHA"

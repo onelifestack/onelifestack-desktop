@@ -56,7 +56,7 @@ fn open_outside(app: &AppHandle, url: &url::Url) {
     let target = url.to_string();
     app.dialog()
         .message(nav::prompt_text(url))
-        .title("OneLifeStack")
+        .title("My Digital Well Being")
         .kind(MessageDialogKind::Info)
         .buttons(MessageDialogButtons::OkCancelCustom("Open".to_string(), "Cancel".to_string()))
         .show(move |open| {
@@ -125,9 +125,9 @@ pub fn run() {
     // settings, the tracking answer included, are never touched (issue #19)
     tokens::sweep_leftovers_at_start(&base, &accounts);
     // the device token from Credential Manager (com.onelifestack.desktop/<server origin>), so sync works after a restart
-    // and this computer's device id (com.onelifestack.desktop/device-id/<server origin>), so an unlink can be confirmed
-    // and the account it was registered with (com.onelifestack.desktop/device-account/<server origin>), so another
-    // account's list is never taken for an unlink
+    // and this computer's device id (com.onelifestack.desktop/device-id/<server origin>), and the account it was
+    // registered with (com.onelifestack.desktop/device-account/<server origin>); both only kept: a device no longer on
+    // the list erases nothing here, the page registers again
     let bridge = bridge::Bridge::with_account_store(base.clone(), tokens::device_store(&base), tokens::device_id_store(&base), tokens::paired_account_store(&base));
     // the sign-in through accounts: its access token goes on the page's account calls (plan p1c)
     bridge.set_signin(std::sync::Arc::new(account::Account::new(accounts.clone(), tokens::refresh_store(&accounts))));
@@ -175,16 +175,11 @@ pub fn run() {
             let script = bridge::bridge_script(app.state::<bridge::Bridge>().base());
             let nav_app = app.handle().clone();
             let popup_app = app.handle().clone();
-            // sync refused this computer's sign-in (401): lock and sign in again, nothing erased; an unlink confirmed after
-            // signing in: wipe and back to Welcome (revoke.rs, Ruling 2026-12-01)
+            // sync refused this computer's sign-in (401): sign in again, nothing erased (revoke.rs, Ruling 2026-12-01).
+            // A device no longer on the account's list (the page's own Sign out, or another device) erases nothing on
+            // this computer either: the page registers again
             let ended_app = app.handle().clone();
             app.state::<bridge::Bridge>().on_session_ended(Box::new(move || revoke::sign_in_again(&ended_app)));
-            let revoke_app = app.handle().clone();
-            app.state::<bridge::Bridge>().on_unlinked(Box::new(move || revoke::revoke(&revoke_app)));
-            // another account set this computer up anew (after the SPA's own other-account screen erased the page's
-            // data): the old account's records and settings go, the new sign-in stays
-            let switched_app = app.handle().clone();
-            app.state::<bridge::Bridge>().on_switched(Box::new(move || revoke::switched(&switched_app)));
             // the sign-in through accounts started or ended (a sign-in, Sign out, accounts' invalid_grant): the page is
             // told with the window event `olsaccount` (detail {signedIn}); never a token
             let account_app = app.handle().clone();
@@ -217,7 +212,7 @@ pub fn run() {
                     NewWindowResponse::Deny
                 })
                 .build()?;
-            // closing the window keeps OneLifeStack in the tray; Quit there ends it
+            // closing the window keeps My Digital Well Being in the tray; Quit there ends it
             let w = window.clone();
             window.on_window_event(move |e| {
                 if let WindowEvent::CloseRequested { api, .. } = e {
@@ -242,7 +237,7 @@ pub fn run() {
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("error while building OneLifeStack")
+        .expect("error while building My Digital Well Being")
         .run(|app, event| match event {
             // Quit: first the tracker's open session ends and the page gets a last take (it nudges, then waits for the
             // ack, at most LAST_TAKE_WAIT, on another thread so the page's take is still answered); then the real exit
@@ -291,16 +286,60 @@ mod tests {
     fn identity() {
         let c = conf();
         assert_eq!(c["identifier"], "com.onelifestack.desktop");
-        assert_eq!(c["productName"], "OneLifeStack");
+        assert_eq!(c["productName"], "My Digital Well Being");
     }
 
     #[test]
-    fn main_window_is_built_in_setup_with_the_brand_background() {
+    fn the_installer_hook_cleans_up_the_old_onelifestack_copy_and_nothing_more() {
+        let hook = include_str!("../windows/hooks.nsh");
+        let lower = hook.to_lowercase();
+        assert!(hook.contains("!macro NSIS_HOOK_POSTINSTALL"));
+        let old_key = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\OneLifeStack";
+        assert!(hook.contains(old_key), "reads the old copy's uninstall entry");
+        // what the old uninstaller would do to the person's data, and anything that runs a program or removes a tree
+        for (what, needle) in [
+            ("a recursive remove", concat!("/", "r")),
+            ("running a program", concat!("exec", "wait")),
+            ("the app's data folder name", concat!("com.onelifestack", ".desktop")),
+            ("the app's data folders", concat!("app", "data")),
+        ] {
+            assert!(!lower.contains(needle), "the hook must not use {what}");
+        }
+        // an old copy that is running stays whole: the guard comes before anything is unregistered
+        let guard = hook.find("IfErrors").expect("a guard on the deletes");
+        let first_key = hook.find("DeleteRegKey").expect("removes the old registration");
+        assert!(guard < first_key, "IfErrors comes before the DeleteRegKeys");
+        // the new copy gets its shortcut (with the toast id) before the old shortcut goes, and the new folder is never "old"
+        let make_start = hook.find(r#"CreateShortcut "$SMPROGRAMS\${PRODUCTNAME}.lnk""#).expect("creates the Start menu shortcut");
+        let set_id = hook.find(r#"SetLnkAppUserModelId "$SMPROGRAMS\${PRODUCTNAME}.lnk""#).expect("gives it the toast id");
+        let del_old = hook.find(r#"Delete "$SMPROGRAMS\OneLifeStack.lnk""#).expect("removes the old shortcut");
+        assert!(make_start < set_id && set_id < del_old, "the new shortcut exists before the old one is deleted");
+        // both builds' program is onelifestack-desktop.exe: a file can't tell the folders apart (re-review of fix 1)
+        assert!(!hook.contains(r#"IfFileExists "$R0\${MAINBINARYNAME}.exe""#), "a guard on the shared exe name would skip every real update");
+        // the same folder (trailing backslashes trimmed) skips only the file deletes: shortcuts first, registration after
+        let same = hook.find("StrCmp $R0 $R3 ols_old_registration").expect("the same-folder check");
+        let first_file = hook.find(r#"Delete "$R0\"#).expect("deletes the old files");
+        let registration = hook.find("ols_old_registration:").expect("the registration step");
+        assert!(set_id < same && same < first_file && first_file < registration && registration < del_old);
+        // the in-app update quits the old app just after starting this installer: a bounded wait, then leave it whole
+        let wait = hook.find("Sleep 500").expect("waits for the old app to quit");
+        assert!(hook.contains("IntCmp $R1 30 ols_old_copy_done"), "the wait is bounded");
+        assert!(first_file < guard && guard < wait && wait < hook.find(r#"Delete "$R0\uninstall.exe""#).unwrap());
+        assert!(guard < del_old);
+        assert_eq!(
+            conf()["bundle"]["windows"]["nsis"]["installerHooks"],
+            "windows/hooks.nsh",
+            "the bundle uses the hook"
+        );
+    }
+
+    #[test]
+    fn main_window_is_built_in_setup_with_the_classic_background() {
         let w = &conf()["app"]["windows"][0];
         assert_eq!(w["label"], "main");
         assert_eq!(w["create"], false, "setup() builds it, with the /api bridge");
         assert_eq!(w["dragDropEnabled"], false);
-        assert_eq!(w["backgroundColor"], "#f2f7f1");
+        assert_eq!(w["backgroundColor"], "#ffffff");
     }
 
     #[test]

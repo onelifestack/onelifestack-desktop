@@ -1,12 +1,13 @@
 # CLAUDE.md — onelifestack-desktop
 
-OneLifeStack for desktop (Tauri 2, Windows first). Plan: onelifestack-app `docs/superpowers/plans/2026-11-30-p5-desktop.md`;
-look: canvas "Screen time · Desktop" (Figtree + Newsreader, green `#2f6b4a` on `#f2f7f1`, the sprout mark).
-Worked with the `desktop-pipeline` skill, but in the OneLifeStack look: this app is **not** on the OG Crafts kit.
+My Digital Well Being for desktop (was OneLifeStack; Tauri 2, Windows first; identifier still `com.onelifestack.desktop`).
+Plans: onelifestack-app `docs/superpowers/plans/2026-11-30-p5-desktop.md`, `2026-12-04-p2c-desktop-wellbeing.md`. Look:
+Classic (white, blue `#1a73e8`, dark follows Windows). `desktop-pipeline` skill, but **not** on the OG Crafts kit.
 
 ## Layout
 - `SPA_COMMIT`: the one pin of onelifestack-app (full commit id). `scripts/fetch-spa.ps1` / `.sh` fetch that commit into
-  `.cache/onelifestack-app`, run `npm ci && npm run build:device` in `apps/web` (`VITE_OLS_SHELL=desktop`) and copy
+  `.cache/onelifestack-app`, run `npm ci && npm run build:device` in `apps/web` (`VITE_OLS_SHELL=desktop`, wellbeing role:
+  `VITE_OLS_WELLBEING_HOST=tauri.localhost`, accounts/SSO hosts empty) and copy
   `dist-device` to `dist/`, which Tauri embeds at compile time. `--placeholder` / `-Placeholder` puts `placeholder/` there
   instead (enough for `cargo test`). Never copy a build in by hand; change the pin.
 - `src-tauri/src/bridge.rs` + `bridge.js`: the pinned SPA calls `fetch("/api/...")` on its own origin (accounts) and
@@ -47,12 +48,13 @@ Worked with the `desktop-pipeline` skill, but in the OneLifeStack look: this app
   Quit and a Windows shutdown (`endsession.rs`) close the open session and wait ≤ 3 s for the page's last take.
 - `src-tauri/src/desktop.js` (after bridge.js, before the SPA): `Notification` becomes a Windows toast (`toast.rs`)
   with the page pop-up's buttons, and a press presses that button; Windows input reaches the SPA's activity as a
-  window `mousemove` (`presence.rs`); the vault's idle lock defaults to "never" when unset. Tested by `npm run test:js`.
-- `src-tauri/src/revoke.rs`: a 401 on a sync call (`/api/relay/…`, `/api/devices…`) with this computer's token or
-  session cookie wipes the token, the settings, the tracker's records and the WebView's data, then Welcome.
-- Capabilities: the window gets `allow-api-fetch`, `allow-open-file`, `allow-tracker-take`, `allow-tracker-settings`,
-  `allow-tracker-status`, `allow-tracker-ask-consent`, `allow-reminder-toast`, `allow-account-sign-in` only (app
-  manifest in `build.rs`); no `core:default`, no plugin permissions.
+  window `mousemove` (`presence.rs`); `olsnetwork` from bridge.js shows the "Offline" note. Tested by `npm run test:js`.
+- `src-tauri/windows/hooks.nsh`: after install, removes the old "OneLifeStack" copy (exe, uninstaller file (never run),
+  shortcuts, uninstall entry, Run value; never app data) once the new shortcut exists. installcheck: not run yet (STATUS).
+- `src-tauri/src/revoke.rs`: a 401 on a sync call (`/api/relay/…`, `/api/devices…`) with this computer's token or cookie
+  forgets the sign-in and reloads; nothing native erases anything (an unlinked device: the page registers again).
+- Capabilities (app manifest in `build.rs`): the window gets only `allow-` `api-fetch`, `open-file`, `tracker-take`,
+  `tracker-settings`, `tracker-status`, `tracker-ask-consent`, `reminder-toast`, `account-sign-in`; no `core:default` or plugin permissions.
 - `src-tauri/src/tray.rs`: today's total, Pause tracking for 1 hour / Resume (or Turn on tracking…), Apps to ignore…,
   Open, Quit. Closing the window hides it to the tray; tracking, sync, presence and reminders go on until Quit.
 - `tauri-plugin-autostart`: registered with `--minimized`, never enabled, no permission (onboarding, phase 2). One
@@ -64,8 +66,7 @@ Worked with the `desktop-pipeline` skill, but in the OneLifeStack look: this app
   exe>` adds the token's restart check and the phase 4 journey against local fake servers
   (`cargo build -p onelifestack-desktop --features custom-protocol`); `npm run installcheck -- ... --signin-exe <debug
   exe>` checks the sign-in outlives a restart (lab prefix, fake accounts); `npm run test:js` tests `desktop.js`.
-  Since p1c the bridge refuses password sign-in, so `lab/accountcheck.mjs` and wincheck's `--lab` sign-in journeys
-  (`POST /api/auth/token`, the SPA's login/sign-up form) fail until moved to a planted refresh token (STATUS.md).
+  Stale (STATUS.md): `lab/accountcheck.mjs` and wincheck `--lab` (password sign-in, the retired unlink wipe).
 - `desk gate --no-build` from desktop-pipeline: the kit, app.json/tokens, commit-email and typecheck/vitest checks don't
   apply (no kit, no own React code, OneLifeStack identity); the rest do (drag and drop, per-user NSIS, one copy, pinned
   actions, read-only token, STATUS/CLAUDE length, no tracked secrets). Its "unsafe-eval" and `core:default` rules do

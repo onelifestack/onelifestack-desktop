@@ -17,12 +17,11 @@
 //! and form data keep their bytes.
 //!
 //! Sync's 401 (Ruling 2026-12-01): a sync call refused with this computer's own sign-in forgets that sign-in (token and
-//! cookies) and calls the session-ended hook (lock, sign in again; nothing erased). Only a confirmed unlink calls the
-//! unlinked hook (the wipe): signed in, the device list no longer has this computer's device id (learnt from its
-//! registration and the list's `current`), or the device's re-bind answers 404; and only when the account signed in is
-//! the one the device was registered with (kept beside the device id). Another account erases nothing here: the SPA's
-//! own other-account screen asks (Sign out, or Erase this computer); once that account registers this computer, the old
-//! account's native leftovers go (the switched hook, revoke.rs).
+//! cookies) and calls the session-ended hook (sign in again; nothing erased). A device no longer on the account's list
+//! (the page's own Sign out unlinks it, another device can unlink it; or its re-bind answers 404) erases nothing on
+//! this computer and calls no hook: the page registers again and goes on. The bridge only learns the device id and the
+//! account it was registered with (kept in Credential Manager), and the page's data may be the only copy of the
+//! person's screen time, so no unlink or account switch wipes anything (revoke.rs).
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -37,7 +36,8 @@ use url::Url;
 
 pub use crate::tokens::{page_token, MemoryTokenStore, Slot, TokenStore, HELD};
 
-/// Preview builds talk to the homelab snapshot of `develop` (debug builds: unless `OLS_API_BASE` says otherwise).
+/// Preview builds talk to My Digital Well Being's address on the homelab snapshot of `develop` (debug builds: unless
+/// `OLS_API_BASE` says otherwise).
 pub const DEFAULT_API_BASE: &str = "https://homelab.tail38d2ad.ts.net:8445";
 /// The script the window runs before the SPA; [`bridge_script`] fills in the server's origin.
 const BRIDGE_JS: &str = include_str!("bridge.js");
@@ -489,23 +489,16 @@ pub struct Bridge {
     /// makes "check the count, then store" one step against a sign-out
     signed_out: Mutex<()>,
     /// called when sync's calls are refused with this computer's sign-in on them (401): the session ended (signed out
-    /// elsewhere, a password change, or an unlink not confirmed yet). Its token and cookies are forgotten here; the app
-    /// locks the vault and asks to sign in, and erases nothing (Ruling 2026-12-01, the SPA's own rule; revoke.rs)
+    /// elsewhere, a password change, or an unlink). Its token and cookies are forgotten here; the app
+    /// reloads the start page to sign in again, and erases nothing (revoke::sign_in_again)
     session_ended: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
-    /// called when the unlink is confirmed: signed in, the account's device list no longer has this computer's device,
-    /// or its re-bind (API.md R-P1-8) answers 404. The app wipes what it keeps and goes back to Welcome (revoke.rs)
-    unlinked: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
-    /// this computer's device id on the server, learnt from its registration and the device list (`current`)
+    /// this computer's device id on the server, learnt from its registration and the device list (`current`); only
+    /// kept, no decision rests on it (a device off the list erases nothing)
     device_id: Box<dyn TokenStore>,
-    /// the account this computer's device was registered with (Credential Manager in the app): an unlink is judged only
-    /// on that account's own device list (review of PR #14: never wipe on another account's list)
+    /// the account this computer's device was registered with (Credential Manager in the app); only kept, as above
     paired_account: Box<dyn TokenStore>,
     /// the account signed in here now (its `GET /api/auth/me`, sign-in or sign-up answer); goes with the sign-in
     account: Mutex<Option<String>>,
-    /// called when a different account registers this computer as its device: the person chose to erase the other
-    /// account's data on the SPA's own other-account screen and set up anew, so what the native side still keeps of
-    /// the old account goes (revoke.rs); the new sign-in stays
-    switched: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// bumped when a call that ends a session starts (a logout, a session's end): a sync call's 401 that comes back
     /// after one started is that sign-out's doing, not a revoke
     endings: AtomicU64,
@@ -548,11 +541,9 @@ impl Bridge {
             sign_outs: AtomicU64::new(0),
             signed_out: Mutex::new(()),
             session_ended: std::sync::OnceLock::new(),
-            unlinked: std::sync::OnceLock::new(),
             device_id,
             paired_account,
             account: Mutex::new(None),
-            switched: std::sync::OnceLock::new(),
             endings: AtomicU64::new(0),
             signin: OnceLock::new(),
         }
@@ -613,17 +604,6 @@ impl Bridge {
         let _ = self.session_ended.set(f);
     }
 
-    /// What to do when the unlink of this computer's device is confirmed (set once, at start): wipe.
-    pub fn on_unlinked(&self, f: Box<dyn Fn() + Send + Sync>) {
-        let _ = self.unlinked.set(f);
-    }
-
-    /// What to do when a different account registers this computer (set once, at start): the old account's native
-    /// leftovers go, the sign-in stays.
-    pub fn on_switched(&self, f: Box<dyn Fn() + Send + Sync>) {
-        let _ = self.switched.set(f);
-    }
-
     fn signed_in_account(&self) -> Option<String> {
         self.account.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
@@ -649,48 +629,26 @@ impl Bridge {
         }
     }
 
-    /// Registered (or re-bound): the device, and the account it now belongs to. Registered by another account than the
-    /// one the held device was paired with: the SPA only lets that account register after its own other-account
-    /// screen's Erase and a new vault, so the old account's native leftovers go now (the `switched` hook).
+    /// Registered (or re-bound): the device, and the account it now belongs to (a different account registering this
+    /// computer, after the page's own sign-out and sign-in, replaces both). Nothing is erased.
     fn learn_registration(&self, id: &str) {
-        let before = (self.device_id.get(), self.paired_account.get());
         self.learn_device_id(id);
-        let Some(a) = self.signed_in_account() else { return };
-        if before.1.as_deref() == Some(a.as_str()) {
-            return;
-        }
-        self.paired_account.set(Some(a));
-        if let (Some(old_id), Some(_)) = before {
-            if old_id != id {
-                eprintln!("bridge: another account registered this computer (its data was erased on the other-account screen); the old account's leftovers go");
-                if let Some(f) = self.switched.get() {
-                    f();
-                }
+        if let Some(a) = self.signed_in_account() {
+            if self.paired_account.get().as_deref() != Some(a.as_str()) {
+                self.paired_account.set(Some(a));
             }
         }
     }
 
-    fn unlink_confirmed(&self) {
-        eprintln!("bridge: this computer's device is no longer the account's (unlink confirmed)");
-        if let Some(f) = self.unlinked.get() {
-            f();
-        }
-    }
-
-    /// The account signed in here does not have this computer's device (its list, or a re-bind's 404): an unlink only
-    /// when it is the account the device was paired with. Another account (or an install that never recorded its
-    /// account) erases nothing: the SPA's own screen ("This computer keeps someone else's screen time": Sign out, or
-    /// Erase this computer with a typed DELETE) is the choice. With the signed-in account not known yet, no judgement.
+    /// The account signed in here does not have this computer's device (its list, or a re-bind's 404): the page's own
+    /// Sign out unlinked it, or another device did. This computer erases nothing and calls nothing; the page registers
+    /// again.
     fn device_gone(&self) {
-        match (self.signed_in_account(), self.paired_account.get()) {
-            (None, _) => {}
-            (Some(a), Some(p)) if a == p => self.unlink_confirmed(),
-            _ => eprintln!("bridge: another account is signed in on a computer that holds an account's data: nothing erased"),
-        }
+        eprintln!("bridge: this computer's device is not on the account's list; nothing erased, the page registers again");
     }
 
     /// A device list (`DeviceView[]`) answered on this computer's own sign-in: learns the id of the device that is this
-    /// sign-in's (`current`); the id held not listed (an unlinked device never is) goes to [`Self::device_gone`].
+    /// sign-in's (`current`); the id held not listed (unlinked) goes to [`Self::device_gone`].
     fn judge_device_list(&self, body: &[u8]) {
         let Ok(serde_json::Value::Array(list)) = serde_json::from_slice::<serde_json::Value>(body) else { return };
         let ids: Vec<&str> = list.iter().filter_map(|d| d.get("id").and_then(|v| v.as_str())).collect();
@@ -699,7 +657,13 @@ impl Bridge {
         }
         let current = list.iter().find(|d| d.get("current").and_then(|c| c.as_bool()) == Some(true)).and_then(|d| d.get("id")?.as_str());
         match self.device_id.get() {
-            Some(known) if !ids.contains(&known.as_str()) => self.device_gone(),
+            Some(known) if !ids.contains(&known.as_str()) => {
+                self.device_gone();
+                // this sign-in's own device (a new registration after the page's Sign out and sign-in) is this computer's now
+                if let Some(c) = current {
+                    self.learn_device_id(c);
+                }
+            }
             Some(known) => {
                 // listed: the signed-in account is the one it belongs to (an install from before the paired account
                 // was kept, or a registration answered before the account was known, records it now)
@@ -727,25 +691,7 @@ impl Bridge {
         }
     }
 
-    /// Everything the bridge holds for this server goes: sync's token (its Credential Manager entry), a pairing's, the
-    /// cookies, and the device id. (Unlinked: the session they stand for is over anyway, and the device is gone.)
-    pub fn forget_all(&self) {
-        // the sign-in through accounts too: its session is ended on the server in the background (best effort; it is
-        // listed in Signed-in devices otherwise), its tokens go now
-        if let Some(a) = self.signin.get() {
-            let access = a.held_access();
-            a.forget();
-            if let Some(t) = access {
-                self.end_session_later(t);
-            }
-        }
-        self.forget_sign_in();
-        self.device_id.set(None);
-        self.paired_account.set(None);
-    }
-
-    /// The sign-in goes (sync's token, a pairing's, the cookies); the device id stays, so an unlink can still be told
-    /// from an ended session once the person signs in again.
+    /// The sign-in goes (sync's token, a pairing's, the cookies); the device id stays.
     pub fn forget_sign_in(&self) {
         self.forget(Slot::Device);
         self.retire_pairing(None);
@@ -1082,7 +1028,7 @@ impl Bridge {
         // the session cookie that goes on this call (PR #10 follow-up 6: its 401 speaks for that one only)
         let cookie_sent = if sent.is_none() && account_sent.is_none() && !omit { self.session_cookie(&url) } else { None };
         let ours = (sent.is_some() && slot == Some(Slot::Device)) || cookie_sent.is_some() || account_sent.is_some();
-        // the device calls whose answers say which device is this computer's (learnt, or confirmed unlinked)
+        // the device calls whose answers say which device is this computer's (learnt; a device off the list erases nothing)
         let devices_call = canonical_path(&path) == DEVICES_PATH;
         let rebind = method == reqwest::Method::POST && devices_call && body.as_deref().is_some_and(|b| contains_bytes(b, b"\"rebind\""));
         let client = if omit { &self.bare } else { &self.client };
@@ -1168,7 +1114,8 @@ impl Bridge {
         if status.is_success() && account_answer(&method, &path) && (own_sign_in || (!omit && page_sent.is_none())) {
             self.learn_account(&bytes);
         }
-        // the re-bind of this computer's device was refused as unknown: unlinked between the list and the re-bind
+        // the re-bind of this computer's device was refused as unknown: unlinked between the list and the re-bind. The
+        // answer goes to the page, which registers again; nothing is erased here
         if rebind && own_sign_in && status == reqwest::StatusCode::NOT_FOUND {
             self.device_gone();
         }
@@ -1232,7 +1179,7 @@ impl Bridge {
             let still_ours = if sent.is_some() { forgot } else { cookie_sent.is_some() && self.session_cookie(&self.base) == cookie_sent };
             let quiet = self.sign_outs.load(Ordering::SeqCst) == started && self.endings.load(Ordering::SeqCst) == endings_before;
             // Ruling 2026-12-01 (the SPA's own rule): that is not yet an unlink. This computer's sign-in goes (token and
-            // cookies), the app locks the vault and asks to sign in; nothing is erased until the unlink is confirmed
+            // cookies) and the app asks to sign in again; nothing is erased (a device no longer on the list erases nothing here either; the page registers again)
             if ours && still_ours && quiet && is_sync_call(&path) {
                 self.forget_sign_in();
                 if let Some(f) = self.session_ended.get() {
@@ -1448,7 +1395,9 @@ mod tests {
     }
 
     #[test]
-    fn default_base_is_the_homelab_snapshot() {
+    fn default_base_is_wellbeing_host() {
+        // My Digital Well Being's address on the snapshot
+        assert_eq!(DEFAULT_API_BASE, "https://homelab.tail38d2ad.ts.net:8445");
         assert_eq!(resolve_base(None).as_str(), "https://homelab.tail38d2ad.ts.net:8445/");
     }
 
@@ -2505,14 +2454,14 @@ mod tests {
     #[test]
     fn a_401_on_sync_signs_this_computer_out_and_erases_nothing() {
         // Ruling 2026-12-01: a password change or an ended session (401 on sync, the device still listed) forgets this
-        // computer's sign-in (token, cookies) and asks to sign in (the session-ended hook: the app locks the vault); the
-        // device id stays and nothing is wiped (the unlinked hook never runs on a 401)
+        // computer's sign-in (token, cookies) and asks to sign in (the session-ended hook reloads the start page); the
+        // device id stays and nothing is erased
         let f = fake(vec![(401, b"{}".to_vec()); 6]);
         let disk = Shared::default();
         let ids = Shared::default();
         ids.set(Some("dev-this-computer".into()));
         let b = Bridge::with_stores(f.base.clone(), Box::new(disk.clone()), Box::new(ids.clone()));
-        let (ended, wiped) = (counting(&b), counting_unlinked(&b));
+        let ended = counting(&b);
         let count = || ended.load(Ordering::SeqCst);
         // nothing of this computer's on it: a sign-in page's 401
         run(b.send(req("GET", "/api/relay/batches", &[], None))).unwrap();
@@ -2541,7 +2490,6 @@ mod tests {
         run(b.send(req("GET", &url, &[("Authorization", "Bearer held-by-the-app")], None))).unwrap();
         assert_eq!(count(), 3);
         assert_eq!(header_of(&f.seen.lock().unwrap()[5], "authorization").as_deref(), Some("Bearer device-secret-r3"));
-        assert_eq!(wiped.load(Ordering::SeqCst), 0, "a 401 is not an unlink");
         assert_eq!(ids.get().as_deref(), Some("dev-this-computer"), "the device id stays for the check after sign-in");
     }
 
@@ -2564,20 +2512,21 @@ mod tests {
         disk.set(Some("device-secret-L".into()));
         let ids = Shared::default();
         let b = Bridge::with_stores(f.base.clone(), Box::new(disk), Box::new(ids.clone()));
-        let wiped = counting_unlinked(&b);
+        let ended = counting(&b);
         run(b.send(req("POST", "/api/devices", &[], Some(br#"{"name":"PC","kind":"desktop"}"#)))).unwrap();
         assert_eq!(ids.get().as_deref(), Some("dev-registered"));
         run(b.send(req("GET", "/api/devices", &[], None))).unwrap();
         // signed in again elsewhere: listed, not current (a re-bind is due): still this computer's, nothing wiped
         run(b.send(req("GET", "/api/devices", &[], None))).unwrap();
         assert_eq!(ids.get().as_deref(), Some("dev-registered"));
-        assert_eq!(wiped.load(Ordering::SeqCst), 0);
+        assert_eq!(ended.load(Ordering::SeqCst), 0);
     }
 
     #[test]
-    fn an_unlink_is_confirmed_by_the_list_without_this_device_or_a_404_rebind() {
-        // Ruling 2026-12-01: after signing in, this device missing from GET /api/devices, or the re-bind answering 404.
-        // The list is judged only on the account the device was paired with (signed in as it: its /api/auth/me first)
+    fn an_unlinked_device_erases_nothing_on_this_computer() {
+        // wellbeing role: the page's own Sign out unlinks its device, and another device can unlink it. Signed in, a list
+        // without this computer's device id, or a re-bind answering 404: nothing is called, nothing is erased; the page
+        // registers again
         for (status, answer, call) in [
             (200, device_list(&[("dev-phone", false), ("dev-new-browser", true)]), ("GET", None)),
             (404, br#"{"code":"not_found"}"#.to_vec(), ("POST", Some(br#"{"name":"PC","kind":"desktop","rebind":{"deviceId":"dev-this","at":1,"sig":"x"}}"#.as_slice()))),
@@ -2588,52 +2537,65 @@ mod tests {
             let (ids, accounts) = (Shared::default(), Shared::default());
             ids.set(Some("dev-this".into()));
             accounts.set(Some("u-paired".into()));
-            let b = Bridge::with_account_store(f.base.clone(), Box::new(disk), Box::new(ids), Box::new(accounts));
-            let (ended, wiped) = (counting(&b), counting_unlinked(&b));
+            let b = Bridge::with_account_store(f.base.clone(), Box::new(disk.clone()), Box::new(ids), Box::new(accounts));
+            let ended = counting(&b);
             run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap();
-            run(b.send(req(call.0, "/api/devices", &[], call.1))).unwrap();
-            assert_eq!(wiped.load(Ordering::SeqCst), 1, "{} {status}", call.0);
-            assert_eq!(ended.load(Ordering::SeqCst), 0);
+            let r = run(b.send(req(call.0, "/api/devices", &[], call.1))).unwrap();
+            assert_eq!(r.status, status);
+            assert_eq!(ended.load(Ordering::SeqCst), 0, "{} {status}: the session-ended hook ran", call.0);
+            assert_eq!(disk.get().as_deref(), Some("device-secret-U"), "{} {status}: the sign-in was forgotten", call.0);
         }
     }
 
     #[test]
-    fn nothing_but_this_computers_own_sign_in_confirms_an_unlink() {
-        // a list with no sign-in of this computer's on it, a list that isn't one, a 404 that isn't a re-bind's, or no
-        // device id known yet: no judgement
-        let not_listed = device_list(&[("dev-other", false)]);
+    fn a_sign_out_and_sign_in_again_erases_nothing() {
+        // the page's own Sign out unlinks its device; the next sign-in registers a new one (the list has only it)
         let f = fake(vec![
-            (200, not_listed.clone()),
-            (200, br#"{"devices":[]}"#.to_vec()),
-            (404, vec![]),
-            (200, not_listed.clone()),
+            (200, device_list(&[("dev-a", true)])),
+            (200, device_list(&[("dev-b", true)])),
         ]);
         let disk = Shared::default();
+        disk.set(Some("device-secret-S".into()));
         let ids = Shared::default();
-        ids.set(Some("dev-this".into()));
         let b = Bridge::with_stores(f.base.clone(), Box::new(disk.clone()), Box::new(ids.clone()));
-        let wiped = counting_unlinked(&b);
-        run(b.send(req("GET", "/api/devices", &[], None))).unwrap(); // nobody signed in here
-        disk.set(Some("device-secret-N".into()));
+        let ended = counting(&b);
         run(b.send(req("GET", "/api/devices", &[], None))).unwrap();
-        run(b.send(req("POST", "/api/devices", &[], Some(br#"{"name":"PC","kind":"desktop"}"#)))).unwrap();
-        ids.set(None);
+        assert_eq!(ids.get().as_deref(), Some("dev-a"));
         run(b.send(req("GET", "/api/devices", &[], None))).unwrap();
-        assert_eq!(wiped.load(Ordering::SeqCst), 0);
+        assert_eq!(ids.get().as_deref(), Some("dev-b"), "the new registration is this computer's now");
+        assert_eq!(ended.load(Ordering::SeqCst), 0);
+        assert_eq!(disk.get().as_deref(), Some("device-secret-S"), "the sign-in was forgotten");
+    }
+
+    #[test]
+    fn a_403_pkce_claimer_reaches_the_page_untouched() {
+        let body = br#"{"status":403,"code":"pkce_claimer","detail":"x"}"#;
+        let f = fake(vec![(403, body.to_vec())]);
+        let disk = Shared::default();
+        disk.set(Some("device-secret-K".into()));
+        let b = Bridge::with_store(f.base.clone(), Box::new(disk.clone()));
+        let ended = counting(&b);
+        b.jar.add_cookie_str("ols_session=browser; Path=/", &f.base);
+        let r = run(b.send(req("POST", "/api/pair/p-1/approve", &[], Some(b"{}")))).unwrap();
+        assert_eq!(r.status, 403);
+        assert_eq!(text(&r).as_bytes(), body);
+        assert_eq!(ended.load(Ordering::SeqCst), 0);
+        assert_eq!(disk.get().as_deref(), Some("device-secret-K"), "a 403 forgot the sign-in");
+        assert!(b.has_session_cookie(&f.base), "a 403 ended the session");
     }
 
     /// A bridge with this computer's device `dev-this` paired with account `paired` (none: an install from before the
-    /// account was recorded), signed in with a token; its unlinked and switched hooks count.
+    /// account was recorded), signed in with a token; its session-ended hook counts.
     type Counter = Arc<std::sync::atomic::AtomicU32>;
-    fn paired_bridge(f: &Fake, paired: Option<&str>) -> (Bridge, Shared, Shared, Counter, Counter) {
+    fn paired_bridge(f: &Fake, paired: Option<&str>) -> (Bridge, Shared, Shared, Counter) {
         let disk = Shared::default();
         disk.set(Some("device-secret-A".into()));
         let (ids, accounts) = (Shared::default(), Shared::default());
         ids.set(Some("dev-this".into()));
         accounts.set(paired.map(str::to_string));
         let b = Bridge::with_account_store(f.base.clone(), Box::new(disk), Box::new(ids.clone()), Box::new(accounts.clone()));
-        let (wiped, switched) = (counting_unlinked(&b), counting_switched(&b));
-        (b, ids, accounts, wiped, switched)
+        let ended = counting(&b);
+        (b, ids, accounts, ended)
     }
     fn me(id: &str) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({"id": id, "email": format!("{id}@example.invalid")})).unwrap()
@@ -2650,104 +2612,29 @@ mod tests {
         run(b.send(req("POST", "/api/devices", &[], Some(br#"{"name":"PC","kind":"desktop"}"#)))).unwrap();
         assert_eq!(ids.get().as_deref(), Some("dev-registered"));
         assert_eq!(accounts.get().as_deref(), Some("u-alice"));
-        b.forget_all();
-        assert_eq!(accounts.get(), None, "the wipe forgets the paired account with the device id");
     }
 
     #[test]
-    fn the_same_account_without_this_device_is_an_unlink() {
-        let f = fake(vec![(200, me("u-alice")), (200, device_list(&[("dev-phone", true)]))]);
-        let (b, _, _, wiped, _) = paired_bridge(&f, Some("u-alice"));
-        run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap();
-        run(b.send(req("GET", "/api/devices", &[], None))).unwrap();
-        assert_eq!(wiped.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn another_account_erases_nothing() {
-        // review of PR #14: after a 401 the device id stays; signing in as a different account, whose list never has
-        // this computer's device, must not wipe the first account's unsynced data. Nor an install from before the
-        // paired account was recorded (it can't tell), nor a list before the account is known. The choice is the SPA's
-        // own other-account screen (AccountGate shows it before any device call)
-        for paired in [Some("u-alice"), None] {
-            let f = fake(vec![(200, device_list(&[("dev-bob-phone", false)])), (200, me("u-bob")), (200, device_list(&[("dev-bob-phone", false), ("dev-bob-new", true)]))]);
-            let (b, ids, accounts, wiped, switched) = paired_bridge(&f, paired);
-            run(b.send(req("GET", "/api/devices", &[], None))).unwrap();
-            run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap();
-            run(b.send(req("GET", "/api/devices", &[], None))).unwrap();
-            assert_eq!(wiped.load(Ordering::SeqCst), 0, "{paired:?}: wiped another account's computer");
-            assert_eq!(switched.load(Ordering::SeqCst), 0);
-            assert_eq!(ids.get().as_deref(), Some("dev-this"), "the other account's current device was taken for this one");
-            assert_eq!(accounts.get().as_deref(), paired);
-        }
-    }
-
-    #[test]
-    fn another_accounts_404_rebind_erases_nothing_either() {
-        let f = fake(vec![(200, me("u-bob")), (404, br#"{"code":"not_found"}"#.to_vec())]);
-        let (b, _, _, wiped, _) = paired_bridge(&f, Some("u-alice"));
-        run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap();
-        let rebind = br#"{"name":"PC","kind":"desktop","rebind":{"deviceId":"dev-this","at":1,"sig":"x"}}"#;
-        run(b.send(req("POST", "/api/devices", &[], Some(rebind)))).unwrap();
-        assert_eq!(wiped.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn the_account_is_forgotten_with_the_sign_in() {
-        // a later list must not be judged on the account of a sign-in that has ended
-        let f = fake(vec![(200, me("u-alice")), (200, device_list(&[("dev-phone", true)]))]);
-        let (b, _, _, wiped, _) = paired_bridge(&f, Some("u-alice"));
-        run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap();
-        b.forget_sign_in();
-        b.device.set(Some("device-secret-A2".into()));
-        run(b.send(req("GET", "/api/devices", &[], None))).unwrap();
-        assert_eq!(wiped.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn erase_and_continue_clears_the_old_accounts_leftovers_and_keeps_the_new_sign_in() {
-        // the SPA's other-account screen erased the page's data and set up anew; the new account registers this
-        // computer: the native side's leftovers of the old account go (switched hook), its sign-in stays, and the
-        // device is now the new account's
+    fn another_account_on_this_computer_erases_nothing() {
+        // another account signs in (its list never has this computer's device), registers anew: no hook, the sign-in
+        // stays, the device id and account are the new registration's
         let f = fake(vec![(200, me("u-bob")), (200, device_list(&[("dev-bob-phone", true)])), (201, br#"{"id":"dev-bob-pc","kind":"desktop","current":true}"#.to_vec())]);
-        let (b, ids, accounts, wiped, switched) = paired_bridge(&f, Some("u-alice"));
+        let (b, ids, accounts, ended) = paired_bridge(&f, Some("u-alice"));
         run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap();
         run(b.send(req("GET", "/api/devices", &[], None))).unwrap();
         run(b.send(req("POST", "/api/devices", &[], Some(br#"{"name":"PC","kind":"desktop"}"#)))).unwrap();
-        assert_eq!((wiped.load(Ordering::SeqCst), switched.load(Ordering::SeqCst)), (0, 1));
+        assert_eq!(ended.load(Ordering::SeqCst), 0);
         assert_eq!((ids.get().as_deref(), accounts.get().as_deref()), (Some("dev-bob-pc"), Some("u-bob")));
         assert_eq!(b.device.get().as_deref(), Some("device-secret-A"), "the new sign-in stays");
     }
 
     #[test]
-    fn the_same_account_registering_again_is_no_switch() {
-        let f = fake(vec![(200, me("u-alice")), (200, br#"{"id":"dev-this","kind":"desktop","current":true}"#.to_vec())]);
-        let (b, _, _, _, switched) = paired_bridge(&f, Some("u-alice"));
-        run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap();
-        run(b.send(req("POST", "/api/devices", &[], Some(br#"{"name":"PC","kind":"desktop"}"#)))).unwrap();
-        assert_eq!(switched.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
     fn an_older_install_records_its_account_from_a_list_that_has_this_device() {
-        let f = fake(vec![(200, me("u-alice")), (200, device_list(&[("dev-this", true)])), (200, device_list(&[("dev-phone", true)]))]);
-        let (b, _, accounts, wiped, _) = paired_bridge(&f, None);
+        let f = fake(vec![(200, me("u-alice")), (200, device_list(&[("dev-this", true)]))]);
+        let (b, _, accounts, _) = paired_bridge(&f, None);
         run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap();
         run(b.send(req("GET", "/api/devices", &[], None))).unwrap();
         assert_eq!(accounts.get().as_deref(), Some("u-alice"));
-        // and a real unlink of it later still wipes
-        run(b.send(req("GET", "/api/devices", &[], None))).unwrap();
-        assert_eq!(wiped.load(Ordering::SeqCst), 1);
-    }
-
-    /// A bridge whose switched hook counts.
-    fn counting_switched(b: &Bridge) -> Arc<std::sync::atomic::AtomicU32> {
-        let hits = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let h = hits.clone();
-        b.on_switched(Box::new(move || {
-            h.fetch_add(1, Ordering::SeqCst);
-        }));
-        hits
     }
 
     /// A bridge whose session-ended hook counts.
@@ -2759,14 +2646,29 @@ mod tests {
         }));
         hits
     }
-    /// A bridge whose unlinked hook counts.
-    fn counting_unlinked(b: &Bridge) -> Arc<std::sync::atomic::AtomicU32> {
-        let hits = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let h = hits.clone();
-        b.on_unlinked(Box::new(move || {
-            h.fetch_add(1, Ordering::SeqCst);
-        }));
-        hits
+
+    #[test]
+    fn nothing_in_the_app_wipes_the_page_or_the_native_records_on_an_unlink() {
+        // wellbeing role: the page's store may be the only copy of the person's screen time
+        let sources = [
+            ("lib.rs", include_str!("lib.rs")),
+            ("bridge.rs", include_str!("bridge.rs")),
+            ("revoke.rs", include_str!("revoke.rs")),
+            ("tracking.rs", include_str!("tracking.rs")),
+        ];
+        let needles = [
+            concat!("revoke", "::", "revoke"),
+            concat!("revoke", "::", "switched"),
+            concat!("clear_all", "_browsing_data"),
+            concat!("ClearBrowsing", "DataAll"),
+            concat!("on_", "unlinked"),
+            concat!("on_", "switched"),
+        ];
+        for (name, src) in sources {
+            for n in needles {
+                assert!(!src.contains(n), "{name} still has {n}");
+            }
+        }
     }
     fn race_routes() -> Vec<(&'static str, u16, Vec<u8>)> {
         vec![("GET /api/relay/batches", 401, b"{}".to_vec()), ("POST /api/auth/logout", 204, vec![]), ("DELETE /api/auth/session", 204, vec![])]

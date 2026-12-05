@@ -35,7 +35,7 @@ pub const DAY_MS: i64 = 86_400_000;
 /// At most this many sessions wait for the page; older ones go first (their hours stay counted).
 pub const MAX_PENDING_SESSIONS: usize = 5_000;
 /// What the person is told the tracker records (the permission screen says exactly this).
-pub const NOTICE: &str = "OneLifeStack notes which app is in front and for how long: the program's file name and its \
+pub const NOTICE: &str = "My Digital Well Being notes which app is in front and for how long: the program's file name and its \
 product name. It never records window titles, what is on your screen or what you type.";
 
 /// The app in front: `id` is the exe file name in lower case (`chrome.exe`), `name` its product name (`Google Chrome`).
