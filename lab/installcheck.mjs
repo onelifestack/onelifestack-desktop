@@ -385,8 +385,11 @@ if (!oldSetup || !newSetup || !existsSync(oldSetup) || !existsSync(newSetup) || 
   process.exit(2);
 }
 for (const [key, name] of [[OLD_KEY, OLD_NAME], [NEW_KEY, NEW_NAME]]) {
-  if (installed(key)) {
-    console.error(`${name} is installed for this Windows user already (${key}): not touching it. Nothing was run.`);
+  const there = installed(key);
+  if (there) {
+    console.error(
+      `${name} ${there.DisplayVersion ?? "(no version)"} is installed for this Windows user already (${key}, in ${there.InstallLocation ?? "an unknown folder"}): not touching it. Nothing was run. Run this check as a Windows user that has never had the app.`,
+    );
     process.exit(2);
   }
 }
@@ -410,7 +413,8 @@ const newV = versionOf(newSetup);
 mkdirSync(scratch, { recursive: true });
 // where the installed apps keep their own data (never written or deleted here): its top-level entries now
 const ownData = join(process.env.LOCALAPPDATA ?? "", "com.onelifestack.desktop");
-const listOwnData = () => (existsSync(ownData) ? readdirSync(ownData).sort() : null);
+// open-files is the app's own scratch folder (made when a file is opened, emptied at start and Quit): not data
+const listOwnData = () => (existsSync(ownData) ? readdirSync(ownData).filter((f) => f !== "open-files").sort() : null);
 const ownDataBefore = listOwnData();
 // issue #19: Credential Manager is this Windows user's, the owner's: the lab build keeps its targets under the lab's
 // prefix (deleted at the end), and settings the installed release builds create in this run go too
