@@ -11,7 +11,8 @@ Preview builds only, unsigned (no code signing, no update signing), until the ow
    SHA-256), opens it, uninstalls it. It refuses to run where OneLifeStack or My Digital Well Being is installed, or
    the app's own tokens are in Credential Manager: use a Windows user that has never had the app. Results in STATUS.md.
    **0.3.0 (the rename) ships only after** `--old OneLifeStack_0.1.2_x64-setup.exe --new "My Digital Well
-   Being_0.3.0_x64-setup.exe" --signin-exe <lab exe>` passes: it is what proves `windows/hooks.nsh` removes the old copy.
+   Being_0.3.0_x64-setup.exe" --lab-exe <0.1.2 lab exe> --signin-exe <0.3.0 lab exe>` passes: the in-app update path
+   is what `windows/hooks.nsh` has to survive (the old app quits just after starting the installer).
 4. **Draft pre-release (CI):** Actions → Build → Run workflow (or a `v<version>` tag, the owner's) builds the installer
    and puts it in a **draft** pre-release `v<version>`, never marked Latest. A draft is seen by nobody but the repo's
    people, so installed apps find it only once the owner publishes it (as a pre-release) in GitHub's Releases page.

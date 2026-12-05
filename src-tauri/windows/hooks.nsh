@@ -6,10 +6,13 @@
 ; removes the old copy by hand.
 ;
 ; Why not run the old uninstaller: it can be told to delete the person's app data (the WebView's folder named after
-; the app's identifier), and that must survive the rename. So this only deletes the old program files, shortcuts and
-; registry entries, one by one, and never a whole folder tree, never the app's data folders, and it starts no program.
+; the app's identifier), and that must survive the rename. So this deletes the old program files (the uninstaller's
+; file too, without ever running it), shortcuts and registry entries, one by one, and never a whole folder tree, never
+; the app's data folders, and it starts no program.
 ;
-; If the old copy is still running its exe can't be deleted: then nothing is touched, and the next install tries again.
+; The in-app update starts this installer and only then quits, so the old exe may still be in use for a moment: its
+; delete is tried for up to 15 s. If it still can't go (the old copy is running), the old copy is left whole, with its
+; entry and shortcuts (the new copy's shortcuts are made already), and the next install tries again.
 
 !macro NSIS_HOOK_POSTINSTALL
   ; where the old copy lives (Tauri wrote it, quoted or not)
@@ -30,10 +33,8 @@
   StrCmp $R1 "\" 0 +2
     StrCpy $R3 $R3 -1
 
-  ; nothing to do: no old copy, or this very folder (both builds' program is onelifestack-desktop.exe, so a file there
-  ; can't tell the old copy from this one: only the folder can)
+  ; nothing to do: no old copy
   StrCmp $R0 "" ols_old_copy_done
-  StrCmp $R0 $R3 ols_old_copy_done
 
   ; An update (/UPDATE) makes no shortcuts of its own for a renamed product, and the old ones are removed below. So
   ; first give the new copy its Start menu shortcut (it carries the id Windows toasts need), and a desktop one if the
@@ -51,7 +52,13 @@
     !insertmacro SetLnkAppUserModelId "$DESKTOP\${PRODUCTNAME}.lnk"
   ols_old_no_desktop:
 
-  ; its program files, by exact name; a file that isn't there is fine
+  ; the same folder: its files are this copy's now (both builds' program is onelifestack-desktop.exe, so a file there
+  ; can't tell the old copy from this one: only the folder can). Only the old registration goes.
+  StrCmp $R0 $R3 ols_old_registration
+
+  ; its program files, by exact name; a file that isn't there is fine. Tried every 0.5 s, 30 times.
+  StrCpy $R1 0
+  ols_old_exe_retry:
   ClearErrors
   IfFileExists "$R0\OneLifeStack.exe" 0 ols_old_no_exe_1
     Delete "$R0\OneLifeStack.exe"
@@ -59,14 +66,21 @@
   IfFileExists "$R0\onelifestack-desktop.exe" 0 ols_old_no_exe_2
     Delete "$R0\onelifestack-desktop.exe"
   ols_old_no_exe_2:
-  ; a delete failed: the old copy is running. Leave everything as it is.
-  IfErrors ols_old_copy_done
+  IfErrors 0 ols_old_exe_gone
+    IntOp $R1 $R1 + 1
+    ; still running after 15 s: leave everything as it is
+    IntCmp $R1 30 ols_old_copy_done 0 ols_old_copy_done
+    Sleep 500
+    Goto ols_old_exe_retry
+  ols_old_exe_gone:
 
-  ClearErrors
+  ; the program is gone: its uninstaller file goes too (never run). If that one delete fails, the stray file is
+  ; harmless once nothing points at it, so the registration still goes.
   Delete "$R0\uninstall.exe"
-  IfErrors ols_old_copy_done
   ; only goes if the folder is empty now
   RMDir "$R0"
+
+  ols_old_registration:
   Delete "$SMPROGRAMS\OneLifeStack.lnk"
   Delete "$DESKTOP\OneLifeStack.lnk"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\OneLifeStack"

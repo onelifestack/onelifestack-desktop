@@ -316,8 +316,16 @@ mod tests {
         assert!(make_start < set_id && set_id < del_old, "the new shortcut exists before the old one is deleted");
         // both builds' program is onelifestack-desktop.exe: a file can't tell the folders apart (re-review of fix 1)
         assert!(!hook.contains(r#"IfFileExists "$R0\${MAINBINARYNAME}.exe""#), "a guard on the shared exe name would skip every real update");
-        assert!(hook.find("StrCmp $R0 $R3").unwrap() < make_start, "the same-folder skip (trailing backslashes trimmed) comes first");
-        assert!(guard < del_old && guard < hook.find(r#"Delete "$R0\uninstall.exe""#).unwrap());
+        // the same folder (trailing backslashes trimmed) skips only the file deletes: shortcuts first, registration after
+        let same = hook.find("StrCmp $R0 $R3 ols_old_registration").expect("the same-folder check");
+        let first_file = hook.find(r#"Delete "$R0\"#).expect("deletes the old files");
+        let registration = hook.find("ols_old_registration:").expect("the registration step");
+        assert!(set_id < same && same < first_file && first_file < registration && registration < del_old);
+        // the in-app update quits the old app just after starting this installer: a bounded wait, then leave it whole
+        let wait = hook.find("Sleep 500").expect("waits for the old app to quit");
+        assert!(hook.contains("IntCmp $R1 30 ols_old_copy_done"), "the wait is bounded");
+        assert!(first_file < guard && guard < wait && wait < hook.find(r#"Delete "$R0\uninstall.exe""#).unwrap());
+        assert!(guard < del_old);
         assert_eq!(
             conf()["bundle"]["windows"]["nsis"]["installerHooks"],
             "windows/hooks.nsh",

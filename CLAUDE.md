@@ -49,8 +49,8 @@ Classic (white, blue `#1a73e8`, dark follows Windows). `desktop-pipeline` skill,
 - `src-tauri/src/desktop.js` (after bridge.js, before the SPA): `Notification` becomes a Windows toast (`toast.rs`)
   with the page pop-up's buttons, and a press presses that button; Windows input reaches the SPA's activity as a
   window `mousemove` (`presence.rs`); `olsnetwork` from bridge.js shows the "Offline" note. Tested by `npm run test:js`.
-- `src-tauri/windows/hooks.nsh`: after install, removes the old "OneLifeStack" copy (its exe, uninstaller, shortcuts,
-  uninstall entry, Run value; never app data, never its uninstaller) once the new shortcut exists. Proof: installcheck.
+- `src-tauri/windows/hooks.nsh`: after install, removes the old "OneLifeStack" copy (exe, uninstaller file (never run),
+  shortcuts, uninstall entry, Run value; never app data) once the new shortcut exists. installcheck: not run yet (STATUS).
 - `src-tauri/src/revoke.rs`: a 401 on a sync call (`/api/relay/…`, `/api/devices…`) with this computer's token or cookie
   forgets the sign-in and reloads; nothing native erases anything (an unlinked device: the page registers again).
 - Capabilities (app manifest in `build.rs`): the window gets only `allow-` `api-fetch`, `open-file`, `tracker-take`,

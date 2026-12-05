@@ -490,7 +490,7 @@ pub struct Bridge {
     signed_out: Mutex<()>,
     /// called when sync's calls are refused with this computer's sign-in on them (401): the session ended (signed out
     /// elsewhere, a password change, or an unlink). Its token and cookies are forgotten here; the app
-    /// locks the vault and asks to sign in, and erases nothing (Ruling 2026-12-01, the SPA's own rule; revoke.rs)
+    /// reloads the start page to sign in again, and erases nothing (revoke::sign_in_again)
     session_ended: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// this computer's device id on the server, learnt from its registration and the device list (`current`); only
     /// kept, no decision rests on it (a device off the list erases nothing)
@@ -1179,7 +1179,7 @@ impl Bridge {
             let still_ours = if sent.is_some() { forgot } else { cookie_sent.is_some() && self.session_cookie(&self.base) == cookie_sent };
             let quiet = self.sign_outs.load(Ordering::SeqCst) == started && self.endings.load(Ordering::SeqCst) == endings_before;
             // Ruling 2026-12-01 (the SPA's own rule): that is not yet an unlink. This computer's sign-in goes (token and
-            // cookies), the app locks the vault and asks to sign in; nothing is erased (a device no longer on the list erases nothing here either; the page registers again)
+            // cookies) and the app asks to sign in again; nothing is erased (a device no longer on the list erases nothing here either; the page registers again)
             if ours && still_ours && quiet && is_sync_call(&path) {
                 self.forget_sign_in();
                 if let Some(f) = self.session_ended.get() {
@@ -2454,7 +2454,7 @@ mod tests {
     #[test]
     fn a_401_on_sync_signs_this_computer_out_and_erases_nothing() {
         // Ruling 2026-12-01: a password change or an ended session (401 on sync, the device still listed) forgets this
-        // computer's sign-in (token, cookies) and asks to sign in (the session-ended hook: the app locks the vault); the
+        // computer's sign-in (token, cookies) and asks to sign in (the session-ended hook reloads the start page); the
         // device id stays and nothing is erased
         let f = fake(vec![(401, b"{}".to_vec()); 6]);
         let disk = Shared::default();

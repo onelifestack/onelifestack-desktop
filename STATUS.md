@@ -2,10 +2,12 @@
 ## Phase 2c (0.3.0, `feat/issue-26`): the desktop app becomes My Digital Well Being
 - **Not run, and it gates every 0.3.0 installer:** the update proof (0.1.2 → 0.3.0, `installcheck`). It refused, as it
   should: your own OneLifeStack 0.1.2 is installed for this Windows user (`%LOCALAPPDATA%\OneLifeStack`), and nothing
-  touched it. Run it as a Windows user that has never had the app (no install, no `com.onelifestack.desktop/` tokens):
-  `npm run build:lab`, then `npm run installcheck -- --old OneLifeStack_0.1.2_x64-setup.exe --new "My Digital Well
-  Being_0.3.0_x64-setup.exe" --signin-exe target/debug/onelifestack-desktop.exe`. The installer hook has only passed its
-  source test so far. **Give nobody a 0.3.0 installer, and don't update your own copy, until that run passes.**
+  touched it. Run it as a Windows user that has never had the app (no install, no `com.onelifestack.desktop/` tokens),
+  with a lab exe of each version (`npm run build:lab` in a 0.1.2 checkout, e408e48, and here): `npm run installcheck --
+  --old OneLifeStack_0.1.2_x64-setup.exe --new "My Digital Well Being_0.3.0_x64-setup.exe" --lab-exe <0.1.2 lab exe>
+  --signin-exe <0.3.0 lab exe>`. `--lab-exe` makes the update the app's own way (the old app starts the installer, then
+  quits), the path the hook's 15 s wait is for; without it the run does not cover that. The hook has only passed its
+  source test and compiled. **Give nobody a 0.3.0 installer, and don't update your own copy, until that run passes.**
 - SPA pinned at onelifestack-app 96ef6c23, built for the wellbeing role (`VITE_OLS_WELLBEING_HOST=tauri.localhost`,
   the window's own host; accounts/SSO hosts left empty so sign-in stays the native browser sign-in). Plain everyday
   store (`onelifestack-wellbeing-<userId>`), no vault, no recovery code, sync off until the page turns it on.
@@ -15,8 +17,9 @@
 - **Renamed install:** NSIS names the folder, uninstall entry and shortcuts after the product, so an update would leave a
   second copy. `src-tauri/windows/hooks.nsh` (after install): finds the old "OneLifeStack" entry's folder; if it's
   another folder, gives the new copy its Start menu shortcut (and a desktop one if the old had one), deletes the old
-  exe (stops if it's running), its uninstaller, the empty folder, the old shortcuts, uninstall entry and autostart
-  value. Never the old uninstaller, never a folder tree, never app data.
+  exe (tried for 15 s; if the old app still runs, the old copy stays whole), its uninstaller's file (never run), the
+  empty folder, the old shortcuts, uninstall entry and autostart value. Never a folder tree, never app data. A
+  taskbar pin of the old app breaks (pin the new one again).
 - **Your call: the screen time in the old vault is kept, not moved.** The vault (`onelifestack-vault`, IndexedDB in the
   same WebView data) stays untouched, but the new page doesn't show it: reading it needs the vault opened once with
   your passkey or recovery code, by import code the app repo doesn't have. Until that ships, pre-update history is
