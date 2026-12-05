@@ -309,6 +309,14 @@ mod tests {
         let guard = hook.find("IfErrors").expect("a guard on the deletes");
         let first_key = hook.find("DeleteRegKey").expect("removes the old registration");
         assert!(guard < first_key, "IfErrors comes before the DeleteRegKeys");
+        // the new copy gets its shortcut (with the toast id) before the old shortcut goes, and the new folder is never "old"
+        let make_start = hook.find(r#"CreateShortcut "$SMPROGRAMS\${PRODUCTNAME}.lnk""#).expect("creates the Start menu shortcut");
+        let set_id = hook.find(r#"SetLnkAppUserModelId "$SMPROGRAMS\${PRODUCTNAME}.lnk""#).expect("gives it the toast id");
+        let del_old = hook.find(r#"Delete "$SMPROGRAMS\OneLifeStack.lnk""#).expect("removes the old shortcut");
+        assert!(make_start < set_id && set_id < del_old, "the new shortcut exists before the old one is deleted");
+        assert!(hook.contains(r#"IfFileExists "$R0\${MAINBINARYNAME}.exe""#), "the new program's folder is skipped");
+        assert!(hook.find("StrCmp $R0 $INSTDIR").unwrap() < make_start, "the same-folder skip comes first");
+        assert!(guard < del_old && guard < hook.find(r#"Delete "$R0\uninstall.exe""#).unwrap());
         assert_eq!(
             conf()["bundle"]["windows"]["nsis"]["installerHooks"],
             "windows/hooks.nsh",

@@ -24,6 +24,24 @@
   ; nothing to do: no old copy, or this very folder
   StrCmp $R0 "" ols_old_copy_done
   StrCmp $R0 $INSTDIR ols_old_copy_done
+  ; the same folder spelled another way: the new program is there, so it is not an old copy
+  IfFileExists "$R0\${MAINBINARYNAME}.exe" ols_old_copy_done
+
+  ; An update (/UPDATE) makes no shortcuts of its own for a renamed product, and the old ones are removed below. So
+  ; first give the new copy its Start menu shortcut (it carries the id Windows toasts need), and a desktop one if the
+  ; old copy had one.
+  StrCpy $R2 "0"
+  IfFileExists "$DESKTOP\OneLifeStack.lnk" 0 +2
+    StrCpy $R2 "1"
+  IfFileExists "$SMPROGRAMS\${PRODUCTNAME}.lnk" ols_old_have_start 0
+    CreateShortcut "$SMPROGRAMS\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+    !insertmacro SetLnkAppUserModelId "$SMPROGRAMS\${PRODUCTNAME}.lnk"
+  ols_old_have_start:
+  StrCmp $R2 "1" 0 ols_old_no_desktop
+  IfFileExists "$DESKTOP\${PRODUCTNAME}.lnk" ols_old_no_desktop 0
+    CreateShortcut "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+    !insertmacro SetLnkAppUserModelId "$DESKTOP\${PRODUCTNAME}.lnk"
+  ols_old_no_desktop:
 
   ; its program files, by exact name; a file that isn't there is fine
   ClearErrors
@@ -36,7 +54,9 @@
   ; a delete failed: the old copy is running. Leave everything as it is.
   IfErrors ols_old_copy_done
 
+  ClearErrors
   Delete "$R0\uninstall.exe"
+  IfErrors ols_old_copy_done
   ; only goes if the folder is empty now
   RMDir "$R0"
   Delete "$SMPROGRAMS\OneLifeStack.lnk"
