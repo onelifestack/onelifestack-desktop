@@ -60,6 +60,35 @@ export function deleteUnder(prefix) {
   }
 }
 
+/** Writes a generic credential under LAB_PREFIX only, as the app does (UTF-8 blob, which cmdkey can't write: it stores
+ * UTF-16). For planting a made-up secret a lab build then reads. The secret goes through the environment, never the
+ * command line. */
+export function writeLabCredential(target, secret) {
+  if (!target.startsWith(LAB_PREFIX)) throw new Error(`not writing ${target}: only under ${LAB_PREFIX}`);
+  const ps = `Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices; using System.Text;
+public static class LabCred {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  struct CREDENTIAL { public int Flags; public int Type; public string TargetName; public string Comment; public long LastWritten;
+    public int CredentialBlobSize; public IntPtr CredentialBlob; public int Persist; public int AttributeCount; public IntPtr Attributes;
+    public string TargetAlias; public string UserName; }
+  [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool CredWriteW(ref CREDENTIAL c, int flags);
+  public static bool Write(string target, string secret) {
+    byte[] b = Encoding.UTF8.GetBytes(secret);
+    IntPtr p = Marshal.AllocHGlobal(b.Length);
+    try {
+      Marshal.Copy(b, 0, p, b.Length);
+      var c = new CREDENTIAL { Type = 1, TargetName = target, CredentialBlobSize = b.Length, CredentialBlob = p, Persist = 2, UserName = "OneLifeStack" };
+      return CredWriteW(ref c, 0);
+    } finally { Marshal.FreeHGlobal(p); }
+  }
+}
+'@
+if ([LabCred]::Write($env:OLS_LAB_TARGET, $env:OLS_LAB_SECRET)) { 'ok' } else { 'failed' }`;
+  const out = execFileSync("powershell", ["-NoProfile", "-Command", ps], { encoding: "utf8", env: { ...process.env, OLS_LAB_TARGET: target, OLS_LAB_SECRET: secret } }).trim();
+  if (out !== "ok") throw new Error(`CredWrite ${target}: ${out}`);
+}
+
 /** Notes the app's own settings now; the returned function deletes any that appeared since and says which. Either
  * listing failing: nothing is deleted, and it answers null (not checked). Only new names count: cmdkey can't read a
  * value, so a setting that was there and changed is not seen. */

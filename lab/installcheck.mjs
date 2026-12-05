@@ -8,15 +8,20 @@
 //    starts the app again. Without --lab-exe: the new installer over the old one, as that path runs it;
 // 3. opens the updated app: Welcome again, the version is the new one;
 // 4. uninstalls it (silent): the app and its uninstall entry are gone.
+// With --signin-exe <debug exe at the new version> (plan p1c): the sign-in through accounts outlives a restart. A
+// made-up refresh token is put under the lab prefix for a local fake accounts server; the debug build (lab prefix, fake
+// accounts and app servers through OLS_ACCOUNTS_BASE / OLS_API_BASE) is opened twice, and each time the page's
+// /api/auth/me must reach the app server with an access token from a refresh, the second with the rotated refresh token
+// the first run stored. Never the snapshot, never the app's own targets; nothing signs up anywhere.
 // It refuses to start when OneLifeStack is installed for this Windows user already (the owner's own install is never
 // touched). The apps it opens use a scratch webview profile, except the copy the installer starts again (/R), which is
-// stopped (by its process id) as soon as it is seen running. Nothing signs in anywhere.
+// stopped (by its process id) as soon as it is seen running. Nothing signs in to a real server.
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
-import { LAB_ENV, LAB_PREFIX, cleanupResults, deleteUnder, guardOwnSettings } from "./creds.mjs";
+import { LAB_ENV, LAB_PREFIX, cleanupResults, deleteUnder, guardOwnSettings, writeLabCredential } from "./creds.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const args = process.argv.slice(2);
@@ -24,6 +29,7 @@ const opt = (name) => { const i = args.indexOf(name); return i >= 0 ? resolve(ar
 const oldSetup = opt("--old");
 const newSetup = opt("--new");
 const labExe = opt("--lab-exe");
+const signinExe = opt("--signin-exe");
 const port = Number(opt("--port") ? args[args.indexOf("--port") + 1] : 9353);
 const KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\OneLifeStack";
 const WELCOME = "Your time, across your devices.";
@@ -168,8 +174,65 @@ function feedServer(setup, version) {
   return new Promise((ok) => server.listen(0, "127.0.0.1", () => ok({ server, url: `http://127.0.0.1:${server.address().port}/releases`, served })));
 }
 
+// plan p1c: fake accounts (a refresh token that rotates on each use; any other refresh token is invalid_grant) and a fake
+// app server whose /api/auth/me answers only an access token accounts handed out. Made-up values only.
+function signInServers() {
+  const seen = { refreshes: [], bearers: [] };
+  let n = 1;
+  const accounts = createServer((req, res) => {
+    let body = "";
+    req.on("data", (d) => { body += d; });
+    req.on("end", () => {
+      const form = new URLSearchParams(body);
+      if (req.method !== "POST" || req.url !== "/oauth2/token" || form.get("grant_type") !== "refresh_token") { res.writeHead(404); return res.end(); }
+      const sent = form.get("refresh_token");
+      seen.refreshes.push(sent);
+      res.writeHead(sent === `lab-refresh-${n}` ? 200 : 400, { "Content-Type": "application/json" });
+      if (sent !== `lab-refresh-${n}`) return res.end(JSON.stringify({ error: "invalid_grant" }));
+      n += 1;
+      res.end(JSON.stringify({ access_token: `lab-access-${n - 1}`, refresh_token: `lab-refresh-${n}`, token_type: "Bearer", expires_in: 900 }));
+    });
+  });
+  const app = createServer((req, res) => {
+    const auth = req.headers.authorization ?? "";
+    if (req.url === "/api/auth/me") seen.bearers.push(auth);
+    const ok = req.url === "/api/auth/me" && /^Bearer lab-access-\d+$/.test(auth);
+    res.writeHead(ok ? 200 : req.url === "/api/auth/me" ? 401 : 404, { "Content-Type": "application/json" });
+    res.end(ok ? JSON.stringify({ id: "lab-user", email: "lab@example.invalid", displayName: "Lab" }) : "{}");
+  });
+  const listen = (s) => new Promise((ok) => s.listen(0, "127.0.0.1", () => ok(`http://127.0.0.1:${s.address().port}`)));
+  return Promise.all([listen(accounts), listen(app)]).then(([acc, api]) => ({ accounts: acc, api, seen, close: () => { accounts.close(); app.close(); } }));
+}
+
+// opens `exe` with `env` and the debugging port; runs `expression` (awaited) in its page; the value, or a string saying
+// why there was none
+async function evaluateIn(exe, env, expression) {
+  const child = spawn(exe, [], { stdio: "ignore", env: { ...process.env, ...env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}` } });
+  try {
+    const page = await until(async () => {
+      try {
+        const list = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+        return list.find((x) => x.type === "page" && /tauri\.localhost/.test(x.url));
+      } catch { return null; }
+    }, 60000);
+    if (!page) return { error: "no page" };
+    await sleep(3000);
+    const ws = new WebSocket(page.webSocketDebuggerUrl);
+    await new Promise((ok, bad) => { ws.onopen = ok; ws.onerror = bad; });
+    const value = await new Promise((ok) => {
+      ws.addEventListener("message", (m) => { const msg = JSON.parse(m.data); if (msg.id === 1) ok(msg.result?.result?.value); });
+      ws.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { expression, awaitPromise: true, returnByValue: true } }));
+    });
+    ws.close();
+    return { value };
+  } finally {
+    kill(child.pid);
+    await sleep(2000);
+  }
+}
+
 if (!oldSetup || !newSetup || !existsSync(oldSetup) || !existsSync(newSetup)) {
-  console.error("usage: npm run installcheck -- --old <previous>-setup.exe --new <this>-setup.exe [--lab-exe <debug exe at the previous version>]");
+  console.error("usage: npm run installcheck -- --old <previous>-setup.exe --new <this>-setup.exe [--lab-exe <debug exe at the previous version>] [--signin-exe <debug exe at this version>]");
   process.exit(2);
 }
 if (installed()) {
@@ -263,6 +326,33 @@ try {
     press.before?.setting === "Enabled" ? !!ours && !(press.after?.items ?? []).some((t) => t.tag === ours.tag) : null,
     `${(press.after?.items ?? []).length} left`,
   );
+
+  // ---- 3b. signed in through accounts, across a restart (plan p1c; a debug build at the new version, lab prefix) ----
+  if (signinExe) {
+    const s = await signInServers();
+    try {
+      const target = `${LAB_PREFIX}refresh/${s.accounts}`;
+      writeLabCredential(target, "lab-refresh-1");
+      const env = { ...LAB_ENV, OLS_ACCOUNTS_BASE: `${s.accounts}/`, OLS_API_BASE: `${s.api}/`, WEBVIEW2_USER_DATA_FOLDER: join(scratch, "signin-webview") };
+      const me = "fetch('/api/auth/me').then((r) => r.status, (e) => 'failed: ' + e.message)";
+      const first = await evaluateIn(signinExe, env, me);
+      record(
+        "lab build: a refresh token in Credential Manager (lab prefix) signs the app in at start; the page's /api/auth/me carries the refreshed access token",
+        first.value === 200 && s.seen.refreshes[0] === "lab-refresh-1" && s.seen.bearers.includes("Bearer lab-access-1"),
+        `${first.error ?? `answer ${first.value}`}; accounts saw ${s.seen.refreshes.length} refresh(es)`,
+      );
+      const second = await evaluateIn(signinExe, env, me);
+      record(
+        "lab build: after a restart it is still signed in, with the rotated refresh token the first run stored",
+        second.value === 200 && s.seen.refreshes.at(-1) === "lab-refresh-2" && s.seen.bearers.includes("Bearer lab-access-2"),
+        `${second.error ?? `answer ${second.value}`}; refreshes in order: ${s.seen.refreshes.map((r) => (r ?? "none").replace(/^lab-refresh-/, "#")).join(", ")}`,
+      );
+    } finally {
+      s.close();
+    }
+  } else {
+    record("lab build: signed in through accounts across a restart", null, "no --signin-exe given");
+  }
 
   // ---- 4. uninstall ----
   const dir = installDir(v3);

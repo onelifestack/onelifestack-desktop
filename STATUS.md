@@ -1,25 +1,25 @@
-# Status (2026-12-04)
-## Issue #19 (0.1.2, `feat/issue-20`): the lab wrote the owner's tracking answer
-- **Likely cause (not confirmed: nothing shows which run wrote it):** Credential Manager is per Windows user, and the
-  lab runs as the owner. A confirm closed with WM_CLOSE (`taskkill` without /F, e.g. `probe-hidden --close`) answers
-  "Not now", stored as `settings/tracking = off`.
-- **Fix:** debug builds take `OLS_CRED_PREFIX` for every target; every lab script sets `com.onelifestack.desktop.lab/`
-  and deletes it after (`lab/creds.mjs`). A release build never reads it, so the lab also deletes any
-  `com.onelifestack.desktop/settings/*` a run created, and records that as a FAIL. **Your call:** this goes beyond what
-  was asked (it deletes under your own prefix; an answer you give in your own app during a run would go too). It sees
-  only new names (cmdkey can't read values); when cmdkey can't list it deletes nothing and says "not checked". At start the app deletes loopback leftovers (token, `device-id/`,
-  `device-account/` for `http://127.0.0.1:*` / `localhost:*`; never settings, never this run's own server).
-- **For the page:** `tracker_status` → `{consent: allowed|declined|not_asked, pausedUntil}`; `tracker_ask_consent` shows
-  the same confirm (none when already allowed, nor within 10 s of the last answer). `olstracking` after an answer, a
-  pause start/end, a switch. The pinned SPA doesn't call them yet (onelifestack-app's part).
-- **Not done here:** desktop-pipeline's `wincheck/desk.ps1` is outside this repo: it needs the same `OLS_CRED_PREFIX`.
-  `lab/accountcheck.mjs` with a release exe still signs a throwaway account in under the owner's homelab target.
-- Checks 2026-12-04 (worker session, placeholder `dist/`): `cargo test --workspace` 175 + 1 (own process: the
-  prefix) passed; clippy clean; `npm run test:js` 19/20: the presence test needs the SPA's source (`fetch-spa`), not run.
-  Independent review: one important finding (a failed cmdkey listing made the guard delete your settings): fixed.
-  Three toast tests were stale since PR #18 (they expected no title/message): updated. test:js now syntax-checks the
-  lab scripts and does a real cmdkey list/delete under a test prefix. **Lab scripts not executed** (window check,
-  installcheck: need the real SPA built and the exes); `desk gate` not run.
+# Status (2026-12-05)
+## Phase 1c (0.2.0, `feat/issue-22`): sign in once through accounts in the browser
+- PKCE S256 + loopback (`signin.rs`), refresh token in Credential Manager, access token in memory, one refresh at a
+  time (`account.rs`). Only `invalid_grant` signs out; offline or 5xx keeps the sign-in. Sign-out: `DELETE
+  /api/auth/session` with the bearer, then the tokens and cookies go.
+- **Your call: the pinned SPA is not bumped** (that is phase 2c). It still shows its password form at `/login`;
+  `desktop.js` draws "Sign in with your browser" over `/login` and `/register` (OneLifeStack look, words only), and the
+  bridge answers any password sign-in (`POST /api/auth/login`, `/register`, the deprecated `/api/auth/token`) with 404
+  `sign_in_in_browser`, so no password leaves through the page. Once signed in, same-origin account calls carry the
+  access token; the device token (QR pairing) path is unchanged.
+- Checks 2026-12-05 (worker session, placeholder `dist/`): `cargo test --workspace` 205 + 1 passed; clippy clean;
+  `npm run test:js` 27/28 (presence needs the SPA's source, as before). A real CredWrite under the lab prefix passes.
+- **Not run:** `installcheck --signin-exe` (new: a planted refresh token under the lab prefix and fake accounts; the
+  app must be signed in at start and again after a restart with the rotated token): needs installers and a debug exe.
+  **Not checked:** the real accounts server's `/oauth2/authorize` for `ols-desktop` with a loopback redirect; a browser
+  sign-in by hand; `desk gate`. Tests were written with the code, not before it.
+## Issue #19 (0.1.2): the lab wrote the owner's tracking answer
+- Debug builds take `OLS_CRED_PREFIX`; lab scripts use `com.onelifestack.desktop.lab/` and delete it after, and delete
+  (and FAIL on) any `com.onelifestack.desktop/settings/*` a run created. **Your call:** that deletes under your prefix.
+- `tracker_status` / `tracker_ask_consent` / `olstracking` for the page; the pinned SPA doesn't call them yet.
+- `wincheck/desk.ps1` (desktop-pipeline) still needs `OLS_CRED_PREFIX`; `accountcheck.mjs` with a release exe still
+  signs in under the owner's homelab target.
 ## Earlier (phase 5, PR #14)
 - **Ruling 2026-12-01 (replaces "a 401 on sync wipes at once").** A 401 on sync is "sign in again": the sign-in goes
   (token, cookies), the vault locks, **nothing is erased**. The wipe runs only on a confirmed unlink of **the same

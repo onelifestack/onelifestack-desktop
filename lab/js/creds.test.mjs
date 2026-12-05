@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { LAB_ENV, LAB_PREFIX, OWN_PREFIX, cleanupResults, credentialThere, credentialsUnder, deleteCredential, deleteUnder, guardOwnSettings, namesIn } from "../creds.mjs";
+import { LAB_ENV, LAB_PREFIX, OWN_PREFIX, cleanupResults, credentialThere, credentialsUnder, deleteCredential, deleteUnder, guardOwnSettings, namesIn, writeLabCredential } from "../creds.mjs";
 
 const lab = resolve(import.meta.dirname, "..");
 const src = (f) => readFileSync(join(lab, f), "utf8");
@@ -14,6 +14,20 @@ test("the lab's prefix is its own, never under the app's", () => {
   assert.equal(LAB_PREFIX, "com.onelifestack.desktop.lab/");
   assert.ok(!LAB_PREFIX.startsWith(OWN_PREFIX));
   assert.deepEqual(LAB_ENV, { OLS_CRED_PREFIX: LAB_PREFIX });
+});
+
+test("the lab writes a credential under its own prefix only (plan p1c's planted refresh token)", { skip: process.platform !== "win32" }, () => {
+  for (const t of [`${OWN_PREFIX}refresh/http://127.0.0.1:1`, "elsewhere/x", ""]) {
+    assert.throws(() => writeLabCredential(t, "made-up"), /only under/, t);
+  }
+  const target = `${LAB_PREFIX}test-p1c/refresh/http://127.0.0.1:1`;
+  try {
+    writeLabCredential(target, "lab-refresh-made-up");
+    assert.ok(credentialThere(target));
+  } finally {
+    deleteCredential(target);
+  }
+  assert.ok(!credentialThere(target));
 });
 
 test("deleting under a prefix refuses the app's own", () => {

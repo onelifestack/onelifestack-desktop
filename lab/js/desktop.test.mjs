@@ -18,6 +18,9 @@ class El {
     this.children = [];
     this.parentElement = null;
     this.onclick = onclick;
+    this.style = {};
+    this.attrs = {};
+    this.listeners = [];
   }
   add(...kids) {
     for (const k of kids) {
@@ -26,8 +29,29 @@ class El {
     }
     return this;
   }
+  append(...kids) {
+    return this.add(...kids);
+  }
+  appendChild(k) {
+    this.add(k);
+    return k;
+  }
+  setAttribute(name, value) {
+    this.attrs[name] = String(value);
+    if (name === "role") this.role = String(value);
+  }
+  addEventListener(type, fn) {
+    if (type === "click") this.listeners.push(fn);
+  }
+  focus() {
+    El.focused = this;
+  }
   get textContent() {
     return this.own + this.children.map((c) => c.textContent).join(" ");
+  }
+  set textContent(v) {
+    this.own = String(v);
+    this.children = [];
   }
   querySelectorAll(tag) {
     const out = [];
@@ -37,6 +61,7 @@ class El {
   }
   click() {
     this.onclick?.();
+    for (const fn of this.listeners) fn();
   }
   getAttribute(name) {
     return name === "role" ? (this.role ?? null) : null;
@@ -58,26 +83,54 @@ function popup(title, message, labels, pressed) {
   return new El("div").add(new El("div").add(new El("span", "☕"), new El("p").add(new El("b", title), new El("span", message))), buttons);
 }
 
-function page({ stored = {} } = {}) {
+// `answer(cmd, args)`: what a command answers (a value, or a thrown error rejects); by default every call resolves
+function page({ stored = {}, path = "/", answer = async () => undefined } = {}) {
   const body = new El("body");
   const storage = new Map(Object.entries(stored));
   const invoked = [];
   const events = new EventTarget();
+  const moves = []; // location.replace and history.back
+  const location = { pathname: path, replace: (u) => moves.push(["replace", u]) };
+  const history = {
+    pushState: (_s, _t, u) => (location.pathname = String(u)),
+    replaceState: (_s, _t, u) => (location.pathname = String(u)),
+    back: () => moves.push(["back"]),
+  };
   const ctx = {
-    console, setTimeout, clearTimeout, setInterval, clearInterval, Promise, Date, Map, Event, EventTarget, Uint32Array,
+    console, setTimeout, clearTimeout, setInterval, clearInterval, Promise, Date, Map, Event, EventTarget, Uint32Array, String,
     crypto: globalThis.crypto,
     MouseEvent: class MouseEvent extends Event {},
-    document: { querySelectorAll: (t) => body.querySelectorAll(t), contains: (el) => body.contains(el) },
+    CustomEvent: class CustomEvent extends Event {
+      constructor(type, init) {
+        super(type);
+        this.detail = init?.detail;
+      }
+    },
+    document: {
+      querySelectorAll: (t) => body.querySelectorAll(t),
+      contains: (el) => body.contains(el),
+      createElement: (t) => new El(t),
+      body,
+      readyState: "complete",
+      addEventListener: () => {},
+    },
+    location,
+    history,
     localStorage: { getItem: (k) => (storage.has(k) ? storage.get(k) : null), setItem: (k, v) => storage.set(k, String(v)) },
     // (copied out of the vm's realm, so deepEqual compares plain values)
-    __TAURI_INTERNALS__: { invoke: async (cmd, args) => invoked.push(JSON.parse(JSON.stringify({ cmd, args }))) },
+    __TAURI_INTERNALS__: {
+      invoke: async (cmd, args) => {
+        invoked.push(JSON.parse(JSON.stringify({ cmd, args })));
+        return answer(cmd, args);
+      },
+    },
     addEventListener: events.addEventListener.bind(events),
     dispatchEvent: events.dispatchEvent.bind(events),
   };
   ctx.window = ctx;
   vm.createContext(ctx);
   vm.runInContext(SCRIPT, ctx);
-  const page = { ctx, body, storage, invoked };
+  const page = { ctx, body, storage, invoked, moves, location };
   // the page closes: its timers stop (a test's leftover interval would keep node running)
   page.close = () => ctx.__olsStop && ctx.__olsStop();
   pages.push(page);
@@ -317,4 +370,104 @@ test("a notification with no reminder pop-up (Focus's timer) is a plain toast", 
   new p.ctx.Notification("Focus is over", { body: "Take five.", tag: "ols-focus" });
   await sleep(2300);
   assert.deepEqual(p.invoked[0].args.toast.buttons, []);
+});
+
+// ---- signing in once through the browser (plan p1c) ----
+
+const panelOf = (p) => p.body.children.find((c) => c.id === "ols-sign-in");
+const buttonsOf = (el) => el.querySelectorAll("button");
+const labelOf = (b) => b.textContent;
+
+test("the page's sign-in and sign-up routes show 'Sign in with your browser'; other pages don't", async () => {
+  for (const path of ["/login", "/register", "/login/"]) {
+    const p = page({ path });
+    const panel = panelOf(p);
+    assert.ok(panel, path);
+    assert.match(panel.textContent, /Sign in to OneLifeStack/);
+    assert.deepEqual(buttonsOf(panel).map(labelOf), ["Sign in with your browser", "Back"]);
+    assert.equal(p.ctx.__olsSignInPanel().step, "ready");
+  }
+  for (const path of ["/", "/welcome", "/pair", "/settings"]) assert.equal(panelOf(page({ path })), undefined, path);
+});
+
+test("Sign in with your browser asks Rust, and a sign-in that finished starts the page again signed in", async () => {
+  let finish;
+  const p = page({ path: "/login", answer: (cmd) => (cmd === "account_sign_in" ? new Promise((r) => (finish = r)) : undefined) });
+  buttonsOf(panelOf(p))[0].click();
+  assert.deepEqual(p.invoked, [{ cmd: "account_sign_in", args: {} }]);
+  assert.match(panelOf(p).textContent, /Finish signing in in your browser/);
+  assert.equal(p.moves.length, 0);
+  finish({ signedIn: true, email: "a@b.c" });
+  await sleep(10);
+  assert.deepEqual(p.moves, [["replace", "/"]]);
+});
+
+test("a sign-in that didn't finish says so, with Try again (the tab closed, 5 minutes, cancelled)", async () => {
+  for (const [why, words] of [
+    ["timed_out", /didn't come back within 5 minutes/],
+    ["denied", /cancelled in the browser/],
+    ["refused", /went wrong/],
+    ["anything else", /went wrong/],
+  ]) {
+    let n = 0;
+    const p = page({ path: "/login", answer: () => (n++ === 0 ? Promise.reject(why) : Promise.resolve({ signedIn: true })) });
+    buttonsOf(panelOf(p))[0].click();
+    await sleep(10);
+    const panel = panelOf(p);
+    assert.match(panel.textContent, /Sign-in didn't finish/, why);
+    assert.match(panel.textContent, words, why);
+    assert.deepEqual(buttonsOf(panel).map(labelOf), ["Try again", "Back"]);
+    assert.equal(p.moves.length, 0, "a failed sign-in moved the page");
+    // Try again: a new sign-in, and this one finishes
+    buttonsOf(panel)[0].click();
+    await sleep(10);
+    assert.equal(p.invoked.filter((c) => c.cmd === "account_sign_in").length, 2);
+    assert.deepEqual(p.moves, [["replace", "/"]]);
+  }
+});
+
+test("pressing again while waiting: only the latest press's answer counts", async () => {
+  const answers = [];
+  const p = page({ path: "/login", answer: () => new Promise((res, rej) => answers.push({ res, rej })) });
+  buttonsOf(panelOf(p))[0].click();
+  // "Open the browser again" (Rust closes the first one's port: a newer sign-in)
+  buttonsOf(panelOf(p))[0].click();
+  answers[0].rej("refused");
+  await sleep(10);
+  assert.match(panelOf(p).textContent, /Finish signing in/, "the superseded press's failure showed");
+  answers[1].res({ signedIn: true });
+  await sleep(10);
+  assert.deepEqual(p.moves, [["replace", "/"]]);
+});
+
+test("the step follows the SPA's moves, and Back goes back", async () => {
+  const p = page({ path: "/" });
+  assert.equal(panelOf(p), undefined);
+  p.ctx.history.pushState(null, "", "/login");
+  await sleep(0);
+  assert.ok(panelOf(p));
+  buttonsOf(panelOf(p))[1].click();
+  assert.deepEqual(p.moves, [["back"]]);
+  p.ctx.history.replaceState(null, "", "/welcome");
+  await sleep(0);
+  assert.equal(panelOf(p), undefined);
+});
+
+test("signed in from elsewhere this run (olsaccount): the sign-in page starts again signed in", () => {
+  const p = page({ path: "/login" });
+  p.ctx.dispatchEvent(new p.ctx.CustomEvent("olsaccount", { detail: { signedIn: false } }));
+  assert.equal(p.moves.length, 0);
+  p.ctx.dispatchEvent(new p.ctx.CustomEvent("olsaccount", { detail: { signedIn: true } }));
+  assert.deepEqual(p.moves, [["replace", "/"]]);
+  // the events Rust sends are fixed text (lib.rs account_event_js)
+  const lib = readFileSync(resolve(import.meta.dirname, "../../src-tauri/src/lib.rs"), "utf8");
+  assert.ok(lib.includes("new CustomEvent('olsaccount', { detail: { signedIn: true } })"));
+});
+
+test("the sign-in step shows words only, never what the page or Rust hands it", () => {
+  // every word is set with textContent (no innerHTML anywhere in desktop.js), and the error is mapped to fixed words
+  assert.ok(!SCRIPT.includes("innerHTML"));
+  assert.ok(!SCRIPT.includes("insertAdjacentHTML"));
+  const part = SCRIPT.split("// ---- signing in once")[1];
+  assert.ok(part.includes("WORDS[state.why] || WORDS.refused"));
 });
