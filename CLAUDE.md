@@ -23,7 +23,15 @@ Worked with the `desktop-pipeline` skill, but in the OneLifeStack look: this app
   device token. Only exact stand-ins of held tokens get one. Sign-out, logout with a bearer, and a 401 forget the slot.
   Tests never write under the app's own target name. Every target comes from `tokens::prefix()`: debug builds take
   `OLS_CRED_PREFIX` (the lab sets `com.onelifestack.desktop.lab/`, `lab/creds.mjs`, and deletes it after); at start,
-  loopback leftovers (`127.0.0.1:*`/`localhost:*` token, device-id, device-account) under the app's own prefix go.
+  loopback leftovers (`127.0.0.1:*`/`localhost:*` token, device-id, device-account, refresh) under the app's own prefix go.
+- `src-tauri/src/signin.rs` + `account.rs` (plan p1c): sign-in through accounts (`https://homelab.tail38d2ad.ts.net:8447`,
+  `OLS_ACCOUNTS_BASE` in debug builds only), public client `ols-desktop`, PKCE S256 + loopback `127.0.0.1:0/callback`,
+  5 min wait; the page calls `account_sign_in` (desktop.js draws "Sign in with your browser" over `/login`, `/register`;
+  the bridge refuses password sign-ins with 404 `sign_in_in_browser`). Refresh token in Credential Manager
+  `<prefix>refresh/<accounts origin>`, access token in memory; one refresh at a time (rotation: a reused one ends the
+  sign-in); only `invalid_grant` (or Credential Manager refusing a rotation) signs out. Same-origin account calls, and
+  calls with a stand-in that matches no slot, carry the access token, cookie session or not (one retry after a 401); no
+  token now fails the call as "network", never bare. Logout: `DELETE /api/auth/session`, then tokens. `olsaccount`.
 - `src-tauri/src/files.rs`: vault files the webview can't show open in their default app after a native confirm; the
   copy lives in `<local app data>/open-files/<pid>/`, deleted at Quit and at start.
 - `src-tauri/src/tracker.rs` (pure, tested with recorded samples), `tracker_win.rs` (Win32), `tracking.rs` (5 s loop,
@@ -43,21 +51,21 @@ Worked with the `desktop-pipeline` skill, but in the OneLifeStack look: this app
 - `src-tauri/src/revoke.rs`: a 401 on a sync call (`/api/relay/…`, `/api/devices…`) with this computer's token or
   session cookie wipes the token, the settings, the tracker's records and the WebView's data, then Welcome.
 - Capabilities: the window gets `allow-api-fetch`, `allow-open-file`, `allow-tracker-take`, `allow-tracker-settings`,
-  `allow-tracker-status`, `allow-tracker-ask-consent`, `allow-reminder-toast` only (app manifest in `build.rs`); no `core:default`, no plugin permissions.
+  `allow-tracker-status`, `allow-tracker-ask-consent`, `allow-reminder-toast`, `allow-account-sign-in` only (app
+  manifest in `build.rs`); no `core:default`, no plugin permissions.
 - `src-tauri/src/tray.rs`: today's total, Pause tracking for 1 hour / Resume (or Turn on tracking…), Apps to ignore…,
   Open, Quit. Closing the window hides it to the tray; tracking, sync, presence and reminders go on until Quit.
-- `tauri-plugin-autostart` is registered with `--minimized` (start hidden in the tray) and never enabled; the window
-  has no permission for it (onboarding, phase 2).
-- One running copy (`tauri-plugin-single-instance`). The window is declared with `"create": false` and built in
-  `setup()` so the bridge script is attached.
+- `tauri-plugin-autostart`: registered with `--minimized`, never enabled, no permission (onboarding, phase 2). One
+  running copy (single-instance). The window is `"create": false`, built in `setup()` so the bridge script is attached.
 
 ## Checks
 - `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings` (needs `dist/`: fetch-spa first).
 - Window check on Windows: `npm run wincheck` (`lab/wincheck.mjs`) against a built exe, with one restart; `--lab <debug
   exe>` adds the token's restart check and the phase 4 journey against local fake servers
-  (`cargo build -p onelifestack-desktop --features custom-protocol`); `npm run test:js` tests `desktop.js`;
-  `lab/accountcheck.mjs` signs up a throwaway account and goes past the recovery words (needs a server open to sign-ups;
-  it refuses a server with no owner yet unless `--may-own`).
+  (`cargo build -p onelifestack-desktop --features custom-protocol`); `npm run installcheck -- ... --signin-exe <debug
+  exe>` checks the sign-in outlives a restart (lab prefix, fake accounts); `npm run test:js` tests `desktop.js`.
+  Since p1c the bridge refuses password sign-in, so `lab/accountcheck.mjs` and wincheck's `--lab` sign-in journeys
+  (`POST /api/auth/token`, the SPA's login/sign-up form) fail until moved to a planted refresh token (STATUS.md).
 - `desk gate --no-build` from desktop-pipeline: the kit, app.json/tokens, commit-email and typecheck/vitest checks don't
   apply (no kit, no own React code, OneLifeStack identity); the rest do (drag and drop, per-user NSIS, one copy, pinned
   actions, read-only token, STATUS/CLAUDE length, no tracked secrets). Its "unsafe-eval" and `core:default` rules do

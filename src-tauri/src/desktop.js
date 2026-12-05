@@ -15,6 +15,10 @@
 //   pop-up, and a press on the toast presses that same button on that very pop-up (window.__olsToastAction), so the SPA
 //   records it and syncs it as it would a click in the window; a press it couldn't record shows the toast again, and a
 //   pop-up answered in the window takes its toast away.
+// - Signing in (plan p1c). This computer signs in once, through the system browser (signin.rs): over the page's own
+//   sign-in and sign-up routes (/login, /register) a step of its own says so, with "Sign in with your browser"
+//   (account_sign_in). Done: the page starts again at "/", signed in (the bridge puts the access token on its calls).
+//   Not done (the tab closed, 5 minutes, cancelled): "Sign-in didn't finish" with Try again. The page never sees a token.
 (() => {
   const invoke = (cmd, args) => {
     const i = window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke;
@@ -176,4 +180,119 @@
     setTimeout(settled, SETTLED_MS);
     return true;
   };
+
+  // ---- signing in once, through the browser (plan p1c) ----
+  const SIGN_IN_PATHS = ["/login", "/register"];
+  const PANEL = "ols-sign-in";
+  const WORDS = {
+    ready: {
+      title: "Sign in to OneLifeStack",
+      body: "You sign in once, in your browser. This computer then stays signed in, also after updates. No account yet? You can create one there.",
+      button: "Sign in with your browser",
+    },
+    waiting: {
+      title: "Finish signing in in your browser",
+      body: "Your browser opened the OneLifeStack sign-in. Come back here once you're done.",
+      button: "Open the browser again",
+    },
+    timed_out: "Your browser didn't come back within 5 minutes.",
+    denied: "Sign-in was cancelled in the browser.",
+    refused: "Something went wrong on the way back from the browser.",
+  };
+  const onSignInPage = () => SIGN_IN_PATHS.includes(String(location.pathname || "/").replace(/\/+$/, "") || "/");
+  let state = { step: "ready" }; // or { step: "waiting" }, { step: "failed", why }
+  let panel = null;
+  // the answer of the latest press only: a press that was superseded ("Open the browser again") changes nothing
+  let presses = 0;
+
+  function el(tag, words, style) {
+    const e = document.createElement(tag);
+    if (words !== undefined) e.textContent = words;
+    if (style) Object.assign(e.style, style);
+    return e;
+  }
+  function button(label, primary, onClick) {
+    const b = el("button", label, {
+      border: primary ? "0" : "1px solid #2f6b4a", background: primary ? "#2f6b4a" : "transparent", color: primary ? "#fff" : "#2f6b4a",
+      borderRadius: "999px", padding: "10px 22px", font: "inherit", cursor: "pointer",
+    });
+    b.type = "button";
+    b.addEventListener("click", onClick);
+    return b;
+  }
+  function render() {
+    if (panel) panel.remove();
+    const wrap = el("div", undefined, {
+      position: "fixed", inset: "0", zIndex: "2147483645", display: "flex", alignItems: "center", justifyContent: "center",
+      background: "#f2f7f1", color: "#1b2b21", font: "16px/1.5 Figtree, system-ui, sans-serif", padding: "24px",
+    });
+    wrap.id = PANEL;
+    wrap.setAttribute("role", "dialog");
+    wrap.setAttribute("aria-modal", "true");
+    wrap.setAttribute("aria-labelledby", PANEL + "-title");
+    const card = el("div", undefined, { maxWidth: "26rem", display: "flex", flexDirection: "column", gap: "14px", textAlign: "center" });
+    const failed = state.step === "failed";
+    const words = failed ? null : WORDS[state.step];
+    const title = el("h1", failed ? "Sign-in didn't finish" : words.title, { margin: "0", font: "600 26px/1.2 Newsreader, Georgia, serif", color: "#2f6b4a" });
+    title.id = PANEL + "-title";
+    const body = el("p", failed ? WORDS[["timed_out", "denied"].includes(state.why) ? state.why : "refused"] : words.body, { margin: "0", color: "#3d5446" });
+    if (failed) body.setAttribute("role", "alert");
+    const main = button(failed ? "Try again" : words.button, true, signIn);
+    const back = button("Back", false, () => history.back());
+    const bar = el("div", undefined, { display: "flex", gap: "10px", justifyContent: "center", flexWrap: "wrap" });
+    bar.append(main, back);
+    card.append(title, body, bar);
+    wrap.appendChild(card);
+    document.body.appendChild(wrap);
+    panel = wrap;
+    main.focus();
+  }
+  function show(next) {
+    state = next;
+    if (onSignInPage()) render();
+  }
+  function signIn() {
+    const mine = ++presses;
+    show({ step: "waiting" });
+    invoke("account_sign_in", {}).then(
+      () => {
+        if (mine !== presses) return;
+        state = { step: "ready" };
+        // signed in: the page starts again at its front, and its first call carries the sign-in
+        location.replace("/");
+      },
+      (e) => {
+        if (mine !== presses) return;
+        show({ step: "failed", why: String(e) });
+      },
+    );
+  }
+  // shown on the sign-in routes, gone elsewhere; the SPA moves with history.pushState / replaceState
+  function check() {
+    if (!document.body) return;
+    if (onSignInPage()) {
+      if (!panel || !document.contains(panel)) render();
+    } else if (panel) {
+      panel.remove();
+      panel = null;
+      if (state.step === "failed") state = { step: "ready" };
+    }
+  }
+  for (const k of ["pushState", "replaceState"]) {
+    const real = history[k] && history[k].bind(history);
+    if (!real) continue;
+    history[k] = function (...args) {
+      const r = real(...args);
+      Promise.resolve().then(check);
+      return r;
+    };
+  }
+  window.addEventListener("popstate", check);
+  // signed in elsewhere in this run (the tray, a second press that won): the page starts again signed in
+  window.addEventListener("olsaccount", (e) => {
+    if (e && e.detail && e.detail.signedIn === true && onSignInPage()) location.replace("/");
+  });
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", check);
+  else check();
+  window.__olsSignInPanel = () => (panel && document.contains(panel) ? state : null);
 })();

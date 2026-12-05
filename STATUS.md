@@ -1,25 +1,32 @@
-# Status (2026-12-04)
-## Issue #19 (0.1.2, `feat/issue-20`): the lab wrote the owner's tracking answer
-- **Likely cause (not confirmed: nothing shows which run wrote it):** Credential Manager is per Windows user, and the
-  lab runs as the owner. A confirm closed with WM_CLOSE (`taskkill` without /F, e.g. `probe-hidden --close`) answers
-  "Not now", stored as `settings/tracking = off`.
-- **Fix:** debug builds take `OLS_CRED_PREFIX` for every target; every lab script sets `com.onelifestack.desktop.lab/`
-  and deletes it after (`lab/creds.mjs`). A release build never reads it, so the lab also deletes any
-  `com.onelifestack.desktop/settings/*` a run created, and records that as a FAIL. **Your call:** this goes beyond what
-  was asked (it deletes under your own prefix; an answer you give in your own app during a run would go too). It sees
-  only new names (cmdkey can't read values); when cmdkey can't list it deletes nothing and says "not checked". At start the app deletes loopback leftovers (token, `device-id/`,
-  `device-account/` for `http://127.0.0.1:*` / `localhost:*`; never settings, never this run's own server).
-- **For the page:** `tracker_status` → `{consent: allowed|declined|not_asked, pausedUntil}`; `tracker_ask_consent` shows
-  the same confirm (none when already allowed, nor within 10 s of the last answer). `olstracking` after an answer, a
-  pause start/end, a switch. The pinned SPA doesn't call them yet (onelifestack-app's part).
-- **Not done here:** desktop-pipeline's `wincheck/desk.ps1` is outside this repo: it needs the same `OLS_CRED_PREFIX`.
-  `lab/accountcheck.mjs` with a release exe still signs a throwaway account in under the owner's homelab target.
-- Checks 2026-12-04 (worker session, placeholder `dist/`): `cargo test --workspace` 175 + 1 (own process: the
-  prefix) passed; clippy clean; `npm run test:js` 19/20: the presence test needs the SPA's source (`fetch-spa`), not run.
-  Independent review: one important finding (a failed cmdkey listing made the guard delete your settings): fixed.
-  Three toast tests were stale since PR #18 (they expected no title/message): updated. test:js now syntax-checks the
-  lab scripts and does a real cmdkey list/delete under a test prefix. **Lab scripts not executed** (window check,
-  installcheck: need the real SPA built and the exes); `desk gate` not run.
+# Status (2026-12-05)
+## Phase 1c (0.2.0, `feat/issue-22`): sign in once through accounts in the browser
+- PKCE S256 + loopback (`signin.rs`), refresh token in Credential Manager, access token in memory, one refresh at a
+  time (`account.rs`). Only `invalid_grant` signs out; offline or 5xx keeps the sign-in. Sign-out: `DELETE
+  /api/auth/session` with the bearer, then the tokens and cookies go.
+- **Your call: the pinned SPA is not bumped** (that is phase 2c). It still shows its password form at `/login`;
+  `desktop.js` draws "Sign in with your browser" over `/login` and `/register` (OneLifeStack look, words only), and the
+  bridge answers any password sign-in (`POST /api/auth/login`, `/register`, the deprecated `/api/auth/token`) with 404
+  `sign_in_in_browser`, so no password leaves through the page. Signed in, account calls carry the access token.
+- Checks 2026-12-05 (placeholder `dist/`, after the PR #23 review fixes): `cargo test --workspace` 216 + 1 passed;
+  clippy clean; `npm run test:js` 27/28 (presence needs the SPA's source, as before). Independent review of 7d5137e;
+  its findings fixed in 086d544 and after (those not reviewed again).
+- PR #23 review fixed: no token now (accounts down, 5xx, 429, cool-down) answers the page "network", never a bare call
+  whose 401 signs it out; signed in, the account's token goes even with an `ols_session` in the jar, and Sign out
+  ends the cookie session too; a dead stand-in takes the account's token (not on session ends or token calls); a refused
+  rotated refresh token signs out (its session ended); no browser fails at once; 1 refresh/30 s for refusals; ≤ 64 old
+  tokens; ≤ 8 loopback connections, one deadline each. **Open:** a 401 retry resends a POST body; a 401 on a fresh
+  token's retry still reaches the page; absolute-URL calls with no page bearer get no account token (2c); the dead
+  stand-in path is not checked against the SPA's real sync calls (it needs `credentials` other than "omit").
+- **Not run:** `installcheck --signin-exe` (planted refresh token, fake accounts, signed in across a restart): needs
+  installers and a debug exe. **Not checked:** real accounts' `/oauth2/authorize` for `ols-desktop`; a browser sign-in.
+- **Broken by the password refusal, not moved yet:** wincheck `--lab` (its token restart check signs in with `POST
+  /api/auth/token`; the phase 4 journey uses the SPA's sign-up/login form) and `lab/accountcheck.mjs` (sign-up through
+  the form; with a release exe it signed in under your homelab target). Wincheck's CSRF probe now posts forgot-password.
+## Issue #19 (0.1.2): the lab wrote the owner's tracking answer
+- Debug builds take `OLS_CRED_PREFIX`; lab scripts use `com.onelifestack.desktop.lab/` and delete it after, and delete
+  (and FAIL on) any `com.onelifestack.desktop/settings/*` a run created. **Your call:** that deletes under your prefix.
+- `tracker_status` / `tracker_ask_consent` / `olstracking` for the page; the pinned SPA doesn't call them yet.
+- `wincheck/desk.ps1` (desktop-pipeline) still needs `OLS_CRED_PREFIX`.
 ## Earlier (phase 5, PR #14)
 - **Ruling 2026-12-01 (replaces "a 401 on sync wipes at once").** A 401 on sync is "sign in again": the sign-in goes
   (token, cookies), the vault locks, **nothing is erased**. The wipe runs only on a confirmed unlink of **the same
@@ -57,15 +64,8 @@
   Erase, a new vault, the new account's registration clearing the old leftovers): Rust tests only. On PR #14's code
   the window journey erased nothing either (the SPA's screen comes before any device list): the bridge tests are the
   proof of the "same account only" rule.
-- **Real toast press: not proven. Missing: Windows notifications for OneLifeStack are off for this Windows user
-  (`DisabledForUser`), so no toast is shown to press; installcheck's UI Automation press on the installed build (the
-  real WinRT `Activated` handler) skipped itself.** The lab's `OLS_TOAST_ANSWER` calls `toast::activated()` directly and
-  the `include_str!` checks read source text: neither is a press. Turning notifications on for the app and running
-  installcheck again would prove it.
-## Phase 4 (what runs where, unchanged)
-- Hidden in the tray: the page keeps running (sync 30 s, presence 60 s, reminders 15 s); Quit ends it after the
-  tracker's last take. Presence: input anywhere on the computer in the last 2 min. Reminders become Windows toasts with
-  the pop-up's buttons; a press presses the page's own button. A notification with no pop-up is a plain toast.
+- **Real toast press: not proven:** Windows notifications for OneLifeStack are off for this user (`DisabledForUser`),
+  so installcheck's UI Automation press skipped itself. `OLS_TOAST_ANSWER` and the `include_str!` checks are no press.
 ## Not done (and why)
 - Snapshot proof (no account there; never sign up on it). Draft-release job (PR #14, issue #15) not run. `desk gate --no-build`:
   needs approval in worker sessions; not run. CI on the PR: not seen from here.
