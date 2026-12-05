@@ -49,7 +49,8 @@ Worked with the `desktop-pipeline` skill, but in the OneLifeStack look: this app
   with the page pop-up's buttons, and a press presses that button; Windows input reaches the SPA's activity as a
   window `mousemove` (`presence.rs`); the vault's idle lock defaults to "never" when unset. Tested by `npm run test:js`.
 - `src-tauri/src/revoke.rs`: a 401 on a sync call (`/api/relay/…`, `/api/devices…`) with this computer's token or
-  session cookie wipes the token, the settings, the tracker's records and the WebView's data, then Welcome.
+  session cookie forgets the sign-in and reloads the start page; nothing is erased. A device missing from the account's
+  list (the page's own Sign out, another device) erases nothing either: the page registers again.
 - Capabilities: the window gets `allow-api-fetch`, `allow-open-file`, `allow-tracker-take`, `allow-tracker-settings`,
   `allow-tracker-status`, `allow-tracker-ask-consent`, `allow-reminder-toast`, `allow-account-sign-in` only (app
   manifest in `build.rs`); no `core:default`, no plugin permissions.

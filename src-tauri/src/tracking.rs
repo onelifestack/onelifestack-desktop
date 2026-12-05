@@ -779,14 +779,12 @@ mod tests {
         let shown = code.split("pub fn ask_consent(").nth(1).unwrap().split("pub const STATUS_JS").next().unwrap();
         assert!(shown.contains(".message(NOTICE)") && shown.contains("set_consent(allow)") && shown.contains("tell_page(&answer)"));
         assert_eq!(STATUS_JS, "window.dispatchEvent(new Event('olstracking'))");
-        // a pause from the tray, a pause's end in the loop, a reset after a switch
+        // a pause from the tray, a pause's end in the loop
         let tray = include_str!("tray.rs");
         let pr = tray.split("fn pause_or_resume(").nth(1).unwrap().split("pub fn quit(").next().unwrap();
         assert!(pr.contains("ask_consent(app)") && pr.contains("crate::tracking::tell_page(app)"));
         let lp = code.split("pub fn run_loop(").nth(1).unwrap();
         assert!(lp.contains("if pause.changed(paused) {\n                    tell_page(&app);"));
-        let rv = include_str!("revoke.rs");
-        assert!(rv.split("pub fn switched(").nth(1).unwrap().contains("crate::tracking::tell_page(app)"));
         // both commands are registered for the window
         let lib = include_str!("lib.rs");
         assert!(lib.contains("tracking::tracker_status,") && lib.contains("tracking::tracker_ask_consent,"));

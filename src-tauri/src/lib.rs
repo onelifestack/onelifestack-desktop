@@ -175,16 +175,11 @@ pub fn run() {
             let script = bridge::bridge_script(app.state::<bridge::Bridge>().base());
             let nav_app = app.handle().clone();
             let popup_app = app.handle().clone();
-            // sync refused this computer's sign-in (401): lock and sign in again, nothing erased; an unlink confirmed after
-            // signing in: wipe and back to Welcome (revoke.rs, Ruling 2026-12-01)
+            // sync refused this computer's sign-in (401): sign in again, nothing erased (revoke.rs, Ruling 2026-12-01).
+            // A device no longer on the account's list (the page's own Sign out, or another device) erases nothing on
+            // this computer either: the page registers again
             let ended_app = app.handle().clone();
             app.state::<bridge::Bridge>().on_session_ended(Box::new(move || revoke::sign_in_again(&ended_app)));
-            let revoke_app = app.handle().clone();
-            app.state::<bridge::Bridge>().on_unlinked(Box::new(move || revoke::revoke(&revoke_app)));
-            // another account set this computer up anew (after the SPA's own other-account screen erased the page's
-            // data): the old account's records and settings go, the new sign-in stays
-            let switched_app = app.handle().clone();
-            app.state::<bridge::Bridge>().on_switched(Box::new(move || revoke::switched(&switched_app)));
             // the sign-in through accounts started or ended (a sign-in, Sign out, accounts' invalid_grant): the page is
             // told with the window event `olsaccount` (detail {signedIn}); never a token
             let account_app = app.handle().clone();
