@@ -916,7 +916,7 @@ if (labExe && vaultEra && existsSync(labExe)) {
     const outLine = await lineAfter(endedAt, /^signed out: /, 90000);
     const asked = await askedToSignIn(30000);
     const keptAfter = await pageKeeps();
-    const erased = after(endedAt, /^revoked: /);
+    const erased = after(endedAt, /^(revoked|unlinked): /);
     record("phase 5 (ruling): an ended session (401, device still listed) locks and asks to sign in", !!outLine && asked, `${outLine?.line ?? "no sign-out within 90 s"} ${await shot(cdp, "lab-ended-signin.png")}`);
     record(
       "phase 5 (ruling): nothing erased on that 401 (vault, page storage, device id)",
@@ -962,7 +962,7 @@ if (labExe && vaultEra && existsSync(labExe)) {
     if (!toOther) throw new Error("no sign-in form for another account");
     const otherScreen = await waitFor(cdp, (v) => /someone else's/i.test(v.text), "the SPA's other-account screen", 60000).catch((e) => ({ path: "", text: e.message }));
     await sleep(8000); // time for any device call the new account's page makes
-    const erasedOther = after(otherAt, /^revoked: |^switched: /);
+    const erasedOther = after(otherAt, /^(revoked|unlinked): |^switched: /);
     const keptOther = await pageKeeps();
     record(
       "PR #14 review 1: another account signed in: the SPA's own choice screen (Sign out / Erase), nothing erased",
@@ -983,7 +983,7 @@ if (labExe && vaultEra && existsSync(labExe)) {
     await sleep(800);
     const backFirst = await signInAndUnlock(cdp, email, password, code);
     const firstHome = backFirst.ok ? await waitFor(cdp, (v) => /lab-one|lab-two/.test(v.text), "the first account's tracked apps", 60000).then(() => true, () => false) : false;
-    record("PR #14 review 1: Sign out, the first account signs in again: its data is all there", backFirst.ok && firstHome && !after(otherAt, /^revoked: |^switched: /), `${backFirst.passed.join(" > ")} ${await shot(cdp, "lab-other-back.png")}`);
+    record("PR #14 review 1: Sign out, the first account signs in again: its data is all there", backFirst.ok && firstHome && !after(otherAt, /^(revoked|unlinked): |^switched: /), `${backFirst.passed.join(" > ")} ${await shot(cdp, "lab-other-back.png")}`);
 
     // ---- Quit (PR #10 follow-up 5): the tray's Quit, by a second launch with --lab-quit (debug builds only) ----
     await sleep(8000); // a few tracker samples wait for the page again

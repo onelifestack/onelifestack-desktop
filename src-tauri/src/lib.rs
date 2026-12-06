@@ -205,6 +205,8 @@ pub fn run() {
                     // signed in: screen time that waited (signed out, or from before the last Quit) goes to the page now
                     if on {
                         account_app.state::<tracking::Tracking>().signed_in();
+                        // perhaps another account: no unlink is judged until its own /api/auth/me (issue #29)
+                        account_app.state::<bridge::Bridge>().account_signed_in();
                     }
                     if let Some(w) = account_app.get_webview_window("main") {
                         let _ = w.eval(account_event_js(on));
@@ -246,6 +248,8 @@ pub fn run() {
             if let Ok(h) = window.hwnd() {
                 endsession::watch(h.0 as _, app.handle().clone());
             }
+            // an erase after an unlink from elsewhere that the app's end cut short runs again now (issue #29)
+            revoke::resume_pending(app.handle());
             tray::build(app.handle())?;
             // nothing is tracked until the person allows it: asked now when never answered, the autostart launch
             // (hidden in the tray) included (PR #8 follow-up 2)

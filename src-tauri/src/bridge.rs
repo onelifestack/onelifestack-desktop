@@ -510,6 +510,10 @@ pub struct Bridge {
     signed_out_here: Box<dyn TokenStore>,
     /// called when the unlink of this computer's device from somewhere else is seen: the erase (revoke.rs)
     unlinked: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// bumped by every sign-out of this computer that sets the mark (issue #29)
+    marks: AtomicU64,
+    /// how many of those are on their way now: a list answered meanwhile may predate the unlink
+    marking: AtomicU64,
     /// the account signed in here now (its `GET /api/auth/me`, sign-in or sign-up answer); goes with the sign-in
     account: Mutex<Option<String>>,
     /// bumped when a call that ends a session starts (a logout, a session's end): a sync call's 401 that comes back
@@ -517,6 +521,20 @@ pub struct Bridge {
     endings: AtomicU64,
     /// the sign-in through accounts (account.rs, plan p1c): its access token goes on the page's account calls
     signin: OnceLock<Arc<Account>>,
+}
+
+/// A sign-out of this computer on its way (counted while it lives).
+struct Marking<'a>(&'a AtomicU64);
+impl<'a> Marking<'a> {
+    fn start(n: &'a AtomicU64) -> Self {
+        n.fetch_add(1, Ordering::SeqCst);
+        Marking(n)
+    }
+}
+impl Drop for Marking<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// What this computer's device turning up gone was taken for (issue #29).
@@ -582,6 +600,8 @@ impl Bridge {
             paired_account,
             signed_out_here,
             unlinked: std::sync::OnceLock::new(),
+            marks: AtomicU64::new(0),
+            marking: AtomicU64::new(0),
             account: Mutex::new(None),
             endings: AtomicU64::new(0),
             signin: OnceLock::new(),
@@ -630,6 +650,8 @@ impl Bridge {
     pub async fn sign_out_account(&self) {
         let Some(a) = self.signin.get() else { return };
         // a sign-out on this computer: its device gone after this is no unlink from elsewhere (issue #29)
+        self.marks.fetch_add(1, Ordering::SeqCst);
+        let _marking = Marking::start(&self.marking);
         self.mark_signed_out_here();
         self.endings.fetch_add(1, Ordering::SeqCst);
         if let (Some(token), Ok(url)) = (a.bearer().await.token(), target_url(&self.base, SIGN_OUT_PATH)) {
@@ -670,18 +692,25 @@ impl Bridge {
     }
 
     /// The self sign-out mark: this computer's device id as "signed out here", kept before the unlink or sign-out call
-    /// goes out (so a crash right after it still counts). Nothing to mark before a device id is known.
-    fn mark_signed_out_here(&self) {
-        if let Some(id) = self.device_id.get() {
-            if self.signed_out_here.get().as_deref() != Some(id.as_str()) {
-                self.signed_out_here.set(Some(id));
-            }
+    /// goes out (so a crash right after it still counts). Nothing to mark before a device id is known. False when the
+    /// mark couldn't be kept (Credential Manager refused it).
+    fn mark_signed_out_here(&self) -> bool {
+        let Some(id) = self.device_id.get() else { return true };
+        if self.signed_out_here.get().as_deref() != Some(id.as_str()) {
+            self.signed_out_here.set(Some(id.clone()));
         }
+        self.signed_out_here.get().as_deref() == Some(id.as_str())
     }
 
     /// The device id the self sign-out mark names (none: no sign-out here since the device was registered).
     pub fn signed_out_here(&self) -> Option<String> {
         self.signed_out_here.get()
+    }
+
+    /// A new sign-in through accounts finished (perhaps as another account): who is signed in isn't known until its own
+    /// `/api/auth/me`, so no device list is judged on the account before (issue #29: never erase on a switch).
+    pub fn account_signed_in(&self) {
+        *self.account.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
     fn signed_in_account(&self) -> Option<String> {
@@ -769,7 +798,8 @@ impl Bridge {
 
     /// A device list (`DeviceView[]`) answered on this computer's own sign-in: learns the id of the device that is this
     /// sign-in's (`current`); the id held not listed goes to [`Self::device_gone`]. True when that started the erase.
-    fn judge_device_list(&self, body: &[u8]) -> bool {
+    /// `marks_before`: the sign-out count when the list went out with none under way (else none).
+    fn judge_device_list(&self, body: &[u8], marks_before: Option<u64>) -> bool {
         let Ok(serde_json::Value::Array(list)) = serde_json::from_slice::<serde_json::Value>(body) else { return false };
         let ids: Vec<&str> = list.iter().filter_map(|d| d.get("id").and_then(|v| v.as_str())).collect();
         if ids.len() != list.len() {
@@ -790,6 +820,13 @@ impl Bridge {
                 }
             },
             Some(known) => {
+                // still listed after the sign-out here was done (its unlink never reached the server, or it was a logout
+                // only): the mark is stale, and an unlink from elsewhere later must erase. Only for a list that went out
+                // with no sign-out under way and none since: one answered meanwhile may predate the unlink (issue #29)
+                let settled = marks_before.is_some_and(|m| m == self.marks.load(Ordering::SeqCst) && self.marking.load(Ordering::SeqCst) == 0);
+                if settled && self.signed_out_here.get().as_deref() == Some(known.as_str()) {
+                    self.signed_out_here.set(None);
+                }
                 // listed: the signed-in account is the one it belongs to (an install from before the paired account
                 // was kept, or a registration answered before the account was known, records it now)
                 if let (Some(a), None) = (self.signed_in_account(), self.paired_account.get()) {
@@ -1021,6 +1058,9 @@ impl Bridge {
     }
 
     pub async fn send(&self, req: ApiRequest) -> Result<ApiResponse, String> {
+        if crate::revoke::wiping() {
+            return Err("network".into());
+        }
         let url = resolve_target(&self.base, &req.url).map_err(|e| e.to_string())?;
         let method = check_method(&req.method).map_err(|e| e.to_string())?;
         let path = url.path().to_string();
@@ -1055,14 +1095,25 @@ impl Bridge {
         if ends_session(&method, &path) || (method == reqwest::Method::POST && canonical_path(&path) == LOGOUT_PATH) {
             self.endings.fetch_add(1, Ordering::SeqCst);
         }
-        // the page's own Sign out unlinks this computer's device, then signs out (issue #29): kept as "signed out here"
-        // before either goes out, so that device gone later erases nothing
-        if ends_session(&method, &path) || self.unlinks_this_device(&method, &path) {
-            self.mark_signed_out_here();
-        }
         let pairing_started = self.pairing_ends.load(Ordering::SeqCst);
         let page_sent = page_bearer(&req.headers);
         let mut slot = page_sent.as_deref().and_then(|b| self.slot_of(b));
+        // the page's own Sign out unlinks this computer's device, then signs out (issue #29): kept as "signed out here"
+        // before either goes out, so that device gone later erases nothing. Not a pairing's session end (the pairing
+        // page's endTokenSession) or a call without credentials: neither signs this computer out. An unlink whose mark
+        // can't be kept doesn't go out (it would be taken for one from elsewhere); the page's sign-out goes on
+        let unlinking = self.unlinks_this_device(&method, &path);
+        let marking = unlinking || (ends_session(&method, &path) && !omit && slot != Some(Slot::Pairing));
+        let _marking = marking.then(|| {
+            self.marks.fetch_add(1, Ordering::SeqCst);
+            Marking::start(&self.marking)
+        });
+        if marking && !self.mark_signed_out_here() && unlinking {
+            return Err("network".into());
+        }
+        // a device list started with no sign-out of this computer under way (issue #29: a list that still has the
+        // marked device clears the mark only then)
+        let marks_before = (self.marking.load(Ordering::SeqCst) == 0).then(|| self.marks.load(Ordering::SeqCst));
         // the pinned SPA's PairPage trades the pairing token for a cookie session; on the server that spends it, and
         // the jar's cookie ends at Quit, so this computer would hold nothing after a restart. With no sync token here
         // the bridge answers the trade itself: the token becomes this computer's (Credential Manager) and stands in for
@@ -1236,7 +1287,7 @@ impl Bridge {
         let mut erased = false;
         if status.is_success() && devices_call && own_sign_in {
             if method == reqwest::Method::GET && ours {
-                erased = self.judge_device_list(&bytes);
+                erased = self.judge_device_list(&bytes, marks_before);
             } else if method == reqwest::Method::POST {
                 // registered (or re-bound): the answer is this computer's DeviceView
                 if let Some(id) = serde_json::from_slice::<serde_json::Value>(&bytes).ok().as_ref().and_then(|v| v.get("id")?.as_str()) {
@@ -1250,7 +1301,10 @@ impl Bridge {
         }
         // the server doesn't know this computer's device: its re-bind refused as unknown, or the everyday push naming it
         // answered 404 (unlinked, wellbeing's sync.ts)
-        if own_sign_in && status == reqwest::StatusCode::NOT_FOUND && (rebind || self.pushes_as_this_device(&method, &path, body.as_deref())) {
+        // only the server's own answer for an unknown device (problem code `not_found`), never a proxy's bare 404
+        let unknown_device = status == reqwest::StatusCode::NOT_FOUND
+            && serde_json::from_slice::<serde_json::Value>(&bytes).ok().and_then(|v| v.get("code")?.as_str().map(|c| c == "not_found")) == Some(true);
+        if own_sign_in && unknown_device && (rebind || self.pushes_as_this_device(&method, &path, body.as_deref())) {
             erased = self.device_gone() == Gone::Erased;
         }
         if erased {
@@ -2834,12 +2888,98 @@ mod tests {
         let (ended, erased) = (counting(&b), counting_unlinked(&b));
         assert_eq!(run(b.send(req("GET", "/api/devices", &[], None))).unwrap().status, 401);
         assert_eq!((ended.load(Ordering::SeqCst), erased.load(Ordering::SeqCst)), (1, 0), "a 401 alone erased");
-        assert_eq!(s.ids.get().as_deref(), Some("dev-this"), "the device id goes with the 401");
+        assert_eq!(s.ids.get().as_deref(), Some("dev-this"), "the 401 keeps the device id");
         // signed in again
         s.disk.set(Some("device-secret-again".into()));
         run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap();
         assert_eq!(run(b.send(req("GET", "/api/devices", &[], None))).err().as_deref(), Some("network"));
         assert_eq!(erased.load(Ordering::SeqCst), 1, "the unlink seen offline was never erased");
+    }
+
+    #[test]
+    fn a_404_that_isnt_the_servers_not_found_erases_nothing() {
+        // review of #29: a proxy's or a moved route's 404 (no `not_found` code) is no device gone
+        let push = br#"{"deviceId":"dev-this","changes":[]}"#;
+        for answer in [b"<html>Not Found</html>".to_vec(), b"{}".to_vec(), br#"{"code":"route_missing"}"#.to_vec()] {
+            let f = fake(vec![(200, me("u-paired")), (404, answer)]);
+            let s = Stores::paired("u-paired");
+            let b = s.bridge(&f.base);
+            let erased = counting_unlinked(&b);
+            run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap();
+            assert_eq!(run(b.send(req("POST", "/api/everyday/changes", &[], Some(push)))).unwrap().status, 404);
+            assert_eq!(erased.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn a_mark_the_list_still_shows_listed_goes_and_the_erase_is_back() {
+        // review of #29: a Sign out here whose unlink never reached the server leaves a mark; the next sign-in's list
+        // still shows the device, so the mark is cleared, and a later unlink from elsewhere erases again
+        let f = fake(vec![
+            (200, me("u-paired")),
+            (200, device_list(&[("dev-this", true)])),
+            (200, device_list(&[("dev-phone", true)])),
+        ]);
+        let s = Stores::paired("u-paired");
+        s.mark.set(Some("dev-this".into()));
+        let b = s.bridge(&f.base);
+        let erased = counting_unlinked(&b);
+        run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap();
+        run(b.send(req("GET", "/api/devices", &[], None))).unwrap();
+        assert_eq!(s.mark.get(), None, "a stale mark stayed");
+        assert_eq!(run(b.send(req("GET", "/api/devices", &[], None))).err().as_deref(), Some("network"));
+        assert_eq!(erased.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_list_asked_for_before_a_sign_out_here_keeps_its_mark() {
+        // review of #29: a list that left before the mark was made (it can still show the device) clears nothing
+        let (f, open) = gated_fake(
+            vec![("GET /api/devices", 200, device_list(&[("dev-this", true)])), ("DELETE /api/devices/dev-this", 204, vec![])],
+            "GET /api/devices",
+        );
+        let s = Stores::paired("u-paired");
+        let b = s.bridge(&f.base);
+        std::thread::scope(|sc| {
+            let list = sc.spawn(|| run(b.send(req("GET", "/api/devices", &[], None))));
+            wait_for(&f, 1);
+            run(b.send(req("DELETE", "/api/devices/dev-this", &[], None))).unwrap();
+            drop(open);
+            list.join().unwrap().unwrap();
+        });
+        assert_eq!(s.mark.get().as_deref(), Some("dev-this"), "an older list cleared the mark");
+    }
+
+    #[test]
+    fn a_mark_that_cant_be_kept_stops_the_unlink_here() {
+        // review of #29: Credential Manager refused the mark; the unlink doesn't go out, so it can't later read as one
+        // from elsewhere
+        let f = fake(vec![(204, vec![])]);
+        let s = Stores::paired("u-paired");
+        let b = Bridge::with_all_stores(
+            f.base.clone(),
+            Box::new(s.disk.clone()),
+            Box::new(s.ids.clone()),
+            Box::new(s.accounts.clone()),
+            Box::new(Refusing),
+        );
+        assert_eq!(run(b.send(req("DELETE", "/api/devices/dev-this", &[], None))).err().as_deref(), Some("network"));
+        assert!(f.seen.lock().unwrap().is_empty(), "the unlink went out unmarked");
+    }
+
+    #[test]
+    fn a_new_account_sign_in_judges_nothing_until_its_account_is_known() {
+        // review of #29: another account signed in through accounts; until its `/me` answers, the paired account
+        // signed in before is no longer taken as signed in, so its list can't erase
+        let f = fake(vec![(200, me("u-paired")), (200, device_list(&[("dev-phone", true)]))]);
+        let s = Stores::paired("u-paired");
+        let b = s.bridge(&f.base);
+        let erased = counting_unlinked(&b);
+        run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap();
+        b.account_signed_in();
+        assert_eq!(run(b.send(req("GET", "/api/devices", &[], None))).unwrap().status, 200);
+        assert_eq!(erased.load(Ordering::SeqCst), 0);
+        assert_eq!(s.ids.get().as_deref(), Some("dev-this"));
     }
 
     #[test]
@@ -3382,6 +3522,51 @@ mod tests {
         assert!(a.signed_in(), "a stale stand-in signed the account out");
         assert!(is_stand_in("held-by-the-app-for-pairing-3") && is_stand_in(JWT_STAND_IN));
         assert!(!is_stand_in("made-up") && !is_stand_in("a.b.c") && !is_stand_in("x.held-by-the-app"));
+    }
+
+    #[test]
+    fn signed_in_through_accounts_a_sign_out_here_keeps_and_an_unlink_from_elsewhere_erases() {
+        // issue #29 on the path the wellbeing page really takes: its calls carry the account's access token. Its Sign out
+        // (DELETE /api/devices/{own id}, then POST /api/auth/logout, which becomes the session's end) leaves the mark and
+        // erases nothing at the next list; without a sign-out here the same list erases
+        for sign_out_here in [true, false] {
+            let mut answers = vec![(200, me("u-paired"))];
+            if sign_out_here {
+                answers.extend([(204, vec![]), (204, vec![]), (200, me("u-paired"))]);
+            }
+            answers.push((200, device_list(&[("dev-phone", false)])));
+            let f = fake(answers);
+            let acc = fake_accounts(vec![], Duration::ZERO);
+            let s = Stores::paired("u-paired");
+            s.disk.set(None);
+            let b = s.bridge(&f.base);
+            let a = Arc::new(Account::new(acc.base.clone(), Box::new(MemoryTokenStore::default())));
+            assert!(a.signed_in_with(Tokens { access: "access-29".into(), refresh: "refresh-29".into(), expires_at: later() }));
+            b.set_signin(a.clone());
+            let erased = counting_unlinked(&b);
+            run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap();
+            if sign_out_here {
+                run(b.send(req("DELETE", "/api/devices/dev-this", &[], None))).unwrap();
+                run(b.send(req("POST", "/api/auth/logout", &[], None))).unwrap();
+                assert!(!a.signed_in());
+                assert_eq!(s.mark.get().as_deref(), Some("dev-this"));
+                // signed in again through the browser
+                assert!(a.signed_in_with(Tokens { access: "access-29b".into(), refresh: "refresh-29b".into(), expires_at: later() }));
+                run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap();
+            }
+            let r = run(b.send(req("GET", "/api/devices", &[], None)));
+            let seen = f.seen.lock().unwrap();
+            assert!(header_of(seen.last().unwrap(), "authorization").is_some_and(|h| h.starts_with("Bearer access-29")), "the list went without the account's token");
+            if sign_out_here {
+                assert_eq!(r.unwrap().status, 200);
+                assert_eq!(erased.load(Ordering::SeqCst), 0, "a Sign out here erased");
+            } else {
+                assert_eq!(r.err().as_deref(), Some("network"));
+                assert_eq!(erased.load(Ordering::SeqCst), 1, "an unlink from elsewhere wasn't erased");
+            }
+        }
+        // the app keeps the mark in Credential Manager (a memory store wouldn't outlive the crash)
+        assert!(include_str!("lib.rs").contains("tokens::signed_out_here_store(&base)"));
     }
 
     #[test]

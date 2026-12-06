@@ -10,9 +10,11 @@
 - **How I read "401 with the session ended": not an erase on its own.** The server gives no unlink code; a password
   change, "sign out everywhere" or a lost rotation reply answer the same 401. The 401 asks to sign in and keeps the
   device id; the list after that sign-in decides. **Limit:** a lost computer nobody signs into again is not erased.
-- **Limit:** a Sign out here whose unlink never reached the server, then an unlink from elsewhere before the next
-  sign-in: not erased (the mark still names the device). Tests: self sign-out, remote unlink (list, re-bind, push),
-  crash between unlink and logout, unlink seen offline then online; the lab journey (step 6) expects the erase.
+- **Review fixes:** a list (asked after the mark) still showing the device clears a stale mark; only a 404 with the
+  server's `not_found` counts; a new account sign-in judges nothing until its `/me`; a mark Credential Manager refuses
+  stops the unlink; the erase leaves the page first, refuses calls meanwhile, and is kept as `erase-pending` until
+  WebView2's clear is done (an erase cut short runs again at start). Tests: self sign-out, remote unlink (list, re-bind,
+  push), crash between unlink and logout, unlink seen offline then online, each fix; lab step 6 expects the erase.
 ## Issue #28 (review fixes for PR #27; with it, closes #26)
 - **I1, signed-out usage kept:** the outbox waits in `screen-time.bin` (app local data, DPAPI for this Windows user),
   written each minute it changed, at a take, Quit and Windows shutdown; deleted when empty; read back at start (lab
@@ -59,8 +61,8 @@
   a run created (**your call**). `wincheck/desk.ps1` (desktop-pipeline) still needs `OLS_CRED_PREFIX`. Notifications:
   Windows' settings decide.
 ## Checks
-- 2026-12-06, issue #29 (real SPA 96ef6c23 in `dist/`): `cargo test --workspace` 235 + 1 passed; clippy clean;
-  `npm run test:js` 42/42. Not run: wincheck `--lab`, accountcheck, installcheck (windows beside your install).
+- 2026-12-06, issue #29 (real SPA 96ef6c23 in `dist/`): `cargo test --workspace` 241 + 1 passed; clippy clean;
+  `npm run test:js` 42/42; independent review's findings fixed (above). Not run: wincheck `--lab`, accountcheck, installcheck (windows beside your install).
 - 2026-12-06, issue #28 (real SPA 96ef6c23 in `dist/`): `cargo test --workspace` 225 + 1 passed; clippy clean;
   `npm run test:js` 41/41; `npm run tauri build --bundles nsis` built the 0.3.0 installer with the new hook (makensis
   accepted it; unsigned, kept here, handed to nobody). Independent review of the diff: no blocking finding; its

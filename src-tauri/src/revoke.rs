@@ -24,8 +24,42 @@ use std::time::Duration;
 
 use tauri::{AppHandle, Manager};
 
-/// Set while an erase runs: more 401s and unlinks from calls already on their way change nothing.
+/// Set while an erase runs: more 401s and unlinks from calls already on their way change nothing, and the bridge sends
+/// nothing (a call answered now could store a device id or a token after they were forgotten).
 static WIPING: AtomicBool = AtomicBool::new(false);
+
+/// Whether an erase runs now (the bridge refuses calls meanwhile).
+pub fn wiping() -> bool {
+    WIPING.load(Ordering::SeqCst)
+}
+
+/// The Credential Manager target that says an erase started and the page's data isn't cleared yet
+/// (`<prefix>erase-pending`): written before anything goes, deleted once WebView2's clear is done. Found at start, the
+/// erase runs again (the app quit, crashed or Windows shut down in between: nothing else would find the unlink again).
+pub fn pending_target() -> String {
+    format!("{}erase-pending", crate::tokens::prefix())
+}
+
+/// Where the pending mark is kept: Credential Manager on Windows; nowhere elsewhere.
+fn pending_vault() -> Option<Box<dyn crate::tokens::Vault>> {
+    #[cfg(windows)]
+    {
+        Some(Box::new(crate::tokens::CredentialManager))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// At start: an erase that didn't finish runs again.
+pub fn resume_pending(app: &AppHandle) {
+    let Some(v) = pending_vault() else { return };
+    if matches!(v.read(&pending_target()), Ok(Some(s)) if !s.is_empty()) {
+        eprintln!("unlinked: an erase didn't finish before the app ended; erasing again");
+        revoke(app);
+    }
+}
 
 /// What the native side keeps goes (the page's data is [`revoke`]'s): every token and the device id, the tracker's
 /// records and their kept copy (and, unless `keep_settings`, the settings), and the temporary copies of files under
@@ -71,31 +105,52 @@ pub fn revoke(app: &AppHandle) {
         return;
     }
     eprintln!("unlinked: this computer's device was unlinked from somewhere else; erasing this computer's data");
+    // kept first: an end of the app from here on runs the erase again at the next start
+    if let Some(v) = pending_vault() {
+        if let Err(e) = v.write(&pending_target(), "1") {
+            eprintln!("unlinked: keeping the erase as pending: {e}");
+        }
+    }
+    let w = app.get_webview_window("main");
+    let home = w.as_ref().and_then(start_page);
+    // off the page first: its timers, saves and calls stop with it, so nothing is written back
+    if let Some(w) = &w {
+        let _ = w.navigate("about:blank".parse().expect("about:blank"));
+    }
     let (now, _) = crate::tracking::now_and_offset();
     let files = app.try_state::<crate::files::OpenFiles>().map(|f| f.root.clone());
     wipe_native(&app.state::<crate::bridge::Bridge>(), &app.state::<crate::tracking::Tracking>(), files.as_deref(), now, crate::bridge::base_override().is_some());
     crate::tray::refresh(app);
-    let app = app.clone();
     std::thread::spawn(move || {
-        let done = || WIPING.store(false, Ordering::SeqCst);
-        let Some(w) = app.get_webview_window("main") else { return done() };
-        let Some(home) = start_page(&w) else { return done() };
-        // off the page first: its timers and saves stop with it, so nothing is written back after the clear
-        let _ = w.navigate("about:blank".parse().expect("about:blank"));
+        // `cleared`: the page's data is gone (or isn't this run's to clear): the pending mark goes
+        let finish = move |w: Option<&tauri::WebviewWindow>, home: Option<url::Url>, cleared: bool| {
+            if cleared {
+                if let Some(v) = pending_vault() {
+                    let _ = v.delete(&pending_target());
+                }
+            }
+            if let (Some(w), Some(home)) = (w, home) {
+                let _ = w.navigate(home);
+            }
+            WIPING.store(false, Ordering::SeqCst);
+        };
+        let Some(w) = w else { return finish(None, None, false) };
         std::thread::sleep(Duration::from_millis(800));
         // the start page only once WebView2 says the clear is done (it runs on after the call returns): it must not
         // open the old store, and the clear must not take what the new page writes
         let back = w.clone();
-        let then = move || {
-            let _ = back.navigate(home);
-            done();
-        };
+        let back_home = home.clone();
+        let then = move |cleared: bool| finish(Some(&back), back_home, cleared);
         if !may_clear_profile(crate::bridge::base_override().is_some(), std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_some()) {
             eprintln!("unlinked: a debug build on another server with the app's own profile: its data is not cleared");
-            return then();
+            return then(true);
         }
         if let Err(e) = clear_page_data(&w, Box::new(then)) {
+            // the window is back on the start page all the same; the next start tries the clear again
             eprintln!("unlinked: clearing the page's data failed: {e}");
+            if let Some(home) = home {
+                let _ = w.navigate(home);
+            }
             WIPING.store(false, Ordering::SeqCst);
         }
     });
@@ -107,17 +162,21 @@ pub fn may_clear_profile(other_server: bool, own_profile: bool) -> bool {
     !other_server || own_profile
 }
 
-/// Clears all of the WebView's data (IndexedDB, storage, cookies, cache), then `then` (from WebView2's completion).
+/// What runs after the clear, told whether the page's data is gone.
+type Then = Box<dyn FnOnce(bool) + Send>;
+
+/// Clears all of the WebView's data (IndexedDB, storage, cookies, cache), then `then(true)` (from WebView2's
+/// completion), or `then(false)` when the clear couldn't start.
 #[cfg(windows)]
-fn clear_page_data(w: &tauri::WebviewWindow, then: Box<dyn FnOnce() + Send>) -> Result<(), String> {
+fn clear_page_data(w: &tauri::WebviewWindow, then: Then) -> Result<(), String> {
     use webview2_com::ClearBrowsingDataCompletedHandler;
     use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2Profile2, ICoreWebView2_13};
     use windows_core::Interface;
     // run once: from the completion, or at once when the clear can't start
     let then = std::sync::Arc::new(std::sync::Mutex::new(Some(then)));
-    let run = |t: &std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>| {
+    let run = |t: &std::sync::Mutex<Option<Then>>, cleared: bool| {
         if let Some(f) = t.lock().ok().and_then(|mut g| g.take()) {
-            f();
+            f(cleared);
         }
     };
     let on_done = then.clone();
@@ -125,24 +184,24 @@ fn clear_page_data(w: &tauri::WebviewWindow, then: Box<dyn FnOnce() + Send>) -> 
         // SAFETY: WebView2 COM calls on the webview's own thread (with_webview runs there), on interfaces it handed out.
         let started = unsafe {
             pw.controller().CoreWebView2().and_then(|core| core.cast::<ICoreWebView2_13>()).and_then(|c| c.Profile()).and_then(|p| p.cast::<ICoreWebView2Profile2>()).and_then(|p| {
-                p.ClearBrowsingDataAll(&ClearBrowsingDataCompletedHandler::create(Box::new(move |_| {
-                    run(&on_done);
+                p.ClearBrowsingDataAll(&ClearBrowsingDataCompletedHandler::create(Box::new(move |r| {
+                    run(&on_done, r.is_ok());
                     Ok(())
                 })))
             })
         };
         if let Err(e) = started {
-            eprintln!("unlinked: clearing the page's data could not start: {e}; back to the start page all the same");
-            run(&then);
+            eprintln!("unlinked: clearing the page's data could not start: {e}; back to the start page, tried again at the next start");
+            run(&then, false);
         }
     })
     .map_err(|e| e.to_string())
 }
 
 #[cfg(not(windows))]
-fn clear_page_data(w: &tauri::WebviewWindow, then: Box<dyn FnOnce() + Send>) -> Result<(), String> {
+fn clear_page_data(w: &tauri::WebviewWindow, then: Then) -> Result<(), String> {
     w.clear_all_browsing_data().map_err(|e| e.to_string())?;
-    then();
+    then(true);
     Ok(())
 }
 
@@ -313,15 +372,25 @@ mod tests {
     #[test]
     fn the_start_page_comes_only_after_the_clear_is_done() {
         // wry's clear returns before WebView2 is done; the start page is opened from the completion handler
+        // review of #29: the erase is kept as pending before anything goes, and the page is left before the native
+        // erase, so no call of the old page lands after it
         let src = include_str!("revoke.rs");
         let body = src.split("pub fn revoke(").nth(1).unwrap().split("pub fn may_clear_profile").next().unwrap();
-        assert!(body.find("about:blank").unwrap() < body.find("clear_page_data(&w").unwrap(), "off the page before the clear");
-        assert_eq!(body.matches("navigate(home)").count(), 1);
-        let then = body.split("let then = move ||").nth(1).unwrap().split("};").next().unwrap();
-        assert!(then.contains("navigate(home)"), "the start page is the clear's `then`");
+        let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("revoke: {s}"));
+        assert!(at("v.write(&pending_target()") < at("about:blank") && at("about:blank") < at("wipe_native("));
+        assert!(at("wipe_native(") < at("clear_page_data(&w"), "the native erase before the page's clear");
+        let finish = body.split("let finish = move |").nth(1).unwrap().split("};").next().unwrap();
+        assert!(finish.contains("if cleared {") && finish.contains("v.delete(&pending_target())") && finish.contains("w.navigate(home)"));
+        assert!(body.contains("let then = move |cleared: bool| finish("), "the start page is the clear's `then`");
         assert!(!body.contains("clear_all_browsing_data"), "wry's clear doesn't wait");
         let clear = src.split("#[cfg(windows)]\nfn clear_page_data").nth(1).unwrap();
-        assert!(clear.contains("ClearBrowsingDataCompletedHandler::create") && clear.contains("run(&on_done)"));
+        assert!(clear.contains("ClearBrowsingDataCompletedHandler::create") && clear.contains("run(&on_done, r.is_ok())"));
+        assert!(clear.contains("run(&then, false)"), "a clear that can't start leaves the erase pending");
         assert!(body.contains("base_override().is_some()"), "the lab keeps the user's settings");
+        // an erase that didn't finish runs again at the next start; the bridge sends nothing while one runs
+        assert!(include_str!("lib.rs").contains("revoke::resume_pending(app.handle());"));
+        let bridge = include_str!("bridge.rs");
+        let send = bridge.split("pub async fn send(&self").nth(1).unwrap();
+        assert!(send[..200].contains("if crate::revoke::wiping() {"));
     }
 }
