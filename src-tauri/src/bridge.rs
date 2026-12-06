@@ -2836,11 +2836,13 @@ mod tests {
             run(b.send(req(method, path, &[], None))).unwrap();
             assert_eq!(s.mark.get().as_deref(), Some("dev-this"), "{method} {path}");
         }
-        // another device's unlink (from this computer's devices page) is no sign-out here
-        let f = fake(vec![(204, vec![])]);
+        // another device's unlink (from this computer's devices page), or a logout sent with credentials "omit" (it ends
+        // no sign-in of this computer's), is no sign-out here
+        let f = fake(vec![(204, vec![]), (204, vec![])]);
         let s = Stores::paired("u-paired");
         let b = s.bridge(&f.base);
         run(b.send(req("DELETE", "/api/devices/dev-phone", &[], None))).unwrap();
+        run(b.send(omitting(req("POST", "/api/auth/logout", &[], None)))).unwrap();
         assert_eq!(s.mark.get(), None);
     }
 

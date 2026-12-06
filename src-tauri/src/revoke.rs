@@ -52,12 +52,24 @@ fn pending_vault() -> Option<Box<dyn crate::tokens::Vault>> {
     }
 }
 
-/// At start: an erase that didn't finish runs again.
+/// The pending mark's values: the whole erase is still to run, or only the page's clear (the native erase was done,
+/// so a sign-in made since is kept).
+const PENDING_ALL: &str = "1";
+const PENDING_PAGE: &str = "page";
+
+/// At start: an erase that didn't finish runs again (only its page clear when the native erase was done).
 pub fn resume_pending(app: &AppHandle) {
     let Some(v) = pending_vault() else { return };
-    if matches!(v.read(&pending_target()), Ok(Some(s)) if !s.is_empty()) {
-        eprintln!("unlinked: an erase didn't finish before the app ended; erasing again");
-        revoke(app);
+    match v.read(&pending_target()) {
+        Ok(Some(s)) if s == PENDING_PAGE => {
+            eprintln!("unlinked: the page's data wasn't cleared before the app ended; clearing it now");
+            erase(app, false);
+        }
+        Ok(Some(s)) if !s.is_empty() => {
+            eprintln!("unlinked: an erase didn't finish before the app ended; erasing again");
+            erase(app, true);
+        }
+        _ => {}
     }
 }
 
@@ -72,16 +84,10 @@ pub fn wipe_native(bridge: &crate::bridge::Bridge, tracking: &crate::tracking::T
     }
 }
 
-/// The app's start page for the window's current origin.
-fn start_page(w: &tauri::WebviewWindow) -> Option<url::Url> {
-    let mut home = w.url().ok()?;
-    if home.scheme() == "about" {
-        return None;
-    }
-    home.set_path("/");
-    home.set_query(None);
-    home.set_fragment(None);
-    Some(home)
+/// The app's start page. Not read from the window: an erase resumed at start runs before the page has loaded, and
+/// the window shows nothing but the app's own origin anyway (`nav.rs`).
+fn start_page(_w: &tauri::WebviewWindow) -> Option<url::Url> {
+    Some(crate::nav::app_start())
 }
 
 /// A 401 on sync: the sign-in is gone (the bridge forgot it); the page starts afresh and the SPA asks to sign in.
@@ -101,13 +107,18 @@ pub fn sign_in_again(app: &AppHandle) {
 /// This computer's device was unlinked from somewhere else: erases and goes back to the start page (once at a time;
 /// from any thread).
 pub fn revoke(app: &AppHandle) {
+    eprintln!("unlinked: this computer's device was unlinked from somewhere else; erasing this computer's data");
+    erase(app, true);
+}
+
+/// The erase: the native side's (when `native`), then the page's. Kept as pending first, so an end of the app from
+/// here on runs what is left again at the next start.
+fn erase(app: &AppHandle, native: bool) {
     if WIPING.swap(true, Ordering::SeqCst) {
         return;
     }
-    eprintln!("unlinked: this computer's device was unlinked from somewhere else; erasing this computer's data");
-    // kept first: an end of the app from here on runs the erase again at the next start
     if let Some(v) = pending_vault() {
-        if let Err(e) = v.write(&pending_target(), "1") {
+        if let Err(e) = v.write(&pending_target(), if native { PENDING_ALL } else { PENDING_PAGE }) {
             eprintln!("unlinked: keeping the erase as pending: {e}");
         }
     }
@@ -117,10 +128,16 @@ pub fn revoke(app: &AppHandle) {
     if let Some(w) = &w {
         let _ = w.navigate("about:blank".parse().expect("about:blank"));
     }
-    let (now, _) = crate::tracking::now_and_offset();
-    let files = app.try_state::<crate::files::OpenFiles>().map(|f| f.root.clone());
-    wipe_native(&app.state::<crate::bridge::Bridge>(), &app.state::<crate::tracking::Tracking>(), files.as_deref(), now, crate::bridge::base_override().is_some());
-    crate::tray::refresh(app);
+    if native {
+        let (now, _) = crate::tracking::now_and_offset();
+        let files = app.try_state::<crate::files::OpenFiles>().map(|f| f.root.clone());
+        wipe_native(&app.state::<crate::bridge::Bridge>(), &app.state::<crate::tracking::Tracking>(), files.as_deref(), now, crate::bridge::base_override().is_some());
+        // the native erase is done: only the page's clear is left
+        if let Some(v) = pending_vault() {
+            let _ = v.write(&pending_target(), PENDING_PAGE);
+        }
+        crate::tray::refresh(app);
+    }
     std::thread::spawn(move || {
         // `cleared`: the page's data is gone (or isn't this run's to clear): the pending mark goes
         let finish = move |w: Option<&tauri::WebviewWindow>, home: Option<url::Url>, cleared: bool| {
@@ -379,6 +396,10 @@ mod tests {
         let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("revoke: {s}"));
         assert!(at("v.write(&pending_target()") < at("about:blank") && at("about:blank") < at("wipe_native("));
         assert!(at("wipe_native(") < at("clear_page_data(&w"), "the native erase before the page's clear");
+        // a clear that didn't finish runs again alone: a sign-in made since isn't taken by a second native erase
+        assert!(at("wipe_native(") < at("PENDING_PAGE);") && at("PENDING_PAGE);") < at("clear_page_data(&w"));
+        let resume = src.split("pub fn resume_pending(").nth(1).unwrap().split("\n}\n").next().unwrap();
+        assert!(resume.contains("s == PENDING_PAGE =>") && resume.find("erase(app, false)") < resume.find("erase(app, true)"));
         let finish = body.split("let finish = move |").nth(1).unwrap().split("};").next().unwrap();
         assert!(finish.contains("if cleared {") && finish.contains("v.delete(&pending_target())") && finish.contains("w.navigate(home)"));
         assert!(body.contains("let then = move |cleared: bool| finish("), "the start page is the clear's `then`");

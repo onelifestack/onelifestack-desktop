@@ -55,7 +55,8 @@ Classic (white, blue `#1a73e8`, dark follows Windows). `desktop-pipeline` skill,
 - `src-tauri/src/revoke.rs`: a sync 401 on this computer's sign-in forgets it and reloads, erasing nothing. Issue #29:
   unlinked **from elsewhere** erases (WebView2 clear, tokens, device id, outbox file, settings); a Sign out **here**
   keeps all. The bridge marks the device id (`<prefix>signed-out-here/<origin>`) before its own unlink or sign-out; as
-  the paired account, the device gone (list, re-bind/everyday-push 404) erases unless marked.
+  the paired account, the device gone (list, re-bind/everyday-push 404 `not_found`) erases unless marked. The erase is
+  kept as `<prefix>erase-pending` until WebView2's clear is done and resumes at start; the bridge sends nothing meanwhile.
 - Capabilities (app manifest in `build.rs`): the window gets only `allow-` `api-fetch`, `open-file`, `tracker-take`,
   `tracker-settings`, `tracker-status`, `tracker-ask-consent`, `reminder-toast`, `account-sign-in`; no `core:default` or plugin permissions.
 - `src-tauri/src/tray.rs`: today's total, Pause tracking for 1 hour / Resume (or Turn on tracking…), Apps to ignore…,

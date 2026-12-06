@@ -13,8 +13,9 @@
 - **Review fixes:** a list (asked after the mark) still showing the device clears a stale mark; only a 404 with the
   server's `not_found` counts; a new account sign-in judges nothing until its `/me`; a mark Credential Manager refuses
   stops the unlink; the erase leaves the page first, refuses calls meanwhile, and is kept as `erase-pending` until
-  WebView2's clear is done (an erase cut short runs again at start). Tests: self sign-out, remote unlink (list, re-bind,
-  push), crash between unlink and logout, unlink seen offline then online, each fix; lab step 6 expects the erase.
+  WebView2's clear is done (cut short: what is left runs at the next start; after the native part, only the clear).
+- **Limits:** a Sign out here whose unlink never reached the server, then an unlink from elsewhere before the next
+  list: not erased. The real erase (WebView2 clear, `erase-pending`, resume) has source checks only; lab step 6 not run.
 ## Issue #28 (review fixes for PR #27; with it, closes #26)
 - **I1, signed-out usage kept:** the outbox waits in `screen-time.bin` (app local data, DPAPI for this Windows user),
   written each minute it changed, at a take, Quit and Windows shutdown; deleted when empty; read back at start (lab
@@ -62,11 +63,9 @@
   Windows' settings decide.
 ## Checks
 - 2026-12-06, issue #29 (real SPA 96ef6c23 in `dist/`): `cargo test --workspace` 241 + 1 passed; clippy clean;
-  `npm run test:js` 42/42; independent review's findings fixed (above). Not run: wincheck `--lab`, accountcheck, installcheck (windows beside your install).
-- 2026-12-06, issue #28 (real SPA 96ef6c23 in `dist/`): `cargo test --workspace` 225 + 1 passed; clippy clean;
-  `npm run test:js` 41/41; `npm run tauri build --bundles nsis` built the 0.3.0 installer with the new hook (makensis
-  accepted it; unsigned, kept here, handed to nobody). Independent review of the diff: no blocking finding; its
-  failed-write, unreadable-copy and 504 points are fixed above.
+  `npm run test:js` 42/42; the independent review's findings are fixed (above). Not run: see below.
+- 2026-12-06, issue #28: tests 225 + 1, clippy clean, JS 41/41; `tauri build --bundles nsis` built the 0.3.0
+  installer with the new hook (unsigned, kept here, handed to nobody); review: its points fixed above.
 - Not run: update proof (above); `wincheck`, `--lab`, accountcheck, installcheck `--signin-exe` (each opens windows
   beside your live install); `desk gate` (needs approval in worker sessions); CI: not seen from here.
 - Last update proof that ran: 0.1.0 → 0.1.1 (2026-12-02), 7/10, 0 failed, 3 not checked (toasts).
