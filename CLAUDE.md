@@ -52,11 +52,13 @@ Classic (white, blue `#1a73e8`, dark follows Windows). `desktop-pipeline` skill,
   window `mousemove` (`presence.rs`); `olsnetwork` from bridge.js shows the "Offline" note. Tested by `npm run test:js`.
 - `src-tauri/windows/hooks.nsh`: before install, waits for (then closes) a running old copy; after install, removes the old "OneLifeStack" copy (exe, uninstaller file (never run),
   shortcuts, uninstall entry, Run value; never app data) once the new shortcut exists. installcheck: not run yet (STATUS).
-- `src-tauri/src/revoke.rs`: a sync 401 on this computer's sign-in forgets it and reloads, erasing nothing. Issue #29:
-  unlinked **from elsewhere** erases (WebView2 clear, tokens, device id, outbox file, settings); a Sign out **here**
-  keeps all. The bridge marks the device id (`<prefix>signed-out-here/<origin>`) before its own unlink or sign-out; as
-  the paired account, the device gone (list, re-bind/everyday-push 404 `not_found`) erases unless marked. The erase is
-  kept as `<prefix>erase-pending` until WebView2's clear is done and resumes at start; the bridge sends nothing meanwhile.
+- `src-tauri/src/revoke.rs`: a plain sync 401 on this computer's sign-in forgets it and reloads, erasing nothing. Issue
+  #29: a 401 `device_unlinked` (onelifestack-app #791) on any call or refresh with this computer's sign-in erases
+  (WebView2 clear, tokens, device id, outbox file and its `.unreadable`, settings); never a 404 or a list. A Sign out
+  **here** keeps all: the bridge marks the device id (`<prefix>signed-out-here/<origin>`) before its own unlink or
+  sign-out, and a mark (or a sign-out on its way) turns `device_unlinked` into a plain sign-out. The erase is kept as
+  `<prefix>erase-pending` until WebView2's clear is done (≤ 30 s, else left for the next start) and resumes at start;
+  the bridge sends nothing meanwhile. Lab builds keep open-file copies in `lab/open-files`.
 - Capabilities (app manifest in `build.rs`): the window gets only `allow-` `api-fetch`, `open-file`, `tracker-take`,
   `tracker-settings`, `tracker-status`, `tracker-ask-consent`, `reminder-toast`, `account-sign-in`; no `core:default` or plugin permissions.
 - `src-tauri/src/tray.rs`: today's total, Pause tracking for 1 hour / Resume (or Turn on tracking…), Apps to ignore…,
@@ -70,7 +72,7 @@ Classic (white, blue `#1a73e8`, dark follows Windows). `desktop-pipeline` skill,
   exe>` adds the token's restart check and the phase 4 journey against local fake servers
   (`cargo build -p onelifestack-desktop --features custom-protocol`); `npm run installcheck -- ... --signin-exe <debug
   exe>` checks the sign-in outlives a restart (lab prefix, fake accounts); `npm run test:js` tests `desktop.js`.
-  `--lab`, accountcheck and installcheck `--signin-exe` share `lab/signinlab.mjs` (fake accounts, both unlinks); wincheck
+  `--lab`, accountcheck and installcheck `--signin-exe` share `lab/signinlab.mjs` (fake accounts with #791's answers); wincheck
   `--vault-era` is the old, unported password journey (STATUS.md).
 - `desk gate --no-build` from desktop-pipeline: the kit, app.json/tokens, commit-email and typecheck/vitest checks don't
   apply (no kit, no own React code, OneLifeStack identity); the rest do (drag and drop, per-user NSIS, one copy, pinned

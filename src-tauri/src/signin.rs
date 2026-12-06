@@ -339,6 +339,18 @@ struct TokenAnswer {
 #[derive(Deserialize)]
 struct ErrorAnswer {
     error: Option<String>,
+    /// a problem detail's code (`device_unlinked`, onelifestack-app #791)
+    code: Option<String>,
+}
+
+/// The problem code the server answers (401) to every call and refresh of a sign-in whose device was unlinked from
+/// another device (onelifestack-app #791, API.md Errors). A sign-out, a password change or "sign out everywhere" answer
+/// a plain 401 (a refresh: 400 `invalid_grant`), and this computer unlinking itself does too.
+pub const DEVICE_UNLINKED: &str = "device_unlinked";
+
+/// Whether an answer is the server's 401 `device_unlinked`.
+pub fn is_device_unlinked(status: u16, body: &[u8]) -> bool {
+    status == 401 && serde_json::from_slice::<ErrorAnswer>(body).ok().and_then(|e| e.code).as_deref() == Some(DEVICE_UNLINKED)
 }
 
 /// Why a call to the token endpoint gave no tokens.
@@ -346,6 +358,9 @@ struct ErrorAnswer {
 pub enum TokenError {
     /// accounts refused the grant itself (`invalid_grant`): the code or the refresh token is dead
     InvalidGrant,
+    /// this computer's device was unlinked from another device (401 `device_unlinked`): the sign-in is over, and this
+    /// computer's data is erased (revoke.rs) unless it signed out here
+    DeviceUnlinked,
     /// any other answer from accounts (with its `error`, or the status)
     Refused(String),
     /// accounts can't answer now (a 5xx with no error code): try again later
@@ -393,6 +408,9 @@ pub async fn token_request(client: &reqwest::Client, accounts: &Url, form: &[(&s
     let status = res.status();
     let body = res.bytes().await.map_err(|_| TokenError::NoAnswer)?;
     if !status.is_success() {
+        if is_device_unlinked(status.as_u16(), &body) {
+            return Err(TokenError::DeviceUnlinked);
+        }
         let e = serde_json::from_slice::<ErrorAnswer>(&body).ok().and_then(|e| e.error);
         return Err(match e.as_deref() {
             Some("invalid_grant") => TokenError::InvalidGrant,
@@ -440,6 +458,7 @@ pub async fn sign_in_with(
     ];
     token_request(client, accounts, &form, None, now_secs()).await.map_err(|e| match e {
         TokenError::InvalidGrant => SignInError::Refused("invalid_grant".into()),
+        TokenError::DeviceUnlinked => SignInError::Refused(DEVICE_UNLINKED.into()),
         TokenError::Refused(r) => SignInError::Refused(r),
         TokenError::Network | TokenError::NoAnswer => SignInError::Refused("network".into()),
     })

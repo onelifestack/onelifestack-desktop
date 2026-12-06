@@ -98,6 +98,8 @@ pub trait OutboxFile: Send + Sync {
     fn delete(&self) -> Result<(), String>;
     /// Moves a copy this run can't read out of the way (kept, never overwritten by this run's writes).
     fn set_aside(&self) {}
+    /// Deletes the copy set aside, if any (the erase, issue #29).
+    fn delete_aside(&self) {}
 }
 
 /// Keeps nothing (tests that don't restart; a platform with no protected store).
@@ -159,11 +161,24 @@ impl OutboxFile for ProtectedFile {
     }
     fn set_aside(&self) {
         // still encrypted; the last one set aside is replaced
-        let aside = self.path.with_extension("bin.unreadable");
+        let aside = self.aside();
         let _ = std::fs::remove_file(&aside);
         if let Err(e) = std::fs::rename(&self.path, &aside) {
             eprintln!("tracking: setting the unreadable copy aside: {e}");
         }
+    }
+    fn delete_aside(&self) {
+        match std::fs::remove_file(self.aside()) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => eprintln!("tracking: deleting the unreadable copy: {e}"),
+            _ => {}
+        }
+    }
+}
+
+impl ProtectedFile {
+    /// Where an unreadable copy is set aside: next to the file, under its own name (a lab build's is its own too).
+    fn aside(&self) -> std::path::PathBuf {
+        self.path.with_extension("bin.unreadable")
     }
 }
 
@@ -380,8 +395,10 @@ impl Tracking {
         fresh.outbox = crate::tracker::Outbox::starting_at(now);
         *self.lock() = fresh;
         *self.consent.lock().unwrap_or_else(|p| p.into_inner()) = Consent::NotAsked;
-        // the kept outbox goes with what was in memory (a copy set aside as unreadable stays: it was never this run's)
+        // the kept outbox goes with what was in memory, and so does a copy set aside as unreadable (review of #32: it is
+        // this computer's screen time too, if older)
         self.persist();
+        self.file.delete_aside();
         if keep_stored {
             return;
         }
@@ -979,6 +996,9 @@ mod tests {
         let lib = include_str!("lib.rs");
         assert!(lib.contains("local.join(tracking::outbox_file_name(tokens::prefix()))"));
         assert_ne!(outbox_file_name(crate::tokens::prefix()), crate::files::FOLDER);
+        // the open-file copies too (cleared at start and by the erase): a lab build never clears the real app's
+        assert!(lib.contains(r#"if tokens::prefix() == tokens::TARGET_PREFIX { local.clone() } else { local.join("lab") }"#));
+        assert!(lib.contains("files::OpenFiles::start(&files_base)"));
     }
 
     #[cfg(windows)]
@@ -997,6 +1017,24 @@ mod tests {
         f.delete().unwrap();
         f.delete().unwrap();
         assert!(!f.path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_erase_deletes_the_copy_set_aside_too() {
+        // review of #32: an unreadable copy set aside (`screen-time.bin.unreadable`) is screen time too; the erase's reset
+        // deletes it with the kept outbox
+        let dir = std::env::temp_dir().join(format!("ols-aside-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("screen-time.bin");
+        std::fs::write(&path, b"not DPAPI").unwrap();
+        let file = ProtectedFile { path: path.clone() };
+        file.set_aside();
+        let aside = dir.join("screen-time.bin.unreadable");
+        assert!(aside.exists() && !path.exists());
+        let t = Tracking::start_with(IgnoredApps::new(Box::new(FakeVault::default()), ignored_target()), Box::new(FakeVault::default()), Box::new(ProtectedFile { path }), 0, 0);
+        t.reset(60_000, false);
+        assert!(!aside.exists(), "the copy set aside outlived the erase");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -173,7 +173,10 @@ pub fn run() {
         .setup(|app| {
             // temporary copies of vault files opened in their own app: this run's folder (the last run's is deleted)
             let local = app.path().app_local_data_dir()?;
-            app.manage(files::OpenFiles::start(&local));
+            // a lab build (its own Credential Manager prefix) keeps its copies apart: the folder is cleared at start and
+            // by the erase, and the real app's is in the same app data
+            let files_base = if tokens::prefix() == tokens::TARGET_PREFIX { local.clone() } else { local.join("lab") };
+            app.manage(files::OpenFiles::start(&files_base));
             // the tracker, with the apps to ignore from Credential Manager and what waited for the page at the last Quit
             // (kept encrypted for this Windows user next to the WebView data, issue #28; a lab build's file is its own)
             let (now, offset) = tracking::now_and_offset();

@@ -9,9 +9,9 @@
 //
 // --lab <debug exe> (issue #28 M5): today's sign-in through accounts against local fakes on 127.0.0.1, the journey in
 // lab/signinlab.mjs (shared with installcheck and accountcheck): a planted made-up refresh token signs in and outlives a
-// restart, the page registers this computer, its Sign out erases nothing, and unlinked from another device the app asks
-// to sign in again (nothing erased by that 401), then, signed in again, erases this computer's data (issue #29: an
-// unlink from elsewhere erases, a Sign out here doesn't). It needs a build that reads
+// restart, the page registers this computer, its Sign out and a plain 401 erase nothing, and unlinked from another
+// device while away, the 401 device_unlinked back online erases this computer's data with no sign-in, and an erase cut
+// short resumes at start (issue #29, onelifestack-app #791). It needs a build that reads
 // OLS_ACCOUNTS_BASE / OLS_API_BASE, which only debug builds do: `cargo build -p onelifestack-desktop --features
 // custom-protocol` gives target/debug/onelifestack-desktop.exe.
 // --lab <exe> --vault-era: the old phase 4/5 journey (password sign-up, recovery file, toasts, ended session, another

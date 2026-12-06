@@ -2,23 +2,25 @@
 //! **from somewhere else** (another device, Settings → devices in a browser) erases this computer's data; a Sign out
 //! **on this computer** keeps it (the page's Sign out unlinks its device first: bridge.rs tells the two apart with the
 //! self sign-out mark).
-//! - **A 401** ([`sign_in_again`]): the bridge has already forgotten this computer's token and cookies; the page is
-//!   loaded afresh and the SPA asks to sign in. Nothing is erased yet: a password change, "sign out everywhere" and an
-//!   unlink all answer the same 401. The device id stays, so the next look at the device decides.
-//! - **Unlinked from somewhere else** ([`revoke`]): signed in as the account the device was registered with, the device
-//!   is missing from the account's list, its re-bind answers 404, or the everyday push naming it answers 404, and no
-//!   sign-out on this computer marked it (bridge.rs). Then what this computer keeps goes (the 2026-12-01 behaviour), and
-//!   the window starts again at the start page, which asks to sign in:
+//! - **A plain 401** ([`sign_in_again`]): a sign-out, a password change, "sign out everywhere". The bridge has already
+//!   forgotten this computer's token and cookies; the page is loaded afresh and the SPA asks to sign in. Nothing erased.
+//! - **Unlinked from another device** ([`revoke`]): a call or a refresh with this computer's sign-in answered 401
+//!   `device_unlinked` (onelifestack-app #791; a lost computer gets it as soon as it is back online), and no sign-out
+//!   on this computer marked it (bridge.rs). Never a 404 or a device missing from a list. Then what this computer keeps
+//!   goes (the 2026-12-01 behaviour), and the window starts again at the start page, which asks to sign in:
 //! - every token the bridge holds (the sign-in through accounts, whose session is ended on the server in the
 //!   background; sync's token, a pairing's, the cookie jar), the device id, its account and the self sign-out mark;
-//! - the tracker's records waiting for the page and their kept copy (`screen-time.bin`, issue #28), and the settings in
+//! - the tracker's records waiting for the page and their kept copy (`screen-time.bin`, issue #28, and a copy set aside
+//!   as unreadable), and the settings in
 //!   Credential Manager (apps to ignore, a pause, the answer to "may My Digital Well Being track?");
 //! - the temporary copies of files opened in their own app;
 //! - the page's own data: its store (IndexedDB), its storage and cookies (WebView2 clears them all, with the page off
 //!   them on `about:blank` first, so it can't write anything back).
 //!
 //! The lab's fake server (debug builds, `OLS_API_BASE`) erases only what is its own: its tokens, its outbox file and the
-//! page's data in its own scratch profile, never the settings, which this Windows user shares with the real app.
+//! page's data in its own scratch profile and its own open-file copies (`lab/open-files`), never the settings, which
+//! this Windows user shares with the real app. An erase whose WebView2 clear never reports back ends after
+//! [`CLEAR_TIMEOUT`], kept as pending.
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -130,6 +132,7 @@ fn erase(app: &AppHandle, native: bool) {
     }
     if native {
         let (now, _) = crate::tracking::now_and_offset();
+        // (a lab build's open-file copies are in a folder of its own: lib.rs)
         let files = app.try_state::<crate::files::OpenFiles>().map(|f| f.root.clone());
         wipe_native(&app.state::<crate::bridge::Bridge>(), &app.state::<crate::tracking::Tracking>(), files.as_deref(), now, crate::bridge::base_override().is_some());
         // the native erase is done: only the page's clear is left
@@ -156,21 +159,53 @@ fn erase(app: &AppHandle, native: bool) {
         // the start page only once WebView2 says the clear is done (it runs on after the call returns): it must not
         // open the old store, and the clear must not take what the new page writes
         let back = w.clone();
-        let back_home = home.clone();
-        let then = move |cleared: bool| finish(Some(&back), back_home, cleared);
+        let then = move |cleared: bool| finish(Some(&back), home, cleared);
         if !may_clear_profile(crate::bridge::base_override().is_some(), std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_some()) {
             eprintln!("unlinked: a debug build on another server with the app's own profile: its data is not cleared");
             return then(true);
         }
-        if let Err(e) = clear_page_data(&w, Box::new(then)) {
+        // run once: from the clear's completion, or as not cleared when it can't start or WebView2 never calls back
+        // (review of #32: the erase would hold the bridge shut until Quit); the pending mark stays for the next start
+        let done = Once::new(Box::new(then));
+        let timer = done.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(CLEAR_TIMEOUT);
+            if timer.run(false) {
+                eprintln!("unlinked: WebView2 never said the clear was done; back to the start page, tried again at the next start");
+            }
+        });
+        let on_done = done.clone();
+        if let Err(e) = clear_page_data(&w, Box::new(move |cleared| {
+            on_done.run(cleared);
+        })) {
             // the window is back on the start page all the same; the next start tries the clear again
             eprintln!("unlinked: clearing the page's data failed: {e}");
-            if let Some(home) = home {
-                let _ = w.navigate(home);
-            }
-            WIPING.store(false, Ordering::SeqCst);
+            done.run(false);
         }
     });
+}
+
+/// How long the erase waits for WebView2's clear to say it is done before it gives up on it for this run.
+pub const CLEAR_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A [`Then`] that runs at most once, whoever calls first.
+#[derive(Clone)]
+struct Once(std::sync::Arc<std::sync::Mutex<Option<Then>>>);
+impl Once {
+    fn new(f: Then) -> Self {
+        Once(std::sync::Arc::new(std::sync::Mutex::new(Some(f))))
+    }
+    /// Runs it, unless it already ran: true when this call ran it.
+    fn run(&self, cleared: bool) -> bool {
+        let f = self.0.lock().unwrap_or_else(|p| p.into_inner()).take();
+        match f {
+            Some(f) => {
+                f(cleared);
+                true
+            }
+            None => false,
+        }
+    }
 }
 
 /// Whether the erase may clear the WebView's data: always for the app's own server; for a debug build pointed at
@@ -364,7 +399,7 @@ mod tests {
     }
 
     #[test]
-    fn a_401_asks_to_sign_in_and_only_an_unlink_from_elsewhere_erases() {
+    fn a_plain_401_asks_to_sign_in_and_only_an_unlink_from_elsewhere_erases() {
         // the session-ended path reloads the start page and erases nothing; the erase is the unlinked hook's only
         let src = include_str!("revoke.rs");
         let again = src.split("pub fn sign_in_again(").nth(1).unwrap().split("pub fn revoke(").next().unwrap();
@@ -375,6 +410,20 @@ mod tests {
         let lib = include_str!("lib.rs");
         assert!(lib.contains("on_session_ended(Box::new(move || revoke::sign_in_again(&ended_app)))"));
         assert!(lib.contains("on_unlinked(Box::new(move || revoke::revoke(&revoke_app)))"));
+    }
+
+    #[test]
+    fn the_end_of_the_clear_runs_once_whoever_comes_first() {
+        // the completion and the timeout race: the first one ends the erase (clears WIPING, keeps or deletes the
+        // pending mark), the other does nothing
+        let runs = Arc::new(Mutex::new(Vec::new()));
+        let r = runs.clone();
+        let done = Once::new(Box::new(move |cleared| r.lock().unwrap().push(cleared)));
+        let timer = done.clone();
+        assert!(timer.run(false), "the timeout came first");
+        assert!(!done.run(true), "the late completion ran again");
+        assert_eq!(*runs.lock().unwrap(), vec![false], "the pending mark must stay: the clear isn't known done");
+        assert!(CLEAR_TIMEOUT >= Duration::from_secs(10) && CLEAR_TIMEOUT <= Duration::from_secs(60));
     }
 
     #[test]
@@ -407,6 +456,10 @@ mod tests {
         let clear = src.split("#[cfg(windows)]\nfn clear_page_data").nth(1).unwrap();
         assert!(clear.contains("ClearBrowsingDataCompletedHandler::create") && clear.contains("run(&on_done, r.is_ok())"));
         assert!(clear.contains("run(&then, false)"), "a clear that can't start leaves the erase pending");
+        // review of #32: a completion that never comes ends the erase after CLEAR_TIMEOUT, as not cleared (pending kept)
+        let timer = body.split("let timer = done.clone();").nth(1).unwrap();
+        assert!(timer.contains("std::thread::sleep(CLEAR_TIMEOUT)") && timer.contains("timer.run(false)"));
+        assert!(body.contains("let done = Once::new(Box::new(then));") && body.contains("done.run(false);"));
         assert!(body.contains("base_override().is_some()"), "the lab keeps the user's settings");
         // an erase that didn't finish runs again at the next start; the bridge sends nothing while one runs
         assert!(include_str!("lib.rs").contains("revoke::resume_pending(app.handle());"));

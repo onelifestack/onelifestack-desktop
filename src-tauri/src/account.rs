@@ -7,7 +7,7 @@
 //! - **One refresh at a time.** A rotated-out refresh token coming back ends the whole sign-in, so at most one
 //!   `refresh_token` request is in flight; every other caller waits for its result. The refresh runs as a task of its
 //!   own holding the gate, so a caller that gives up can't lose the rotated token or let a second refresh start.
-//! - **Only `invalid_grant` signs out.** No network, a timeout or a 5xx keeps the refresh token (it may be fine once the
+//! - **Only `invalid_grant` (or 401 `device_unlinked`: [`Bearer::Unlinked`], issue #29) signs out.** No network, a timeout or a 5xx keeps the refresh token (it may be fine once the
 //!   computer is back online, Review Focus 3).
 //! - **Sign out on the server first** (`DELETE /api/auth/session` with the access token, the bridge's part), then the
 //!   tokens go here ([`Account::forget`]); offline, they go all the same.
@@ -41,6 +41,9 @@ pub enum Bearer {
     /// signed in, but no token now (accounts unreachable, a 5xx or 429, a cool-down): the call must not go out bare,
     /// or its 401 would read as signed out to the page (review I-1)
     Unavailable,
+    /// accounts answered the refresh 401 `device_unlinked` (issue #29): the sign-in is over here, as with
+    /// [`Bearer::Ended`], and this computer's device was unlinked from another device (the bridge decides the erase)
+    Unlinked,
 }
 
 impl Bearer {
@@ -59,6 +62,8 @@ enum Refreshed {
     Access(String),
     /// accounts ended the sign-in (`invalid_grant`): signed out here too
     SignedOut,
+    /// accounts ended the sign-in because this computer's device was unlinked elsewhere (`device_unlinked`)
+    Unlinked,
     /// nothing now (no network, no refresh token): try again later, keep everything
     Nothing,
 }
@@ -215,6 +220,7 @@ impl Account {
         match r {
             Refreshed::Access(t) => Bearer::Token(t),
             Refreshed::SignedOut => Bearer::Ended,
+            Refreshed::Unlinked => Bearer::Unlinked,
             Refreshed::Nothing if self.signed_in() => Bearer::Unavailable,
             Refreshed::Nothing => Bearer::Ended,
         }
@@ -333,7 +339,7 @@ impl Account {
                     }
                     Refreshed::SignedOut
                 }
-                Err(TokenError::InvalidGrant) => {
+                Err(e @ (TokenError::InvalidGrant | TokenError::DeviceUnlinked)) => {
                     let ended = {
                         let _w = writing.lock().unwrap_or_else(|p| p.into_inner());
                         let ours = generation.load(Ordering::SeqCst) == started && refresh.get().as_deref() == Some(sent.as_str());
@@ -345,11 +351,15 @@ impl Account {
                         ours
                     };
                     if ended {
-                        eprintln!("account: accounts ended this sign-in (invalid_grant); signed out here");
+                        eprintln!("account: accounts ended this sign-in ({e:?}); signed out here");
                         if let Some(f) = changed.get() {
                             f(false);
                         }
-                        Refreshed::SignedOut
+                        if e == TokenError::DeviceUnlinked {
+                            Refreshed::Unlinked
+                        } else {
+                            Refreshed::SignedOut
+                        }
                     } else {
                         Refreshed::Nothing
                     }
@@ -486,6 +496,37 @@ mod tests {
         assert_eq!(*told.lock().unwrap(), vec![false], "the page is told");
         // another refused answer (not invalid_grant) keeps it
         let acc = fake_accounts(vec![(400, r#"{"error":"invalid_client"}"#.into())], Duration::ZERO);
+        let v = FakeVault::default();
+        let a = signed_in(&acc.base, &v, 0);
+        assert_eq!(run(a.bearer()), Bearer::Unavailable);
+        assert!(a.signed_in());
+    }
+
+    /// The server's answer to a refresh of a sign-in whose device was unlinked from another device (#791).
+    const UNLINKED: &str = r#"{"status":401,"title":"Unauthorized","code":"device_unlinked","detail":"This device was unlinked from your account"}"#;
+
+    #[test]
+    fn device_unlinked_on_a_refresh_ends_the_sign_in_and_says_so() {
+        // issue #29: accounts answers the refresh 401 device_unlinked: signed out here, and the caller learns why
+        let acc = fake_accounts(vec![(401, UNLINKED.into())], Duration::ZERO);
+        let v = FakeVault::default();
+        let a = signed_in(&acc.base, &v, 0);
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let t = told.clone();
+        a.on_change(Box::new(move |on| t.lock().unwrap().push(on)));
+        assert_eq!(run(a.bearer()), Bearer::Unlinked);
+        assert!(!a.signed_in());
+        assert!(v.0.lock().unwrap().is_empty(), "the refresh token stayed in Credential Manager");
+        assert_eq!(*told.lock().unwrap(), vec![false]);
+        // a later caller finds nobody signed in (the erase is the first caller's to start, once)
+        assert_eq!(run(a.bearer()), Bearer::Ended);
+        // after an API refusal too
+        let acc = fake_accounts(vec![(401, UNLINKED.into())], Duration::ZERO);
+        let v = FakeVault::default();
+        let a = signed_in(&acc.base, &v, crate::signin::now_secs() + 900);
+        assert_eq!(run(a.after_refusal("access-old")), Bearer::Unlinked);
+        // a bare 401 from accounts is no unlink: kept, tried later
+        let acc = fake_accounts(vec![(401, String::new())], Duration::ZERO);
         let v = FakeVault::default();
         let a = signed_in(&acc.base, &v, 0);
         assert_eq!(run(a.bearer()), Bearer::Unavailable);
