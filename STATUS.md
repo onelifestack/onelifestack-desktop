@@ -1,13 +1,23 @@
 # Status (2026-12-06)
+## Issue #29: unlink erase only when the unlink came from elsewhere (your decision, 2026-12-05)
+- **Sign out here keeps; unlink from elsewhere erases.** Before the page's own `DELETE /api/devices/{this computer's id}`
+  or any sign-out call goes out, the bridge keeps that id as "signed out here" (Credential Manager
+  `signed-out-here/<server>`, so a crash between the unlink and the logout still counts). Signed in as the account the
+  device was registered with, the device gone (missing from `GET /api/devices`, a re-bind's 404, an everyday push's 404
+  naming it) erases unless the mark names it: WebView2's `ClearBrowsingDataAll`, every token (the account sign-in too,
+  so you sign in once more after), device id, the kept `screen-time.bin`, the tracking settings. The answer that showed
+  it never reaches the page, so no new device is registered meanwhile. Another account signed in: nothing erased.
+- **How I read "401 with the session ended": not an erase on its own.** The server gives no unlink code; a password
+  change, "sign out everywhere" or a lost rotation reply answer the same 401. The 401 asks to sign in and keeps the
+  device id; the list after that sign-in decides. **Limit:** a lost computer nobody signs into again is not erased.
+- **Limit:** a Sign out here whose unlink never reached the server, then an unlink from elsewhere before the next
+  sign-in: not erased (the mark still names the device). Tests: self sign-out, remote unlink (list, re-bind, push),
+  crash between unlink and logout, unlink seen offline then online; the lab journey (step 6) expects the erase.
 ## Issue #28 (review fixes for PR #27; with it, closes #26)
-- **I1, signed-out usage kept:** the tracker's outbox waits in `screen-time.bin` in the app's local data folder,
-  encrypted for this Windows user (DPAPI); written once a minute when it changed, at a take, at Quit and at a Windows
-  shutdown, deleted when empty. The next start reads it back; a sign-in nudges the page again. Test: record, restart,
-  sign in, delivered. A lab build keeps its own file (`screen-time-com-onelifestack-desktop-lab.bin`), deleted with
-  the lab's targets. A write that fails removes the old copy (else hours the page took could come back as new); a copy
-  that can't be read is set aside (`.bin.unreadable`), never deleted. A batch the page took but didn't ack comes back
-  under its id, which the page skips (it keeps the last id it stored). **Limit:** what waited goes to whichever account
-  signs in next on this computer.
+- **I1, signed-out usage kept:** the outbox waits in `screen-time.bin` (app local data, DPAPI for this Windows user),
+  written each minute it changed, at a take, Quit and Windows shutdown; deleted when empty; read back at start (lab
+  builds: own file). A failed write removes the old copy; an unreadable one is set aside (`.bin.unreadable`). **Limit:**
+  what waited goes to whichever account signs in next on this computer.
 - **I2, old copy still running:** the hook now also runs before install: it waits up to 10 s for 0.1.2's exe, then
   (silent or `/P` update: at once; by hand: after an OK) closes it through Restart Manager, or stops the setup. If the
   old exe still can't go after install, its shortcuts and autostart value go anyway. Both builds' exe is
@@ -16,16 +26,10 @@
   the refresh (`invalid_grant`); a fresh token refused again reaches the page and the sign-in stays (p1c's open item).
 - **M2:** a new device taken from the list takes the signed-in account too. **M3:** the browser result pages use the
   Classic palette, light and dark. **M4:** the capability description says My Digital Well Being.
-- **M5:** `lab/signinlab.mjs` holds the sign-in journey (planted refresh token, restart, register, Sign out, then an
-  unlink from another device: asked to sign in again, nothing erased, registered again). installcheck
-  (`--signin-exe`), wincheck `--lab` and accountcheck all run it; `npm run test:js` tests its fake servers. **Not
-  ported** (no screens to check against): the old `--lab` journey's recovery file, toasts in Action Center, ended
-  session, another account, Quit's last take and relay checks; `--vault-era` keeps it, failing at the password step.
-- **410 `claimer_gone`** reaches the page untouched (test).
-- **Refresh reuse (accounts' 30 s window):** racing refreshes share one call; a lost reply (no answer, or a 5xx with
-  no code such as a proxy's 504) is sent again after 0.5 s, inside the window (10 s timeout). **Limit:** accounts unreachable for longer than ~30 s right after a
-  rotation it applied ends the sign-in (the retried old token is refused).
-- **Still waiting on you (left as they are):** the old vault's screen time (kept, not moved) and the unlink wipe (none).
+- **M5:** `lab/signinlab.mjs` is the sign-in journey run by installcheck `--signin-exe`, wincheck `--lab` and
+  accountcheck. **Not ported:** the old `--lab` journey's recovery file, toasts, another account, Quit's last take.
+- **Refresh reuse:** racing refreshes share one call; a lost reply is sent again after 0.5 s. **Limit:** accounts
+  unreachable for over ~30 s right after a rotation it applied ends the sign-in. **410 `claimer_gone`** reaches the page.
 ## Phase 2c (0.3.0): the desktop app becomes My Digital Well Being
 - **Not run, and it gates every 0.3.0 installer:** the update proof (0.1.2 → 0.3.0, `installcheck`). It needs a
   Windows user that has never had the app, signed in interactively (the app opens a window), with the 0.1.2 setup, the
@@ -41,7 +45,6 @@
   uninstaller's file, never run; shortcuts, uninstall entry, autostart value), never a folder tree or app data. A
   taskbar pin of the old app breaks.
 - **Your call: the old vault's screen time is kept, not moved** (invisible until an import ships in the app repo).
-- **Your call: no native wipe.** Nothing native erases; a lost computer is not wiped when you unlink it.
 - API base stays the homelab snapshot (`:8445`). Offline: `olsnetwork` → "Offline · showing what's on this computer".
 - **Known limits:** accounts down: not re-checked in a window. Toast press with the new name: not checked (Windows
   notifications are off for the app on this computer).
@@ -51,13 +54,13 @@
 - **Open:** a 401 retry resends a POST body; a 401 on a fresh token's retry still reaches the page; absolute-URL calls
   with no page bearer get no account token; the dead stand-in path is not checked against the SPA's real sync calls.
 - **Not checked:** real accounts' `/oauth2/authorize` for `ols-desktop`; a browser sign-in.
-## Issue #19 (0.1.2): the lab wrote the owner's tracking answer
-- Debug builds take `OLS_CRED_PREFIX`; lab scripts use `com.onelifestack.desktop.lab/` and delete it after, and delete
-  (and FAIL on) any `com.onelifestack.desktop/settings/*` a run created. **Your call:** that deletes under your prefix.
-- `wincheck/desk.ps1` (desktop-pipeline) still needs `OLS_CRED_PREFIX`.
-## Earlier (phase 5, PR #14)
-- **Notifications: Windows' settings decide.** Turn them off in Settings > System > Notifications > My Digital Well Being.
+## Earlier
+- #19: lab scripts use `com.onelifestack.desktop.lab/` and delete (and FAIL on) any `com.onelifestack.desktop/settings/*`
+  a run created (**your call**). `wincheck/desk.ps1` (desktop-pipeline) still needs `OLS_CRED_PREFIX`. Notifications:
+  Windows' settings decide.
 ## Checks
+- 2026-12-06, issue #29 (real SPA 96ef6c23 in `dist/`): `cargo test --workspace` 235 + 1 passed; clippy clean;
+  `npm run test:js` 42/42. Not run: wincheck `--lab`, accountcheck, installcheck (windows beside your install).
 - 2026-12-06, issue #28 (real SPA 96ef6c23 in `dist/`): `cargo test --workspace` 225 + 1 passed; clippy clean;
   `npm run test:js` 41/41; `npm run tauri build --bundles nsis` built the 0.3.0 installer with the new hook (makensis
   accepted it; unsigned, kept here, handed to nobody). Independent review of the diff: no blocking finding; its

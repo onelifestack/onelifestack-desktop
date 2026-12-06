@@ -53,6 +53,30 @@ test("an unlink from another device ends this computer's sign-in: its tokens get
   }
 });
 
+test("this computer's own unlink ends its sign-in as the real server does; only the sender differs from a remote unlink", async () => {
+  // issue #29: DELETE /api/devices/{id} (API.md) ends the device's sign-in, so the app's Sign out and an unlink from
+  // another device look the same on the server; only the desktop's self sign-out mark tells them apart
+  const s = await signInServers();
+  try {
+    const { body } = await refresh(s, "lab-refresh-1");
+    const reg = await (await call(s, "POST", "/api/devices", body.access_token, { kind: "desktop" })).json();
+    assert.equal((await call(s, "DELETE", `/api/devices/${reg.id}`, body.access_token)).status, 204);
+    assert.deepEqual([s.devices, s.seen.unlinks], [[], 1]);
+    assert.equal((await call(s, "GET", "/api/auth/me", body.access_token)).status, 401);
+    assert.equal((await refresh(s, body.refresh_token)).body.error, "invalid_grant");
+    // the app's session end afterwards is counted as tried (its token is refused)
+    assert.equal((await call(s, "DELETE", "/api/auth/session", body.access_token)).status, 401);
+    assert.equal(s.seen.endTries, 1);
+    // an unknown id unlinks nothing and ends nothing
+    const fresh = await refresh(s, s.expectedRefresh());
+    assert.equal((await call(s, "DELETE", "/api/devices/lab-dev-none", fresh.body.access_token)).status, 204);
+    assert.equal((await call(s, "GET", "/api/auth/me", fresh.body.access_token)).status, 200);
+    assert.equal(s.seen.unlinks, 1);
+  } finally {
+    s.close();
+  }
+});
+
 test("the page's session end makes accounts refuse the refresh token it had, and nothing else", async () => {
   const s = await signInServers();
   try {
@@ -74,6 +98,10 @@ test("the three lab scripts run the shared journey, and wincheck no longer expec
   assert.ok(!w.includes("sync.unlink("));
   // the old journey runs only when asked by name
   assert.ok(w.includes("if (labExe && vaultEra && !only4)") && w.includes("if (labExe && vaultEra && existsSync(labExe))"));
+  // issue #29: a Sign out here keeps the data; the unlink from another device erases it at the next sign-in
   const j = readFileSync(join(lab, "signinlab.mjs"), "utf8");
-  assert.ok(j.includes("unlinked from another device: asked to sign in again, nothing erased (no wipe, no Welcome)"));
+  assert.ok(j.includes("Sign out then sign in again erases nothing on this computer"));
+  assert.ok(j.includes("its 401 asks to sign in again and erases nothing yet"));
+  assert.ok(j.includes("this computer's data is erased (page, sign-in, kept screen time), no new device"));
+  assert.ok(!j.includes("its data all there"), "the journey still expects the unlinked computer's data to stay");
 });

@@ -1,14 +1,42 @@
-//! This computer's sign-in on sync ended. Under My Digital Well Being the page keeps its data in a plain local store
-//! that may be the only copy of the person's screen time, so nothing here ever erases it. Ruling 2026-12-01 (the SPA's
-//! own rule, `screentime/runtime.ts`): a 401 is not yet an unlink, it may be "sign out everywhere", a password change or
-//! an ended session. So:
+//! This computer's sign-in on sync ended, or its device was unlinked. Owner decision 2026-12-05 (issue #29): an unlink
+//! **from somewhere else** (another device, Settings → devices in a browser) erases this computer's data; a Sign out
+//! **on this computer** keeps it (the page's Sign out unlinks its device first: bridge.rs tells the two apart with the
+//! self sign-out mark).
 //! - **A 401** ([`sign_in_again`]): the bridge has already forgotten this computer's token and cookies; the page is
-//!   loaded afresh and the SPA asks to sign in. Nothing is erased: the page's data, the tracker's records and the
-//!   settings stay.
-//! - **A device no longer on the account's list** (the page's own Sign out unlinks it, another device can unlink it, or
-//!   its re-bind answers 404): erases nothing on this computer, and the app does nothing about it. The page registers
-//!   again and goes on (bridge.rs).
+//!   loaded afresh and the SPA asks to sign in. Nothing is erased yet: a password change, "sign out everywhere" and an
+//!   unlink all answer the same 401. The device id stays, so the next look at the device decides.
+//! - **Unlinked from somewhere else** ([`revoke`]): signed in as the account the device was registered with, the device
+//!   is missing from the account's list, its re-bind answers 404, or the everyday push naming it answers 404, and no
+//!   sign-out on this computer marked it (bridge.rs). Then what this computer keeps goes (the 2026-12-01 behaviour), and
+//!   the window starts again at the start page, which asks to sign in:
+//! - every token the bridge holds (the sign-in through accounts, whose session is ended on the server in the
+//!   background; sync's token, a pairing's, the cookie jar), the device id, its account and the self sign-out mark;
+//! - the tracker's records waiting for the page and their kept copy (`screen-time.bin`, issue #28), and the settings in
+//!   Credential Manager (apps to ignore, a pause, the answer to "may My Digital Well Being track?");
+//! - the temporary copies of files opened in their own app;
+//! - the page's own data: its store (IndexedDB), its storage and cookies (WebView2 clears them all, with the page off
+//!   them on `about:blank` first, so it can't write anything back).
+//!
+//! The lab's fake server (debug builds, `OLS_API_BASE`) erases only what is its own: its tokens, its outbox file and the
+//! page's data in its own scratch profile, never the settings, which this Windows user shares with the real app.
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
 use tauri::{AppHandle, Manager};
+
+/// Set while an erase runs: more 401s and unlinks from calls already on their way change nothing.
+static WIPING: AtomicBool = AtomicBool::new(false);
+
+/// What the native side keeps goes (the page's data is [`revoke`]'s): every token and the device id, the tracker's
+/// records and their kept copy (and, unless `keep_settings`, the settings), and the temporary copies of files under
+/// `files` (a copy still open in its app is left, as at Quit, and goes at the next start).
+pub fn wipe_native(bridge: &crate::bridge::Bridge, tracking: &crate::tracking::Tracking, files: Option<&std::path::Path>, now: i64, keep_settings: bool) {
+    bridge.forget_all();
+    tracking.reset(now, keep_settings);
+    if let Some(root) = files {
+        crate::files::clear(root);
+    }
+}
 
 /// The app's start page for the window's current origin.
 fn start_page(w: &tauri::WebviewWindow) -> Option<url::Url> {
@@ -23,8 +51,11 @@ fn start_page(w: &tauri::WebviewWindow) -> Option<url::Url> {
 }
 
 /// A 401 on sync: the sign-in is gone (the bridge forgot it); the page starts afresh and the SPA asks to sign in.
-/// Nothing is erased.
+/// Nothing is erased. Not while an erase runs.
 pub fn sign_in_again(app: &AppHandle) {
+    if WIPING.load(Ordering::SeqCst) {
+        return;
+    }
     eprintln!("signed out: sync refused this computer's sign-in; the page asks to sign in (nothing erased)");
     if let Some(w) = app.get_webview_window("main") {
         if let Some(home) = start_page(&w) {
@@ -33,19 +64,264 @@ pub fn sign_in_again(app: &AppHandle) {
     }
 }
 
+/// This computer's device was unlinked from somewhere else: erases and goes back to the start page (once at a time;
+/// from any thread).
+pub fn revoke(app: &AppHandle) {
+    if WIPING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    eprintln!("unlinked: this computer's device was unlinked from somewhere else; erasing this computer's data");
+    let (now, _) = crate::tracking::now_and_offset();
+    let files = app.try_state::<crate::files::OpenFiles>().map(|f| f.root.clone());
+    wipe_native(&app.state::<crate::bridge::Bridge>(), &app.state::<crate::tracking::Tracking>(), files.as_deref(), now, crate::bridge::base_override().is_some());
+    crate::tray::refresh(app);
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let done = || WIPING.store(false, Ordering::SeqCst);
+        let Some(w) = app.get_webview_window("main") else { return done() };
+        let Some(home) = start_page(&w) else { return done() };
+        // off the page first: its timers and saves stop with it, so nothing is written back after the clear
+        let _ = w.navigate("about:blank".parse().expect("about:blank"));
+        std::thread::sleep(Duration::from_millis(800));
+        // the start page only once WebView2 says the clear is done (it runs on after the call returns): it must not
+        // open the old store, and the clear must not take what the new page writes
+        let back = w.clone();
+        let then = move || {
+            let _ = back.navigate(home);
+            done();
+        };
+        if !may_clear_profile(crate::bridge::base_override().is_some(), std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_some()) {
+            eprintln!("unlinked: a debug build on another server with the app's own profile: its data is not cleared");
+            return then();
+        }
+        if let Err(e) = clear_page_data(&w, Box::new(then)) {
+            eprintln!("unlinked: clearing the page's data failed: {e}");
+            WIPING.store(false, Ordering::SeqCst);
+        }
+    });
+}
+
+/// Whether the erase may clear the WebView's data: always for the app's own server; for a debug build pointed at
+/// another one (the lab) only in a profile of its own (`WEBVIEW2_USER_DATA_FOLDER`), never the profile the real app uses.
+pub fn may_clear_profile(other_server: bool, own_profile: bool) -> bool {
+    !other_server || own_profile
+}
+
+/// Clears all of the WebView's data (IndexedDB, storage, cookies, cache), then `then` (from WebView2's completion).
+#[cfg(windows)]
+fn clear_page_data(w: &tauri::WebviewWindow, then: Box<dyn FnOnce() + Send>) -> Result<(), String> {
+    use webview2_com::ClearBrowsingDataCompletedHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2Profile2, ICoreWebView2_13};
+    use windows_core::Interface;
+    // run once: from the completion, or at once when the clear can't start
+    let then = std::sync::Arc::new(std::sync::Mutex::new(Some(then)));
+    let run = |t: &std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>| {
+        if let Some(f) = t.lock().ok().and_then(|mut g| g.take()) {
+            f();
+        }
+    };
+    let on_done = then.clone();
+    w.with_webview(move |pw| {
+        // SAFETY: WebView2 COM calls on the webview's own thread (with_webview runs there), on interfaces it handed out.
+        let started = unsafe {
+            pw.controller().CoreWebView2().and_then(|core| core.cast::<ICoreWebView2_13>()).and_then(|c| c.Profile()).and_then(|p| p.cast::<ICoreWebView2Profile2>()).and_then(|p| {
+                p.ClearBrowsingDataAll(&ClearBrowsingDataCompletedHandler::create(Box::new(move |_| {
+                    run(&on_done);
+                    Ok(())
+                })))
+            })
+        };
+        if let Err(e) = started {
+            eprintln!("unlinked: clearing the page's data could not start: {e}; back to the start page all the same");
+            run(&then);
+        }
+    })
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(not(windows))]
+fn clear_page_data(w: &tauri::WebviewWindow, then: Box<dyn FnOnce() + Send>) -> Result<(), String> {
+    w.clear_all_browsing_data().map_err(|e| e.to_string())?;
+    then();
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::tokens::{TokenStore, Vault};
+    use crate::tracker::{App, Sample};
+    use crate::tracking::{consent_target, ignored_target, paused_target, Consent, IgnoredApps, OutboxFile, Tracking};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct FakeVault(Arc<Mutex<HashMap<String, String>>>);
+    impl Vault for FakeVault {
+        fn read(&self, t: &str) -> Result<Option<String>, String> {
+            Ok(self.0.lock().unwrap().get(t).cloned())
+        }
+        fn write(&self, t: &str, s: &str) -> Result<(), String> {
+            self.0.lock().unwrap().insert(t.into(), s.into());
+            Ok(())
+        }
+        fn delete(&self, t: &str) -> Result<(), String> {
+            self.0.lock().unwrap().remove(t);
+            Ok(())
+        }
+    }
+
+    /// A slot kept in the fake vault under `key`.
+    struct Slot(FakeVault, &'static str);
+    impl TokenStore for Slot {
+        fn get(&self) -> Option<String> {
+            self.0.read(self.1).unwrap()
+        }
+        fn set(&self, t: Option<String>) {
+            match t {
+                Some(t) => self.0.write(self.1, &t).unwrap(),
+                None => self.0.delete(self.1).unwrap(),
+            }
+        }
+    }
+
+    /// The kept outbox, in memory, shared so the test can look at it.
+    #[derive(Clone, Default)]
+    struct MemFile(Arc<Mutex<Option<Vec<u8>>>>);
+    impl OutboxFile for MemFile {
+        fn read(&self) -> Result<Option<Vec<u8>>, String> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        fn write(&self, b: &[u8]) -> Result<(), String> {
+            *self.0.lock().unwrap() = Some(b.to_vec());
+            Ok(())
+        }
+        fn delete(&self) -> Result<(), String> {
+            *self.0.lock().unwrap() = None;
+            Ok(())
+        }
+    }
+
+    const TOKEN: &str = "com.onelifestack.desktop/https://homelab.tail38d2ad.ts.net:8445";
+    const ID: &str = "com.onelifestack.desktop/device-id/https://homelab.tail38d2ad.ts.net:8445";
+    const ACCOUNT: &str = "com.onelifestack.desktop/device-account/https://homelab.tail38d2ad.ts.net:8445";
+    const MARK: &str = "com.onelifestack.desktop/signed-out-here/https://homelab.tail38d2ad.ts.net:8445";
+
+    fn setup() -> (FakeVault, crate::bridge::Bridge, Tracking, MemFile) {
+        let v = FakeVault::default();
+        let base = crate::bridge::parse_base(crate::bridge::DEFAULT_API_BASE).unwrap();
+        let slot = |k| Box::new(Slot(v.clone(), k));
+        slot(TOKEN).set(Some("device-secret-unlinked".into()));
+        slot(ID).set(Some("dev-unlinked".into()));
+        slot(ACCOUNT).set(Some("u-alice".into()));
+        slot(MARK).set(Some("dev-older".into()));
+        let b = crate::bridge::Bridge::with_all_stores(base, slot(TOKEN), slot(ID), slot(ACCOUNT), slot(MARK));
+        let file = MemFile::default();
+        let t = Tracking::start_with(IgnoredApps::new(Box::new(v.clone()), ignored_target()), Box::new(v.clone()), Box::new(file.clone()), 0, 0);
+        t.set_consent(true);
+        t.ignored.save(&["steam.exe".into()]).unwrap();
+        t.pause_until(1_000, 9_000_000, 0);
+        t.lock().resume();
+        for i in 0..4 {
+            t.record(&Sample { at: 10_000 + i * 5_000, app: Some(App::new("a.exe", "A")), idle_ms: 0 }, 0);
+        }
+        t.record(&Sample { at: 30_000, app: None, idle_ms: 0 }, 0);
+        assert!(t.lock().outbox.waiting());
+        // what waits is kept on disk (issue #28), as it would be after a minute
+        t.persist();
+        assert!(file.0.lock().unwrap().is_some());
+        (v, b, t, file)
+    }
+
     #[test]
-    fn a_401_asks_to_sign_in_and_nothing_here_erases() {
-        // Ruling 2026-12-01: the session-ended path reloads the start page and erases nothing
+    fn an_unlinked_computer_keeps_no_token_no_settings_no_records_and_no_kept_outbox() {
+        let (v, b, t, file) = setup();
+        // a file opened in its own app earlier: its temporary copy goes too
+        let root = std::env::temp_dir().join(format!("ols-revoke-test-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("run-1")).unwrap();
+        std::fs::write(root.join("run-1").join("payslip.pdf"), b"%PDF").unwrap();
+        wipe_native(&b, &t, Some(&root), 60_000, false);
+        assert!(!root.exists(), "the file copies stayed");
+        assert!(v.0.lock().unwrap().is_empty(), "left in Credential Manager: {:?}", v.0.lock().unwrap().keys().collect::<Vec<_>>());
+        assert_eq!(b.device_id(), None, "the device id goes too (the next sign-in's list would erase again)");
+        assert_eq!(b.signed_out_here(), None);
+        assert!(!t.lock().outbox.waiting(), "records still wait for the page");
+        assert_eq!(*file.0.lock().unwrap(), None, "the kept screen-time file stayed");
+        assert_eq!(t.consent(), Consent::NotAsked, "tracking stays off until asked again");
+        assert!(t.lock().ignored().is_empty());
+        assert!(!t.lock().is_paused(70_000));
+        // nothing is recorded now
+        t.record(&Sample { at: 70_000, app: Some(App::new("a.exe", "A")), idle_ms: 0 }, 0);
+        t.record(&Sample { at: 75_000, app: Some(App::new("a.exe", "A")), idle_ms: 0 }, 0);
+        assert!(t.lock().seen().is_empty());
+    }
+
+    #[test]
+    fn an_unlinked_computer_keeps_no_sign_in_through_accounts() {
+        // the refresh token (Credential Manager) and the access token go with the rest
+        let (v, b, t, _) = setup();
+        let accounts = url::Url::parse("https://homelab.tail38d2ad.ts.net:8447").unwrap();
+        let target = crate::tokens::refresh_target(&accounts);
+        let a = std::sync::Arc::new(crate::account::Account::new(accounts, Box::new(crate::tokens::PersistentTokenStore::load(v.clone(), target.clone()))));
+        assert!(a.signed_in_with(crate::signin::Tokens { access: "access-unlinked".into(), refresh: "refresh-unlinked".into(), expires_at: i64::MAX }));
+        b.set_signin(a.clone());
+        // the session's end on the server runs on Tauri's runtime
+        tauri::async_runtime::block_on(async { wipe_native(&b, &t, None, 60_000, false) });
+        assert!(!a.signed_in());
+        assert_eq!(a.held_access(), None);
+        assert_eq!(v.read(&target).unwrap(), None, "the refresh token stayed in Credential Manager");
+    }
+
+    #[test]
+    fn the_lab_erases_its_own_tokens_and_outbox_and_never_the_users_settings() {
+        let (v, b, t, file) = setup();
+        wipe_native(&b, &t, None, 60_000, true);
+        let left: Vec<String> = v.0.lock().unwrap().keys().cloned().collect();
+        for k in [TOKEN, ID, ACCOUNT, MARK] {
+            assert!(!left.iter().any(|l| l == k), "{k} stayed");
+        }
+        for k in [ignored_target(), paused_target(), consent_target()] {
+            assert!(left.contains(&k), "{k} was deleted");
+        }
+        assert!(!t.lock().outbox.waiting());
+        assert_eq!(*file.0.lock().unwrap(), None, "the lab's kept outbox stayed");
+    }
+
+    #[test]
+    fn a_401_asks_to_sign_in_and_only_an_unlink_from_elsewhere_erases() {
+        // the session-ended path reloads the start page and erases nothing; the erase is the unlinked hook's only
         let src = include_str!("revoke.rs");
-        let code = src.split("#[cfg(test)]\nmod tests").next().unwrap();
-        let again = code.split("pub fn sign_in_again(").nth(1).unwrap();
+        let again = src.split("pub fn sign_in_again(").nth(1).unwrap().split("pub fn revoke(").next().unwrap();
         assert!(again.contains("w.navigate(home)"));
-        for wipe in ["wipe_native", "forget_all", "reset(", "clear_"] {
-            assert!(!code.contains(wipe), "revoke.rs erases: {wipe}");
+        for wipe in ["wipe_native", "clear_page_data", "forget_all", "reset("] {
+            assert!(!again.contains(wipe), "sign_in_again erases: {wipe}");
         }
         let lib = include_str!("lib.rs");
         assert!(lib.contains("on_session_ended(Box::new(move || revoke::sign_in_again(&ended_app)))"));
+        assert!(lib.contains("on_unlinked(Box::new(move || revoke::revoke(&revoke_app)))"));
+    }
+
+    #[test]
+    fn a_debug_build_on_another_server_never_clears_the_real_apps_profile() {
+        // the app's own server: always; the lab (another server) only in a scratch profile of its own
+        assert!(may_clear_profile(false, false));
+        assert!(may_clear_profile(false, true));
+        assert!(may_clear_profile(true, true));
+        assert!(!may_clear_profile(true, false), "a debug exe started by hand on OLS_API_BASE would clear the owner's data");
+    }
+
+    #[test]
+    fn the_start_page_comes_only_after_the_clear_is_done() {
+        // wry's clear returns before WebView2 is done; the start page is opened from the completion handler
+        let src = include_str!("revoke.rs");
+        let body = src.split("pub fn revoke(").nth(1).unwrap().split("pub fn may_clear_profile").next().unwrap();
+        assert!(body.find("about:blank").unwrap() < body.find("clear_page_data(&w").unwrap(), "off the page before the clear");
+        assert_eq!(body.matches("navigate(home)").count(), 1);
+        let then = body.split("let then = move ||").nth(1).unwrap().split("};").next().unwrap();
+        assert!(then.contains("navigate(home)"), "the start page is the clear's `then`");
+        assert!(!body.contains("clear_all_browsing_data"), "wry's clear doesn't wait");
+        let clear = src.split("#[cfg(windows)]\nfn clear_page_data").nth(1).unwrap();
+        assert!(clear.contains("ClearBrowsingDataCompletedHandler::create") && clear.contains("run(&on_done)"));
+        assert!(body.contains("base_override().is_some()"), "the lab keeps the user's settings");
     }
 }

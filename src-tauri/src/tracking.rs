@@ -371,19 +371,20 @@ impl Tracking {
         true
     }
 
-    /// Starts over (no unlink or sign-out calls this; tests do): what waits for the page, the open session, the ignore list, a pause and the answer go;
-    /// tracking is off until asked again. With `keep_stored`, the settings in Credential Manager stay (the lab's fake
-    /// server shares this Windows user's settings with the real app: they are never the lab's to delete).
+    /// Starts over (the erase after an unlink from elsewhere, revoke.rs, issue #29): what waits for the page, its kept
+    /// copy (`screen-time.bin`), the open session, the ignore list, a pause and the answer go; tracking is off until
+    /// asked again. With `keep_stored`, the settings in Credential Manager stay (the lab's fake server shares this
+    /// Windows user's settings with the real app: they are never the lab's to delete); the kept outbox goes either way.
     pub fn reset(&self, now: i64, keep_stored: bool) {
         let mut fresh = Tracker::new();
         fresh.outbox = crate::tracker::Outbox::starting_at(now);
         *self.lock() = fresh;
         *self.consent.lock().unwrap_or_else(|p| p.into_inner()) = Consent::NotAsked;
+        // the kept outbox goes with what was in memory (a copy set aside as unreadable stays: it was never this run's)
+        self.persist();
         if keep_stored {
             return;
         }
-        // the kept outbox goes with what was in memory
-        self.persist();
         for target in [ignored_target(), paused_target(), consent_target()] {
             if let Err(e) = self.settings.delete(&target) {
                 // an empty value reads as none (not asked, nothing ignored, no pause), as tokens.rs's tombstone does

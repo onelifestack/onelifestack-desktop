@@ -126,9 +126,16 @@ pub fn run() {
     tokens::sweep_leftovers_at_start(&base, &accounts);
     // the device token from Credential Manager (com.onelifestack.desktop/<server origin>), so sync works after a restart
     // and this computer's device id (com.onelifestack.desktop/device-id/<server origin>), and the account it was
-    // registered with (com.onelifestack.desktop/device-account/<server origin>); both only kept: a device no longer on
-    // the list erases nothing here, the page registers again
-    let bridge = bridge::Bridge::with_account_store(base.clone(), tokens::device_store(&base), tokens::device_id_store(&base), tokens::paired_account_store(&base));
+    // registered with (com.onelifestack.desktop/device-account/<server origin>), and the self sign-out mark
+    // (com.onelifestack.desktop/signed-out-here/<server origin>): an unlink from elsewhere erases, a Sign out here doesn't
+    // (issue #29)
+    let bridge = bridge::Bridge::with_all_stores(
+        base.clone(),
+        tokens::device_store(&base),
+        tokens::device_id_store(&base),
+        tokens::paired_account_store(&base),
+        tokens::signed_out_here_store(&base),
+    );
     // the sign-in through accounts: its access token goes on the page's account calls (plan p1c)
     bridge.set_signin(std::sync::Arc::new(account::Account::new(accounts.clone(), tokens::refresh_store(&accounts))));
     tauri::Builder::default()
@@ -183,11 +190,13 @@ pub fn run() {
             let script = bridge::bridge_script(app.state::<bridge::Bridge>().base());
             let nav_app = app.handle().clone();
             let popup_app = app.handle().clone();
-            // sync refused this computer's sign-in (401): sign in again, nothing erased (revoke.rs, Ruling 2026-12-01).
-            // A device no longer on the account's list (the page's own Sign out, or another device) erases nothing on
-            // this computer either: the page registers again
+            // sync refused this computer's sign-in (401): sign in again, nothing erased yet (revoke.rs, Ruling 2026-12-01).
+            // This computer's device unlinked from somewhere else (not by a Sign out here): erase and start again (owner
+            // decision 2026-12-05, issue #29)
             let ended_app = app.handle().clone();
             app.state::<bridge::Bridge>().on_session_ended(Box::new(move || revoke::sign_in_again(&ended_app)));
+            let revoke_app = app.handle().clone();
+            app.state::<bridge::Bridge>().on_unlinked(Box::new(move || revoke::revoke(&revoke_app)));
             // the sign-in through accounts started or ended (a sign-in, Sign out, accounts' invalid_grant): the page is
             // told with the window event `olsaccount` (detail {signedIn}); never a token
             let account_app = app.handle().clone();

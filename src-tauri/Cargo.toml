@@ -45,5 +45,9 @@ windows-sys = { version = "0.61", features = [
 # Action Center once answered: WinRT's toast API from Rust (tauri-plugin-notification's desktop side has no buttons, and
 # tauri-winrt-notification sets no tag); the version Tauri already uses; the window has no plugin permission
 windows = { version = "0.62", features = ["UI_Notifications", "Data_Xml_Dom", "Foundation"] }
+# the erase after an unlink from elsewhere (src/revoke.rs, issue #29): WebView2's ClearBrowsingDataAll with its
+# completion handler (wry's own call doesn't wait for it); the versions wry uses
+webview2-com = "0.39"
+windows-core = "0.62"
 [features]
 custom-protocol = ["tauri/custom-protocol"]

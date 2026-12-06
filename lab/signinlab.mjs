@@ -7,17 +7,21 @@
 // 1. the planted refresh token signs the app in at start (the page's /api/auth/me carries a refreshed access token);
 // 2. after a restart, still signed in with the rotated refresh token the first run stored;
 // 3. the page opens its own store and registers this computer once as a desktop; then signs out as the page does
-//    (DELETE /api/devices/<id>, POST /api/auth/logout);
-// 4. a fresh refresh token: signed in again, a second registration, and nothing on this computer was erased;
+//    (DELETE /api/devices/<id>, which ends this computer's sign-in as on the real server, then POST /api/auth/logout);
+// 4. a fresh refresh token: signed in again, a second registration, and nothing on this computer was erased (a Sign out
+//    here keeps the data, issue #29);
 // 5. unlinked from another device (the server revokes this computer's sign-in: its access tokens get 401, its refresh
-//    token invalid_grant, onelifestack-app DeviceService.remove): the app asks to sign in again and erases nothing; with
-//    a fresh refresh token, the page registers this computer again (a third registration) and its data is all there.
+//    token invalid_grant, onelifestack-app DeviceService.remove): the app asks to sign in again; that 401 alone erases
+//    nothing (a password change answers the same);
+// 6. a fresh refresh token: signed in again, the device list no longer has this computer's device, so the unlink came
+//    from elsewhere (owner decision 2026-12-05): the page's data, the lab's refresh token and its kept screen time are
+//    erased, no third registration, and the page asks to sign in.
 import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { randomBytes } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { LAB_ENV, LAB_PREFIX, writeLabCredential } from "./creds.mjs";
+import { LAB_ENV, LAB_OUTBOX, LAB_PREFIX, credentialThere, writeLabCredential } from "./creds.mjs";
 
 export const STORE = "onelifestack-wellbeing-lab-user"; // the page's IndexedDB database for the fake account
 export const PAGE_TEXT = "document.body ? document.body.innerText : ''";
@@ -39,11 +43,12 @@ export async function until(test, ms) {
 // Fake accounts (a refresh token that rotates on each use; any other refresh token is invalid_grant) and a fake app
 // server whose calls answer only an access token accounts handed out and nobody revoked. It holds the account's devices
 // (the wellbeing page lists them, registers this computer, patches and deletes it). The session end
-// (`DELETE /api/auth/session`) makes accounts refuse the refresh token it had; `unlink(id)` (another device unlinks this
-// one) revokes the whole sign-in: every access token handed out so far gets 401, and the refresh token invalid_grant.
-// Made-up values only.
+// (`DELETE /api/auth/session`) makes accounts refuse the refresh token it had; an unlink, by this computer's own
+// `DELETE /api/devices/{id}` or `unlink(id)` (another device unlinks this one), revokes the whole sign-in as the real
+// server does (API.md): every access token handed out so far gets 401, and the refresh token invalid_grant. Made-up
+// values only.
 export function signInServers() {
-  const seen = { refreshes: [], bearers: [], posts: [], postAuth: [], ended: 0, refused: 0, invalidGrants: 0 };
+  const seen = { refreshes: [], bearers: [], posts: [], postAuth: [], ended: 0, endTries: 0, unlinks: 0, refused: 0, invalidGrants: 0 };
   const devices = []; // oldest first; the last one is "current" (the most recently registered still held)
   const registered = []; // every id handed out
   let n = 1;
@@ -67,6 +72,15 @@ export function signInServers() {
     const k = Number((auth.match(/^Bearer lab-access-(\d+)$/) ?? [])[1]);
     return Number.isInteger(k) && k >= validFrom;
   };
+  // the device leaves the list and this computer's whole sign-in ends (DeviceService.remove)
+  const revoke = (id) => {
+    const i = devices.findIndex((x) => x.id === id);
+    if (i < 0) return false;
+    devices.splice(i, 1);
+    validFrom = n;
+    n += 1;
+    return true;
+  };
   const app = createServer((req, res) => {
     let body = "";
     req.on("data", (d) => { body += d; });
@@ -79,6 +93,7 @@ export function signInServers() {
       };
       let json = {};
       try { json = body ? JSON.parse(body) : {}; } catch {}
+      if (url === "/api/auth/session" && req.method === "DELETE") seen.endTries += 1;
       if (url === "/api/auth/me") {
         seen.bearers.push(auth);
         if (!live(auth)) seen.refused += 1;
@@ -103,8 +118,7 @@ export function signInServers() {
         return send(200, listed().find((x) => x.id === d.id));
       }
       if (one && req.method === "DELETE") {
-        const i = devices.findIndex((x) => x.id === one[1]);
-        if (i >= 0) devices.splice(i, 1);
+        if (revoke(one[1])) seen.unlinks += 1;
         return send(204);
       }
       if (url === "/api/auth/session" && req.method === "DELETE") {
@@ -122,12 +136,7 @@ export function signInServers() {
     // the refresh token accounts accepts now (a fresh one to plant after the session ended)
     expectedRefresh: () => `lab-refresh-${n}`,
     // another device unlinks `id`: it leaves the list, and this computer's whole sign-in is revoked
-    unlink: (id) => {
-      const i = devices.findIndex((x) => x.id === id);
-      if (i >= 0) devices.splice(i, 1);
-      validFrom = n;
-      n += 1;
-    },
+    unlink: (id) => { revoke(id); },
     close: () => { accounts.close(); app.close(); },
   }));
 }
@@ -292,12 +301,12 @@ export async function signInJourney({ exe, record, port, scratch, extraEnv = {} 
     const lsKept = kp.local === kept;
     record(
       "lab build: Sign out then sign in again erases nothing on this computer",
-      !!f && typeof f === "object" && f.me === 200 && f.panel !== true && s.registered.length === 2 && s.seen.posts.length === 2 && s.seen.postAuth[1] === nextAccess && s.seen.ended >= 1 && dbKept,
-      fourth.error ?? (typeof f === "object" ? `page's sign-out answers ${signedOut ?? "none"}, session ended ${s.seen.ended} time(s); planted ${next}; then /api/auth/me ${f.me}, sign-in panel ${f.panel === true ? "shown" : "not shown"}, registrations ${s.registered.join(", ")} (second carried ${s.seen.postAuth[1] === nextAccess ? "the token issued after the re-plant" : `${s.seen.postAuth[1] ?? "none"}, expected ${nextAccess}`}); marker database ols-lab-kept ${dbKept ? "still there, same value" : `GONE or different${kp.error ? ` (${kp.error})` : ""}`}; localStorage ols.lab.kept ${lsKept ? "still there" : "not there (second witness; Chromium writes it lazily)"}; the page's own store ${STORE} ${f.names.includes(STORE) ? "listed (it is re-created on every open, so not evidence)" : "not listed"}` : String(f)),
+      !!f && typeof f === "object" && f.me === 200 && f.panel !== true && s.registered.length === 2 && s.seen.posts.length === 2 && s.seen.postAuth[1] === nextAccess && s.seen.unlinks >= 1 && s.seen.endTries >= 1 && dbKept,
+      fourth.error ?? (typeof f === "object" ? `page's sign-out answers ${signedOut ?? "none"} (its unlink ended the sign-in: ${s.seen.unlinks}; the app's session end sent ${s.seen.endTries} time(s)); planted ${next}; then /api/auth/me ${f.me}, sign-in panel ${f.panel === true ? "shown" : "not shown"}, registrations ${s.registered.join(", ")} (second carried ${s.seen.postAuth[1] === nextAccess ? "the token issued after the re-plant" : `${s.seen.postAuth[1] ?? "none"}, expected ${nextAccess}`}); marker database ols-lab-kept ${dbKept ? "still there, same value" : `GONE or different${kp.error ? ` (${kp.error})` : ""}`}; localStorage ols.lab.kept ${lsKept ? "still there" : "not there (second witness; Chromium writes it lazily)"}; the page's own store ${STORE} ${f.names.includes(STORE) ? "listed (it is re-created on every open, so not evidence)" : "not listed"}` : String(f)),
     );
 
-    // the fifth open: signed in (the fourth's rotated token), then another device unlinks this one. Today's behaviour
-    // (phase 2c, the owner's call): the app asks to sign in again and erases nothing; no wipe, no Welcome
+    // the fifth open: signed in (the fourth's rotated token), then another device unlinks this one. Its 401 alone can't
+    // tell an unlink from a password change: the app asks to sign in again and erases nothing yet
     const fifth = await open(async (ask) => {
       const o = {};
       o.before = await ask(ME);
@@ -314,25 +323,33 @@ export async function signInJourney({ exe, record, port, scratch, extraEnv = {} 
     const u = typeof fifth.value === "object" && fifth.value ? fifth.value : {};
     const uk = u.kept ?? {};
     record(
-      "lab build: unlinked from another device: asked to sign in again, nothing erased (no wipe, no Welcome)",
+      "lab build: unlinked from another device: its 401 asks to sign in again and erases nothing yet",
       u.before === 200 && !!u.unlinked && u.after !== 200 && u.panel === true && s.seen.invalidGrants >= 1 && !uk.error && uk.record === kept,
       fifth.error ?? `before ${u.before}; unlinked ${u.unlinked ?? "nothing (no device)"}; then /api/auth/me ${u.after}, accounts refused ${s.seen.invalidGrants} refresh(es), sign-in panel ${u.panel ? "shown" : "NOT shown"}; marker ${!uk.error && uk.record === kept ? "still there" : `GONE or different${uk.error ? ` (${uk.error})` : ""}`}`,
     );
-    // signed in again (a fresh refresh token): this computer is registered anew, its data all there
+    // signed in again (a fresh refresh token): the device list has no such device and nobody signed out here, so the
+    // unlink came from elsewhere (owner decision 2026-12-05, issue #29): the page's data, the sign-in and the kept screen
+    // time are erased, no new device is registered, and the page asks to sign in
     const again = s.expectedRefresh();
     writeLabCredential(target, again);
+    const listsBefore = s.seen.bearers.length;
     const sixth = await open(async (ask) => {
       const o = {};
-      await until(async () => s.seen.posts.length >= 3, 30000);
-      o.me = await ask(ME);
+      // the erase: off the page, WebView2's clear, then the start page asking to sign in
+      o.panel = await until(async () => (await ask(PANEL)) === true, 45000);
+      await sleep(3000);
       o.kept = await keptNow(ask);
+      o.local = await ask("localStorage.getItem('ols.lab.kept')");
       return o;
     }, 120000);
     const g = typeof sixth.value === "object" && sixth.value ? sixth.value : {};
+    const gone = !!g.kept && (!!g.kept.error || g.kept.record !== kept);
+    const refreshKept = credentialThere(target);
+    const outboxKept = existsSync(LAB_OUTBOX);
     record(
-      "lab build: after the unlink, signed in again: the page registers this computer again, its data all there",
-      g.me === 200 && s.registered.length === 3 && s.devices.some((d) => d.id === s.registered[2]) && !g.kept?.error && g.kept?.record === kept,
-      sixth.error ?? `/api/auth/me ${g.me}; registrations ${s.registered.join(", ")}; marker ${g.kept?.record === kept ? "still there" : "GONE or different"}`,
+      "lab build: after the unlink from another device, signed in again: this computer's data is erased (page, sign-in, kept screen time), no new device",
+      g.panel === true && gone && g.local !== kept && s.registered.length === 2 && !refreshKept && !outboxKept,
+      sixth.error ?? `signed in with ${again} (${s.seen.bearers.length - listsBefore} account call(s)); sign-in panel ${g.panel === true ? "shown" : "NOT shown"}; marker database ${gone ? "erased" : "STILL THERE"}${g.kept?.error ? ` (${g.kept.error})` : ""}; localStorage ${g.local === kept ? "STILL THERE" : "erased"}; registrations ${s.registered.join(", ")}; lab refresh token ${refreshKept ? "STILL in Credential Manager" : "gone"}; kept screen time ${outboxKept ? "STILL on disk" : "gone"}`,
     );
   } catch (e) {
     record("lab build: signed in through accounts (journey)", false, String(e.message).slice(0, 200));
