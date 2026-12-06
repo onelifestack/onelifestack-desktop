@@ -1,4 +1,10 @@
 # Status (2026-12-06)
+## Issue #30: the one-time import of the old screen time
+- SPA → onelifestack-app develop 28d130ad (import card #790, `device_unlinked` #791). The Home card reads the old
+  `onelifestack-vault` IndexedDB (same origin), unlocked by recovery code or passkey (PRF), all in the page.
+- **Not run (needs a clean Windows user):** 0.1.2 with screen time → this build → sign in → card → recovery code →
+  history, no card after restart. Passkey: whether WebAuthn PRF works in WebView2 is **unknown**.
+- `device_unlinked`: natively still only `invalid_grant` signs out and nothing is erased; that is #33's.
 ## Issue #28 (review fixes for PR #27; with it, closes #26)
 - **I1, signed-out usage kept:** the tracker's outbox waits in `screen-time.bin` in the app's local data folder,
   encrypted for this Windows user (DPAPI); written once a minute when it changed, at a take, at Quit and at a Windows
@@ -14,8 +20,7 @@
   `onelifestack-desktop.exe` (test). **The hook has passed its source test only; see Checks for the build.**
 - **M1:** `/api/everyday/` counts as sync. With the account's token, a 401 ends the sign-in only when accounts refuses
   the refresh (`invalid_grant`); a fresh token refused again reaches the page and the sign-in stays (p1c's open item).
-- **M2:** a new device taken from the list takes the signed-in account too. **M3:** the browser result pages use the
-  Classic palette, light and dark. **M4:** the capability description says My Digital Well Being.
+- **M2:** a new device from the list takes the signed-in account. **M3/M4:** result pages in Classic; new name.
 - **M5:** `lab/signinlab.mjs` holds the sign-in journey (planted refresh token, restart, register, Sign out, then an
   unlink from another device: asked to sign in again, nothing erased, registered again). installcheck
   (`--signin-exe`), wincheck `--lab` and accountcheck all run it; `npm run test:js` tests its fake servers. **Not
@@ -25,7 +30,6 @@
 - **Refresh reuse (accounts' 30 s window):** racing refreshes share one call; a lost reply (no answer, or a 5xx with
   no code such as a proxy's 504) is sent again after 0.5 s, inside the window (10 s timeout). **Limit:** accounts unreachable for longer than ~30 s right after a
   rotation it applied ends the sign-in (the retried old token is refused).
-- **Still waiting on you (left as they are):** the old vault's screen time (kept, not moved) and the unlink wipe (none).
 ## Phase 2c (0.3.0): the desktop app becomes My Digital Well Being
 - **Not run, and it gates every 0.3.0 installer:** the update proof (0.1.2 → 0.3.0, `installcheck`). It needs a
   Windows user that has never had the app, signed in interactively (the app opens a window), with the 0.1.2 setup, the
@@ -33,14 +37,14 @@
   OneLifeStack_0.1.2_x64-setup.exe --new "My Digital Well Being_0.3.0_x64-setup.exe" --lab-exe <0.1.2 lab exe>
   --signin-exe <0.3.0 lab exe>`. This worker runs as ompra, whose install is yours, and may not create a user.
   **Give nobody a 0.3.0 installer, and don't update your own copy, until that run passes.**
-- SPA pinned at onelifestack-app 96ef6c23, wellbeing role (`VITE_OLS_WELLBEING_HOST=tauri.localhost`); plain everyday
+- SPA pinned at onelifestack-app 28d130ad (#30; was 96ef6c23), wellbeing role (`VITE_OLS_WELLBEING_HOST=tauri.localhost`); plain everyday
   store (`onelifestack-wellbeing-<userId>`), no vault, no recovery code, sync off until the page turns it on.
 - Name "My Digital Well Being", 0.3.0, Classic look. Identifier stays `com.onelifestack.desktop` (same WebView data,
   Credential Manager targets, tracking answer, toast id).
 - **Renamed install:** `src-tauri/windows/hooks.nsh` removes the old "OneLifeStack" copy after install (exe, the
   uninstaller's file, never run; shortcuts, uninstall entry, autostart value), never a folder tree or app data. A
   taskbar pin of the old app breaks.
-- **Your call: the old vault's screen time is kept, not moved** (invisible until an import ships in the app repo).
+- The old vault's screen time is kept, never moved natively; the page's one-time import (#30) brings it over.
 - **Your call: no native wipe.** Nothing native erases; a lost computer is not wiped when you unlink it.
 - API base stays the homelab snapshot (`:8445`). Offline: `olsnetwork` → "Offline · showing what's on this computer".
 - **Known limits:** accounts down: not re-checked in a window. Toast press with the new name: not checked (Windows
@@ -58,17 +62,18 @@
 ## Earlier (phase 5, PR #14)
 - **Notifications: Windows' settings decide.** Turn them off in Settings > System > Notifications > My Digital Well Being.
 ## Checks
+- 2026-12-06, #30 (`fetch-spa:ps` built 28d130ad into `dist/`): `cargo test --workspace` 225 + 1 passed; clippy clean;
+  `npm run test:js` 41/41. No installer built; no install, update or window run as ompra.
 - 2026-12-06, issue #28 (real SPA 96ef6c23 in `dist/`): `cargo test --workspace` 225 + 1 passed; clippy clean;
   `npm run test:js` 41/41; `npm run tauri build --bundles nsis` built the 0.3.0 installer with the new hook (makensis
   accepted it; unsigned, kept here, handed to nobody). Independent review of the diff: no blocking finding; its
   failed-write, unreadable-copy and 504 points are fixed above.
 - Not run: update proof (above); `wincheck`, `--lab`, accountcheck, installcheck `--signin-exe` (each opens windows
   beside your live install); `desk gate` (needs approval in worker sessions); CI: not seen from here.
-- Last update proof that ran: 0.1.0 → 0.1.1 (2026-12-02), 7/10, 0 failed, 3 not checked (toasts).
 ## Known limits
 - A native toast answered in the window stays in Action Center. Two reminders due at once with the same words: a
   toast's press goes to the first pop-up.
 - Bridge: `fetch` only, 30 s timeout, abort doesn't cancel, no body cap; its fake-server tests run one at a time.
 ## Waiting on the owner
-- The update proof (a clean Windows user); code signing; Windows notifications on for the app (toast proof); an import
-  of the old vault's screen time (app repo); a snapshot account.
+- The update proof and #30's import journey (a clean Windows user); code signing; Windows notifications on for the app
+  (toast proof); a snapshot account.
