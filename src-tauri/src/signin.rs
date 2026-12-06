@@ -190,14 +190,27 @@ fn judge(request_line: &str, state: &str) -> Callback {
     }
 }
 
-const DONE_PAGE: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>My Digital Well Being</title></head>\
-<body style=\"font:16px/1.5 Figtree,system-ui,sans-serif;background:#f2f7f1;color:#1b2b21;display:grid;place-items:center;min-height:90vh\">\
-<main style=\"max-width:28rem;text-align:center\"><h1 style=\"font:600 24px Newsreader,Georgia,serif;color:#2f6b4a\">You're signed in</h1>\
-<p>You can close this tab and go back to My Digital Well Being.</p></main></body></html>";
-const STOPPED_PAGE: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>My Digital Well Being</title></head>\
-<body style=\"font:16px/1.5 Figtree,system-ui,sans-serif;background:#f2f7f1;color:#1b2b21;display:grid;place-items:center;min-height:90vh\">\
-<main style=\"max-width:28rem;text-align:center\"><h1 style=\"font:600 24px Newsreader,Georgia,serif\">Sign-in didn't finish</h1>\
-<p>Close this tab and try again in My Digital Well Being.</p></main></body></html>";
+/// The Classic look of desktop.js and bridge.js (white, blue `#1a73e8`; dark follows the system), inline: the page
+/// loads nothing.
+macro_rules! result_page {
+    ($title:literal, $words:literal) => {
+        concat!(
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"color-scheme\" content=\"light dark\">",
+            "<title>My Digital Well Being</title><style>",
+            "body{margin:0;font:16px/1.5 \"Google Sans\",Roboto,\"Segoe UI\",system-ui,sans-serif;background:#ffffff;color:#202124;",
+            "display:grid;place-items:center;min-height:90vh}main{max-width:28rem;text-align:center;padding:24px}",
+            "h1{margin:0 0 8px;font:600 24px/1.2 \"Google Sans\",Roboto,\"Segoe UI\",system-ui,sans-serif;color:#1a73e8}p{margin:0;color:#5f6368}",
+            "@media (prefers-color-scheme:dark){body{background:#202124;color:#e8eaed}h1{color:#8ab4f8}p{color:#9aa0a6}}",
+            "</style></head><body><main><h1>",
+            $title,
+            "</h1><p>",
+            $words,
+            "</p></main></body></html>"
+        )
+    };
+}
+const DONE_PAGE: &str = result_page!("You're signed in", "You can close this tab and go back to My Digital Well Being.");
+const STOPPED_PAGE: &str = result_page!("Sign-in didn't finish", "Close this tab and try again in My Digital Well Being.");
 
 fn answer(s: &mut TcpStream, status: &str, page: &str) {
     let head = format!(
@@ -335,8 +348,11 @@ pub enum TokenError {
     InvalidGrant,
     /// any other answer from accounts (with its `error`, or the status)
     Refused(String),
-    /// no answer: no network, a timeout
+    /// accounts can't answer now (a 5xx with no error code): try again later
     Network,
+    /// no answer at all: no network, a timeout, the connection closed before the answer (the request may have been
+    /// handled: a lost reply)
+    NoAnswer,
 }
 
 pub fn now_secs() -> i64 {
@@ -354,13 +370,28 @@ pub fn accounts_client() -> reqwest::Client {
         .expect("http client")
 }
 
+/// How long a refresh may wait for accounts' answer: short enough that a lost reply is sent again (account.rs) well
+/// inside the 30 s in which accounts answers the token rotated out last with the same successor.
+pub const REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The client for refreshes: [`accounts_client`] with [`REFRESH_TIMEOUT`].
+pub fn refresh_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(REFRESH_TIMEOUT)
+        .user_agent(concat!("OneLifeStack-desktop/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .expect("http client")
+}
+
 /// POSTs a form to `${accounts}/oauth2/token`. `refresh_fallback` is the refresh token to keep when the answer carries
 /// none (a server that doesn't rotate).
 pub async fn token_request(client: &reqwest::Client, accounts: &Url, form: &[(&str, &str)], refresh_fallback: Option<&str>, now: i64) -> Result<Tokens, TokenError> {
     let url = accounts.join(TOKEN).expect("a path on accounts");
-    let res = client.post(url).form(form).header("accept", "application/json").send().await.map_err(|_| TokenError::Network)?;
+    let res = client.post(url).form(form).header("accept", "application/json").send().await.map_err(|_| TokenError::NoAnswer)?;
     let status = res.status();
-    let body = res.bytes().await.map_err(|_| TokenError::Network)?;
+    let body = res.bytes().await.map_err(|_| TokenError::NoAnswer)?;
     if !status.is_success() {
         let e = serde_json::from_slice::<ErrorAnswer>(&body).ok().and_then(|e| e.error);
         return Err(match e.as_deref() {
@@ -410,7 +441,7 @@ pub async fn sign_in_with(
     token_request(client, accounts, &form, None, now_secs()).await.map_err(|e| match e {
         TokenError::InvalidGrant => SignInError::Refused("invalid_grant".into()),
         TokenError::Refused(r) => SignInError::Refused(r),
-        TokenError::Network => SignInError::Refused("network".into()),
+        TokenError::Network | TokenError::NoAnswer => SignInError::Refused("network".into()),
     })
 }
 
@@ -557,6 +588,25 @@ pub(crate) mod tests {
 
     fn run<T>(f: impl std::future::Future<Output = T>) -> T {
         tauri::async_runtime::block_on(f)
+    }
+
+    #[test]
+    fn the_browser_result_pages_use_the_classic_look() {
+        // issue #28 M3: the palette desktop.js and bridge.js use, light and dark
+        let desktop = include_str!("desktop.js");
+        for page in [DONE_PAGE, STOPPED_PAGE] {
+            for colour in ["#ffffff", "#202124", "#1a73e8", "#5f6368", "#e8eaed", "#8ab4f8", "#9aa0a6"] {
+                assert!(page.contains(colour), "{colour}");
+                assert!(desktop.contains(colour), "{colour} is not desktop.js's");
+            }
+            assert!(page.contains("@media (prefers-color-scheme:dark)") && page.contains("\"Google Sans\""));
+            for old in ["#f2f7f1", "#1b2b21", "#2f6b4a", "Newsreader", "Figtree"] {
+                assert!(!page.contains(old), "{old}");
+            }
+            // still nothing loaded from anywhere
+            assert!(!page.contains("http") && !page.contains("<script") && !page.contains("<link"));
+        }
+        assert!(DONE_PAGE.contains("<h1>You're signed in</h1>") && STOPPED_PAGE.contains("<h1>Sign-in didn't finish</h1>"));
     }
 
     #[test]

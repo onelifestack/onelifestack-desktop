@@ -506,11 +506,12 @@ pub struct Bridge {
     signin: OnceLock<Arc<Account>>,
 }
 
-/// Sync's calls: the relay (batches, presence) and the device list. A 401 on one of them with this computer's sign-in
-/// on it means this device is no longer the account's.
+/// Sync's calls: the relay (batches, presence), wellbeing's everyday log and presence (`/api/everyday/…`, issue #28 M1)
+/// and the device list. A 401 on one of them with this computer's sign-in on it means this device is no longer the
+/// account's.
 pub fn is_sync_call(path: &str) -> bool {
     let p = canonical_path(path);
-    p.starts_with("/api/relay/") || p == DEVICES_PATH || p.starts_with("/api/devices/")
+    p.starts_with("/api/relay/") || p.starts_with("/api/everyday/") || p == DEVICES_PATH || p.starts_with("/api/devices/")
 }
 
 impl Bridge {
@@ -659,9 +660,10 @@ impl Bridge {
         match self.device_id.get() {
             Some(known) if !ids.contains(&known.as_str()) => {
                 self.device_gone();
-                // this sign-in's own device (a new registration after the page's Sign out and sign-in) is this computer's now
+                // this sign-in's own device (a new registration after the page's Sign out and sign-in) is this computer's
+                // now, and so is the account signed in (issue #28 M2)
                 if let Some(c) = current {
-                    self.learn_device_id(c);
+                    self.learn_registration(c);
                 }
             }
             Some(known) => {
@@ -2452,6 +2454,27 @@ mod tests {
     }
 
     #[test]
+    fn a_401_on_wellbeings_everyday_sync_ends_the_session_too() {
+        // issue #28 M1: the everyday log and presence are sync's calls under wellbeing
+        assert!(is_sync_call("/api/everyday/changes?after=0&limit=500") && is_sync_call("/api/everyday/presence"));
+        assert!(!is_sync_call("/api/everyday") && !is_sync_call("/api/everydayx/changes"), "the wipe and look-alikes aren't");
+        let f = fake(vec![(401, b"{}".to_vec()); 3]);
+        let disk = Shared::default();
+        let b = Bridge::with_store(f.base.clone(), Box::new(disk.clone()));
+        let ended = counting(&b);
+        // this computer's token on the log's push (no cookie session: the device token goes on it)
+        disk.set(Some("device-secret-e1".into()));
+        run(b.send(req("POST", "/api/everyday/changes", &[], Some(br#"{"deviceId":"d","changes":[]}"#)))).unwrap();
+        assert_eq!(ended.load(Ordering::SeqCst), 1);
+        assert_eq!(disk.get(), None, "the refused token is forgotten");
+        // a cookie session's presence
+        b.jar.add_cookie_str("ols_session=browser; Path=/", &f.base);
+        run(b.send(req("PUT", "/api/everyday/presence", &[], Some(b"{}")))).unwrap();
+        assert_eq!(ended.load(Ordering::SeqCst), 2);
+        assert!(!b.has_session_cookie(&f.base));
+    }
+
+    #[test]
     fn a_401_on_sync_signs_this_computer_out_and_erases_nothing() {
         // Ruling 2026-12-01: a password change or an ended session (401 on sync, the device still listed) forgets this
         // computer's sign-in (token, cookies) and asks to sign in (the session-ended hook reloads the start page); the
@@ -2584,6 +2607,26 @@ mod tests {
         assert!(b.has_session_cookie(&f.base), "a 403 ended the session");
     }
 
+    #[test]
+    fn a_410_claimer_gone_reaches_the_page_untouched() {
+        // issue #28: the new device's poll (GET /api/pair/{id}) when the device that approved it was signed out or
+        // unlinked meanwhile (PairingService: 410 claimer_gone): the page shows "Start again"; nothing here changes
+        let body = br#"{"status":410,"code":"claimer_gone","detail":"The device that approved this was signed out. Start again"}"#;
+        let f = fake(vec![(410, body.to_vec())]);
+        let disk = Shared::default();
+        disk.set(Some("device-secret-G".into()));
+        let b = Bridge::with_store(f.base.clone(), Box::new(disk.clone()));
+        let ended = counting(&b);
+        b.jar.add_cookie_str("ols_session=browser; Path=/", &f.base);
+        let r = run(b.send(req("GET", "/api/pair/p-1", &[], None))).unwrap();
+        assert_eq!(r.status, 410);
+        assert_eq!(text(&r).as_bytes(), body);
+        assert_eq!(ended.load(Ordering::SeqCst), 0);
+        assert_eq!(disk.get().as_deref(), Some("device-secret-G"), "a 410 forgot the sign-in");
+        assert!(b.has_session_cookie(&f.base), "a 410 ended the session");
+        assert_eq!(b.pairing.get(), None, "a 410 brought a pairing token");
+    }
+
     /// A bridge with this computer's device `dev-this` paired with account `paired` (none: an install from before the
     /// account was recorded), signed in with a token; its session-ended hook counts.
     type Counter = Arc<std::sync::atomic::AtomicU32>;
@@ -2626,6 +2669,26 @@ mod tests {
         assert_eq!(ended.load(Ordering::SeqCst), 0);
         assert_eq!((ids.get().as_deref(), accounts.get().as_deref()), (Some("dev-bob-pc"), Some("u-bob")));
         assert_eq!(b.device.get().as_deref(), Some("device-secret-A"), "the new sign-in stays");
+    }
+
+    #[test]
+    fn a_new_device_taken_from_the_list_takes_the_signed_in_account_too() {
+        // issue #28 M2: the id held isn't listed, `current` is this sign-in's: both the id and the account are the new ones
+        {
+            // its own scope: a fake holds the one-server lock until it is dropped
+            let f = fake(vec![(200, me("u-bob")), (200, device_list(&[("dev-bob-phone", false), ("dev-bob-pc", true)]))]);
+            let (b, ids, accounts, ended) = paired_bridge(&f, Some("u-alice"));
+            run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap();
+            run(b.send(req("GET", "/api/devices", &[], None))).unwrap();
+            assert_eq!((ids.get().as_deref(), accounts.get().as_deref()), (Some("dev-bob-pc"), Some("u-bob")));
+            assert_eq!(ended.load(Ordering::SeqCst), 0);
+        }
+        // no current device listed: neither changes
+        let f = fake(vec![(200, me("u-bob")), (200, device_list(&[("dev-bob-phone", false)]))]);
+        let (b, ids, accounts, _) = paired_bridge(&f, Some("u-alice"));
+        run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap();
+        run(b.send(req("GET", "/api/devices", &[], None))).unwrap();
+        assert_eq!((ids.get().as_deref(), accounts.get().as_deref()), (Some("dev-this"), Some("u-alice")));
     }
 
     #[test]
@@ -2786,6 +2849,32 @@ mod tests {
     }
     fn later() -> i64 {
         crate::signin::now_secs() + 900
+    }
+
+    #[test]
+    fn everyday_sync_on_the_access_token_ends_only_when_accounts_ends_the_sign_in() {
+        // issue #28 M1, the credential the wellbeing SPA really sends: its same-origin /api/everyday/ calls carry the
+        // access token. A 401, the refresh refused (invalid_grant): signed out, the session-ended hook runs
+        let f = fake(vec![(401, b"{}".to_vec())]);
+        let acc = fake_accounts(vec![(400, r#"{"error":"invalid_grant"}"#.into())], Duration::ZERO);
+        let (b, a) = signed_in_through(f.base.clone(), &acc.base, "access-ev1", "refresh-ev1", later());
+        let ended = counting(&b);
+        let r = run(b.send(req("POST", "/api/everyday/changes", &[], Some(br#"{"deviceId":"d","changes":[]}"#)))).unwrap();
+        assert_eq!(r.status, 401);
+        assert_eq!(ended.load(Ordering::SeqCst), 1);
+        assert!(!a.signed_in());
+        drop((b, f)); // a fake holds the one-server lock until it is dropped
+        // a 401, refreshed, and the fresh token refused again: the 401 reaches the page, the sign-in stays (STATUS:
+        // open since p1c; the hook doesn't end the account's sign-in, so the page would come back signed in)
+        let f = fake(vec![(401, b"{}".to_vec()), (401, b"{}".to_vec())]);
+        let acc = fake_accounts(vec![(200, token_json("access-ev3", "refresh-ev3"))], Duration::ZERO);
+        let (b, a) = signed_in_through(f.base.clone(), &acc.base, "access-ev2", "refresh-ev2", later());
+        let ended = counting(&b);
+        let r = run(b.send(req("GET", "/api/everyday/presence", &[], None))).unwrap();
+        assert_eq!(r.status, 401);
+        assert_eq!(ended.load(Ordering::SeqCst), 0);
+        assert!(a.signed_in());
+        assert_eq!(header_of(&f.seen.lock().unwrap()[1], "authorization").as_deref(), Some("Bearer access-ev3"));
     }
 
     #[test]
