@@ -167,9 +167,17 @@ pub fn run() {
             // temporary copies of vault files opened in their own app: this run's folder (the last run's is deleted)
             let local = app.path().app_local_data_dir()?;
             app.manage(files::OpenFiles::start(&local));
-            // the tracker, with the apps to ignore from Credential Manager
+            // the tracker, with the apps to ignore from Credential Manager and what waited for the page at the last Quit
+            // (kept encrypted for this Windows user next to the WebView data, issue #28; a lab build's file is its own)
             let (now, offset) = tracking::now_and_offset();
-            app.manage(tracking::Tracking::start(tracking::IgnoredApps::new(settings_vault(), tracking::ignored_target()), settings_vault(), now, offset));
+            let outbox = tracking::ProtectedFile { path: local.join(tracking::outbox_file_name(tokens::prefix())) };
+            app.manage(tracking::Tracking::start_with(
+                tracking::IgnoredApps::new(settings_vault(), tracking::ignored_target()),
+                settings_vault(),
+                Box::new(outbox),
+                now,
+                offset,
+            ));
             // the window is declared in tauri.conf.json with "create": false, so the bridge runs before the SPA
             let conf = app.config().app.windows.iter().find(|w| w.label == "main").expect("main window in tauri.conf.json").clone();
             let script = bridge::bridge_script(app.state::<bridge::Bridge>().base());
@@ -185,6 +193,10 @@ pub fn run() {
             let account_app = app.handle().clone();
             if let Some(a) = app.state::<bridge::Bridge>().signin() {
                 a.on_change(Box::new(move |on| {
+                    // signed in: screen time that waited (signed out, or from before the last Quit) goes to the page now
+                    if on {
+                        account_app.state::<tracking::Tracking>().signed_in();
+                    }
                     if let Some(w) = account_app.get_webview_window("main") {
                         let _ = w.eval(account_event_js(on));
                     }
@@ -255,6 +267,8 @@ pub fn run() {
                         // the window check's Quit (lab/wincheck.mjs --lab) reads this line
                         let taken = !tracking::waiting(&app);
                         eprintln!("quit: last take {} after {} ms", if taken { "taken" } else { "not taken" }, started.elapsed().as_millis());
+                        // what the page didn't take is kept for the next start (issue #28); taken, the file goes
+                        tracking::persist(&app);
                         // an update to install (update.rs): its installer starts now, after the last take
                         update::run_pending();
                         app.exit(0);
@@ -321,16 +335,51 @@ mod tests {
         let first_file = hook.find(r#"Delete "$R0\"#).expect("deletes the old files");
         let registration = hook.find("ols_old_registration:").expect("the registration step");
         assert!(set_id < same && same < first_file && first_file < registration && registration < del_old);
-        // the in-app update quits the old app just after starting this installer: a bounded wait, then leave it whole
+        // the in-app update quits the old app just after starting this installer: a bounded wait
         let wait = hook.find("Sleep 500").expect("waits for the old app to quit");
-        assert!(hook.contains("IntCmp $R1 30 ols_old_copy_done"), "the wait is bounded");
         assert!(first_file < guard && guard < wait && wait < hook.find(r#"Delete "$R0\uninstall.exe""#).unwrap());
         assert!(guard < del_old);
+        // issue #28 I2 (this replaces "after the wait the old copy stays whole"): it gives up to a path that keeps the
+        // old files and uninstall entry but removes the old shortcuts and start at login all the same
+        let post = hook.split("!macro NSIS_HOOK_POSTINSTALL").nth(1).unwrap().split("!macroend").next().unwrap();
+        assert!(post.contains("IntCmp $R1 30 ols_old_give_up 0 ols_old_give_up"), "the wait is bounded");
+        let give_up = post.split("ols_old_give_up:").nth(1).expect("the give-up path").split("ols_old_copy_done:").next().unwrap();
+        for step in [r#"Delete "$SMPROGRAMS\OneLifeStack.lnk""#, r#"Delete "$DESKTOP\OneLifeStack.lnk""#, r#"DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "OneLifeStack""#] {
+            assert!(give_up.contains(step), "giving up still does {step}");
+        }
+        assert!(!give_up.contains("DeleteRegKey") && !give_up.contains(r#"Delete "$R0"#), "giving up removes no files or entry");
+        // the registration path doesn't fall into the give-up path
+        let reg = post.split("ols_old_registration:").nth(1).unwrap().split("ols_old_give_up:").next().unwrap();
+        assert!(reg.trim_end().ends_with("Goto ols_old_copy_done"));
+        // before anything is installed, the old program (another folder) is waited for, then closed through the
+        // Restart Manager; asked first unless the setup is passive (the in-app update) or silent; Cancel aborts
+        let pre = hook.split("!macro NSIS_HOOK_PREINSTALL").nth(1).expect("a pre-install hook").split("!macroend").next().unwrap();
+        let at = |s: &str| pre.find(s).unwrap_or_else(|| panic!("pre-install: {s}"));
+        assert!(at("StrCmp $R0 $R3 ols_pre_done") < at(r#"FileOpen $R2 "$R0\onelifestack-desktop.exe" a"#));
+        assert!(pre.contains("IntCmp $R1 20 ols_pre_close"), "the wait is bounded (10 s)");
+        assert!(at("ols_pre_close:") < at("IfSilent ols_pre_shut") && at("StrCmp $PassiveMode 1 ols_pre_shut") < at("MessageBox MB_OKCANCEL"));
+        assert!(at("MessageBox MB_OKCANCEL") < at("Abort ") && at("Abort ") < at("ols_pre_shut:"));
+        assert!(at("ols_pre_shut:") < at(r#"!insertmacro RestartManager_ShutdownFile "$R0\onelifestack-desktop.exe""#));
+        // Tauri's own check labels itself by line: never inserted a second time in the install section
+        assert!(!hook.contains("CheckIfAppIsRunning"));
+        for (what, needle) in [("deleting", "Delete"), ("writing to the registry", "WriteReg"), ("unregistering", "DeleteReg"), ("running a program", "Exec")] {
+            assert!(!pre.contains(needle), "the pre-install hook must not be {what}");
+        }
         assert_eq!(
             conf()["bundle"]["windows"]["nsis"]["installerHooks"],
             "windows/hooks.nsh",
             "the bundle uses the hook"
         );
+    }
+
+    #[test]
+    fn the_program_is_onelifestack_desktop_exe_as_in_0_1_2() {
+        // issue #28 I2: the hook finds the old copy's program by this name. 0.1.2 (e408e48) set no mainBinaryName, so its
+        // program was the package's name; this build's must be the same
+        assert!(conf().get("mainBinaryName").is_none(), "a mainBinaryName renames the program");
+        let cargo = include_str!("../Cargo.toml");
+        assert!(cargo.contains("\n[package]\nname = \"onelifestack-desktop\"\n") || cargo.starts_with("[package]\nname = \"onelifestack-desktop\"\n"));
+        assert!(include_str!("../windows/hooks.nsh").contains(r#""$R0\onelifestack-desktop.exe""#));
     }
 
     #[test]
@@ -346,6 +395,9 @@ mod tests {
     fn the_window_may_call_the_apps_own_commands_and_nothing_else() {
         let cap: Value = serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
         assert_eq!(cap["windows"], serde_json::json!(["main"]));
+        // issue #28 M4: the app's name now
+        let about = cap["description"].as_str().unwrap();
+        assert!(about.contains("My Digital Well Being") && !about.contains("OneLifeStack"), "{about}");
         // phase 4 added allow-reminder-toast (a reminder as a Windows toast); issue #19 the tracking status and the
         // page's Turn on (which only shows the confirm); plan p1c the browser sign-in; nothing else
         assert_eq!(
@@ -409,6 +461,11 @@ mod tests {
         let real = end.split("WM_ENDSESSION if wp != 0 =>").nth(1).unwrap();
         assert!(real.contains("crate::tracking::finish(app)") && real.contains("files::clear"));
         assert!(lib.contains("endsession::watch("));
+        // issue #28: after the wait, what wasn't taken is kept (both ends), and a sign-in starts the nudges again
+        assert!(exit.find("tracking::LAST_TAKE_WAIT").unwrap() < exit.find("tracking::persist(&app)").expect("Quit keeps it"));
+        assert!(real.find("LAST_TAKE_WAIT").unwrap() < real.find("crate::tracking::persist(app)").expect("the end of the session keeps it"));
+        let change = lib.split("a.on_change(").nth(1).unwrap();
+        assert!(change.contains("if on {\n                        account_app.state::<tracking::Tracking>().signed_in();"));
     }
 
     #[test]

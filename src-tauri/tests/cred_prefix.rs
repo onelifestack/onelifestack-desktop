@@ -49,7 +49,9 @@ fn a_debug_run_with_the_variable_never_touches_the_apps_own_targets() {
         }
     }
     // the settings: the ignore list, a pause, the tracking answer, a reset
-    let t = Tracking::start(IgnoredApps::new(Box::new(v.clone()), tracking::ignored_target()), Box::new(v.clone()), 0, 0);
+    let t = Tracking::start_with(IgnoredApps::new(Box::new(v.clone()), tracking::ignored_target()), Box::new(v.clone()), Box::new(tracking::NoFile), 0, 0);
+    // issue #28: the screen time kept between runs is a file of the lab's own too, never the owner's screen-time.bin
+    assert_ne!(tracking::outbox_file_name(tokens::prefix()), "screen-time.bin");
     t.set_consent(false);
     t.ignored.save(&["steam.exe".into()]).unwrap();
     t.pause_until(0, 9_000_000, 0);

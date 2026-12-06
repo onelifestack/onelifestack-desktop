@@ -18,13 +18,15 @@
 //! A take hands out the open session's seconds so far too ([`Tracker::settle`]), so an empty take means everything up
 //! to the last input is in the page's store.
 //!
-//! What it records waits in memory ([`Outbox`]) until the page takes it ([`Tracker::take`]); nothing about usage is
-//! written to a file here. Hour seconds are handed over as amounts to add to what the page's store already holds for
-//! that hour (`usage_hour` is whole-record last-writer-wins, so a count that started again at 0 after a restart
-//! would otherwise shrink the stored hour).
+//! What it records waits in the [`Outbox`] until the page takes it ([`Tracker::take`]). This module writes nothing: the
+//! outbox can be copied out ([`Outbox::saved`]) and back ([`Outbox::restore`]), and `tracking.rs` keeps that copy
+//! encrypted for this Windows user (DPAPI), so what was recorded while signed out survives Quit and an update (issue
+//! #28). Hour seconds are handed over as amounts to add to what the page's store already holds for that hour
+//! (`usage_hour` is whole-record last-writer-wins, so a count that started again at 0 after a restart would otherwise
+//! shrink the stored hour).
 use std::collections::{BTreeMap, HashSet};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub const POLL_MS: u64 = 5_000;
 pub const IDLE_MS: u64 = 120_000;
@@ -72,7 +74,7 @@ pub trait Os: Send {
     fn local_offset_ms(&self, at: i64) -> i64;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Session {
     pub app_id: String,
@@ -81,7 +83,7 @@ pub struct Session {
 }
 
 /// Seconds to add to `usage_hour` (`deviceId` is the page's: it knows this device's id).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HourSeconds {
     pub app_id: String,
@@ -89,7 +91,7 @@ pub struct HourSeconds {
     pub seconds: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppName {
     pub app_id: String,
@@ -97,7 +99,7 @@ pub struct AppName {
 }
 
 /// What the page takes: hand it back with `ack` once it is in the store, or it comes again in the next batch.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Batch {
     pub id: u64,
@@ -110,6 +112,22 @@ impl Batch {
     pub fn is_empty(&self) -> bool {
         self.hours.is_empty() && self.sessions.is_empty() && self.apps.is_empty()
     }
+}
+
+/// A copy of an [`Outbox`] to keep across a restart ([`Outbox::saved`], [`Outbox::restore`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Saved {
+    pub version: u32,
+    /// (app, UTC hour, ms)
+    pub hours: Vec<(String, i64, i64)>,
+    pub sessions: Vec<Session>,
+    pub apps: Vec<AppName>,
+    pub in_flight: Option<Batch>,
+    pub next_id: u64,
+}
+
+impl Saved {
+    pub const VERSION: u32 = 1;
 }
 
 /// Recorded, not yet in the page's store.
@@ -188,6 +206,46 @@ impl Outbox {
 
     pub fn takes(&self) -> u64 {
         self.takes
+    }
+
+    /// Everything that waits, for keeping across a restart: the hours' ms (the parts under a second too), the sessions,
+    /// the app names, and the batch out with its id (a batch the page stored but hadn't acked comes again under the same
+    /// id, so it is not added twice).
+    pub fn saved(&self) -> Saved {
+        Saved {
+            version: Saved::VERSION,
+            hours: self.hours.iter().map(|((app, hour), ms)| (app.clone(), *hour, *ms)).collect(),
+            sessions: self.sessions.clone(),
+            apps: self.apps.iter().map(|(app_id, name)| AppName { app_id: app_id.clone(), name: name.clone() }).collect(),
+            in_flight: self.in_flight.clone(),
+            next_id: self.next_id,
+        }
+    }
+
+    /// An outbox from a kept copy, its next batch ids from `start` on (the clock now) or after the copy's last one,
+    /// whichever is later. A copy of another version starts empty.
+    pub fn restore(s: Saved, start: i64) -> Self {
+        let mut o = Self::starting_at(start);
+        if s.version != Saved::VERSION {
+            return o;
+        }
+        o.next_id = o.next_id.max(s.next_id).max(s.in_flight.as_ref().map_or(0, |b| b.id));
+        for (app, hour, ms) in s.hours {
+            if ms > 0 {
+                *o.hours.entry((app, hour)).or_default() += ms;
+            }
+        }
+        for session in s.sessions {
+            o.add_session(session);
+        }
+        o.apps = s.apps.into_iter().map(|a| (a.app_id, a.name)).collect();
+        o.in_flight = s.in_flight.filter(|b| !b.is_empty());
+        o
+    }
+
+    /// Nothing at all waits (not even part of a second): there is nothing to keep.
+    pub fn is_empty(&self) -> bool {
+        self.in_flight.is_none() && self.sessions.is_empty() && self.hours.is_empty() && self.apps.is_empty()
     }
 
     pub fn waiting(&self) -> bool {

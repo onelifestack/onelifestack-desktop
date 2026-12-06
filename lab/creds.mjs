@@ -7,11 +7,22 @@
 // one of the owner's settings. One the owner set in their own app during a run would be deleted too: don't answer the
 // app's confirm while a lab script runs.
 import { execFileSync } from "node:child_process";
+import { rmSync } from "node:fs";
+import { join } from "node:path";
 
 export const OWN_PREFIX = "com.onelifestack.desktop/";
 export const LAB_PREFIX = "com.onelifestack.desktop.lab/";
 /** What a lab launch adds to the app's environment. */
 export const LAB_ENV = { OLS_CRED_PREFIX: LAB_PREFIX };
+
+/** The file a build keeps its waiting screen time in (issue #28), as tracking.rs's outbox_file_name names it: the app's
+ * own prefix gets screen-time.bin, any other (a lab build's) a file of its own. */
+export function outboxFileName(prefix) {
+  if (prefix === OWN_PREFIX) return "screen-time.bin";
+  return `screen-time-${prefix.replace(/[^A-Za-z0-9]/g, "-").replace(/^-+|-+$/g, "")}.bin`;
+}
+/** Where a lab build keeps it: the app's data folder (shared with the owner's install), under the lab's own name. */
+export const LAB_OUTBOX = join(process.env.LOCALAPPDATA ?? "", "com.onelifestack.desktop", outboxFileName(LAB_PREFIX));
 
 /** The target names in `cmdkey /list` output: the `...:target=<name>` part, which Windows doesn't translate (the
  * "Target:" label before it is in the display language). */
@@ -49,9 +60,11 @@ export function deleteCredential(target) {
   return false;
 }
 
-/** Deletes every target under `prefix` (never the app's own); returns what is left, or null when cmdkey couldn't list. */
+/** Deletes every target under `prefix` (never the app's own); returns what is left, or null when cmdkey couldn't list.
+ * For the lab's prefix, the lab build's kept screen time goes too (issue #28: the next run would hand it to its page). */
 export function deleteUnder(prefix) {
   if (!prefix || prefix.toLowerCase().startsWith(OWN_PREFIX)) throw new Error(`not deleting under ${prefix}: the owner's`);
+  if (prefix === LAB_PREFIX) rmSync(LAB_OUTBOX, { force: true });
   try {
     for (const t of credentialsUnder(prefix)) deleteCredential(t);
     return credentialsUnder(prefix);

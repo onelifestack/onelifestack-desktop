@@ -8,8 +8,13 @@
 //! `seconds` to its `usage_hour` row for (its deviceId, appId, hourStart), saves each session (id
 //! `<deviceId>|<appId>|<start>`) and an `app_meta` for a new app (category from its built-in map), then acks. A batch
 //! not acked comes again unchanged with the same id, so the page applies each id at most once (it keeps the ids it
-//! applied, in the same transaction); ids start from the clock, so they don't repeat across runs. Nothing is written to
-//! a file: what waits is in memory (bounded) and goes at Quit.
+//! applied, in the same transaction); ids start from the clock, so they don't repeat across runs.
+//!
+//! **What waits survives Quit and an update** (issue #28): signed out, the page takes nothing, so the outbox (bounded)
+//! is kept in `<local app data>/screen-time.bin`, encrypted with DPAPI for this Windows user ([`ProtectedFile`]; never
+//! a plain file), written once a minute, after every take, at Quit and at the end of the Windows session, and deleted
+//! once nothing waits. At start it is read back, the batch out with the same id. A sign-in starts the nudges again
+//! ([`Tracking::signed_in`]), so the page takes it as soon as it has a store.
 //!
 //! **Apps to ignore** (exe file names) are kept in Credential Manager like the token (DPAPI, this Windows user;
 //! `com.onelifestack.desktop/settings/ignored-apps`), applied before anything is recorded. The page reads and sets them
@@ -86,20 +91,181 @@ pub enum Consent {
     Declined,
 }
 
+/// Where the outbox is kept between runs (a [`ProtectedFile`] in the app).
+pub trait OutboxFile: Send + Sync {
+    fn read(&self) -> Result<Option<Vec<u8>>, String>;
+    fn write(&self, bytes: &[u8]) -> Result<(), String>;
+    fn delete(&self) -> Result<(), String>;
+    /// Moves a copy this run can't read out of the way (kept, never overwritten by this run's writes).
+    fn set_aside(&self) {}
+}
+
+/// Keeps nothing (tests that don't restart; a platform with no protected store).
+pub struct NoFile;
+impl OutboxFile for NoFile {
+    fn read(&self) -> Result<Option<Vec<u8>>, String> {
+        Ok(None)
+    }
+    fn write(&self, _: &[u8]) -> Result<(), String> {
+        Err("nowhere to keep it on this platform".into())
+    }
+    fn delete(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// The outbox's file name: `screen-time.bin` under the app's own prefix; a lab build's prefix (`OLS_CRED_PREFIX`, debug
+/// builds only) gets a file of its own, so a lab run never reads or replaces the owner's (issue #19). A release build
+/// always uses `screen-time.bin`: installcheck runs those only as a Windows user that has never had the app.
+pub fn outbox_file_name(prefix: &str) -> String {
+    if prefix == crate::tokens::TARGET_PREFIX {
+        return "screen-time.bin".into();
+    }
+    let tag: String = prefix.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    format!("screen-time-{}.bin", tag.trim_matches('-'))
+}
+
+/// A file encrypted with DPAPI for this Windows user (`CryptProtectData`): only this user on this computer can read it,
+/// as with Credential Manager. Written whole to a temporary name first, then moved over the old one.
+pub struct ProtectedFile {
+    pub path: std::path::PathBuf,
+}
+
+impl OutboxFile for ProtectedFile {
+    fn read(&self) -> Result<Option<Vec<u8>>, String> {
+        match std::fs::read(&self.path) {
+            Ok(b) => unprotect(&b).map(Some),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+    fn write(&self, bytes: &[u8]) -> Result<(), String> {
+        let sealed = protect(bytes)?;
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        let tmp = self.path.with_extension("bin.new");
+        std::fs::write(&tmp, &sealed).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &self.path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e.to_string()
+        })
+    }
+    fn delete(&self) -> Result<(), String> {
+        match std::fs::remove_file(&self.path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        }
+    }
+    fn set_aside(&self) {
+        // still encrypted; the last one set aside is replaced
+        let aside = self.path.with_extension("bin.unreadable");
+        let _ = std::fs::remove_file(&aside);
+        if let Err(e) = std::fs::rename(&self.path, &aside) {
+            eprintln!("tracking: setting the unreadable copy aside: {e}");
+        }
+    }
+}
+
+/// DPAPI, this Windows user, no UI.
+#[cfg(windows)]
+fn dpapi(input: &[u8], seal: bool) -> Result<Vec<u8>, String> {
+    use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
+    use windows_sys::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB};
+    let len = u32::try_from(input.len()).map_err(|_| "too large".to_string())?;
+    let data_in = CRYPT_INTEGER_BLOB { cbData: len, pbData: input.as_ptr() as *mut u8 };
+    let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
+    // SAFETY: `data_in` points at `input` (alive for the call, only read); `out` is filled by the call with memory we
+    // free with LocalFree below; every other pointer argument is null, which both calls allow.
+    let ok = unsafe {
+        if seal {
+            CryptProtectData(&data_in, std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+        } else {
+            CryptUnprotectData(&data_in, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+        }
+    };
+    if ok == 0 {
+        // SAFETY: no arguments; reads this thread's last error.
+        return Err(format!("Windows error {}", unsafe { GetLastError() }));
+    }
+    // SAFETY: on success `out` holds `cbData` bytes at `pbData`, allocated with LocalAlloc; copied, then freed once.
+    let v = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec() };
+    unsafe { LocalFree(out.pbData as _) };
+    Ok(v)
+}
+
+#[cfg(windows)]
+fn protect(b: &[u8]) -> Result<Vec<u8>, String> {
+    dpapi(b, true)
+}
+#[cfg(windows)]
+fn unprotect(b: &[u8]) -> Result<Vec<u8>, String> {
+    dpapi(b, false)
+}
+// elsewhere there is no protected store yet: nothing is written (never a plain file)
+#[cfg(not(windows))]
+fn protect(_: &[u8]) -> Result<Vec<u8>, String> {
+    Err("no protected store on this platform".into())
+}
+#[cfg(not(windows))]
+fn unprotect(_: &[u8]) -> Result<Vec<u8>, String> {
+    Err("no protected store on this platform".into())
+}
+
 pub struct Tracking {
     pub tracker: Mutex<Tracker>,
     pub ignored: IgnoredApps,
     /// the other settings (Credential Manager in the app): the pause's end, the consent
     settings: Box<dyn Vault>,
     consent: Mutex<Consent>,
+    /// where the outbox is kept between runs
+    file: Box<dyn OutboxFile>,
+    /// held while the outbox is copied and written, so two writes never land out of order: the bytes last written
+    /// (None: unknown, write next time). Taken before the tracker's lock, never after it.
+    kept: Mutex<Option<Vec<u8>>>,
+    /// sign-ins through accounts this run: one starts the nudges again (an outbox that waited while signed out)
+    sign_ins: std::sync::atomic::AtomicU64,
 }
 
 impl Tracking {
-    /// Loads the ignore list and a pause still running into a new tracker.
+    /// [`Tracking::start_with`] keeping nothing between runs (tests).
+    #[cfg(test)]
     pub fn start(ignored: IgnoredApps, settings: Box<dyn Vault>, now: i64, offset: i64) -> Self {
+        Self::start_with(ignored, settings, Box::new(NoFile), now, offset)
+    }
+
+    /// Loads the ignore list, a pause still running and what waited for the page at the last Quit into a new tracker.
+    pub fn start_with(ignored: IgnoredApps, settings: Box<dyn Vault>, file: Box<dyn OutboxFile>, now: i64, offset: i64) -> Self {
         let mut t = Tracker::new();
         // batch ids from the clock: an ack the page kept from an earlier run never matches one of this run
         t.outbox = crate::tracker::Outbox::starting_at(now);
+        let mut kept = None;
+        match file.read() {
+            Ok(Some(bytes)) => match serde_json::from_slice::<crate::tracker::Saved>(&bytes) {
+                Ok(s) if s.version == crate::tracker::Saved::VERSION => {
+                    t.outbox = crate::tracker::Outbox::restore(s, now);
+                    kept = Some(bytes);
+                }
+                // another version's copy, or not one at all: kept aside, never deleted by this run's first write
+                Ok(s) => {
+                    eprintln!("tracking: the kept screen time is version {}; set aside, starting empty", s.version);
+                    file.set_aside();
+                    kept = Some(Vec::new());
+                }
+                Err(e) => {
+                    eprintln!("tracking: the kept screen time can't be read ({e}); set aside, starting empty");
+                    file.set_aside();
+                    kept = Some(Vec::new());
+                }
+            },
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("tracking: reading the kept screen time: {e}; set aside, starting empty");
+                file.set_aside();
+                // "nothing kept": an empty outbox doesn't delete it, should the move have failed
+                kept = Some(Vec::new());
+            }
+        }
         t.set_ignored(&ignored.load(), now, offset);
         match settings.read(&paused_target()) {
             Ok(Some(s)) => match s.parse::<i64>() {
@@ -121,7 +287,62 @@ impl Tracking {
                 Consent::NotAsked
             }
         };
-        Self { tracker: Mutex::new(t), ignored, settings, consent: Mutex::new(consent) }
+        Self {
+            tracker: Mutex::new(t),
+            ignored,
+            settings,
+            consent: Mutex::new(consent),
+            file,
+            kept: Mutex::new(kept),
+            sign_ins: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Writes what waits for the page (or deletes the file when nothing does), unless it is what was written last.
+    /// A write that fails is tried again next time.
+    pub fn persist(&self) {
+        let mut kept = self.kept.lock().unwrap_or_else(|p| p.into_inner());
+        let saved = {
+            let t = self.lock();
+            (!t.outbox.is_empty()).then(|| t.outbox.saved())
+        };
+        let bytes = match &saved {
+            Some(s) => match serde_json::to_vec(s) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("tracking: copying the outbox: {e}");
+                    return;
+                }
+            },
+            None => Vec::new(),
+        };
+        if kept.as_deref() == Some(bytes.as_slice()) {
+            return;
+        }
+        let done = if saved.is_some() { self.file.write(&bytes) } else { self.file.delete() };
+        match done {
+            Ok(()) => *kept = Some(bytes),
+            Err(e) => {
+                // the copy on disk is out of date now: a batch the page took since may be in it as loose hours, which a
+                // restart would send again under a new id (counted twice). Better none than that; memory still has it
+                eprintln!("tracking: keeping the screen time that waits: {e}; the old copy goes, tried again in a minute");
+                if saved.is_some() {
+                    let _ = self.file.delete();
+                }
+                *kept = None;
+            }
+        }
+    }
+
+    /// A sign-in through accounts finished: the page has a store again, so the nudges start over (they stop after a few
+    /// with no take, which is what a signed-out page does).
+    pub fn signed_in(&self) {
+        self.sign_ins.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// How many sign-ins this run (the loop's [`Nudger`] reads it).
+    pub fn sign_ins(&self) -> u64 {
+        self.sign_ins.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn consent(&self) -> Consent {
@@ -161,6 +382,8 @@ impl Tracking {
         if keep_stored {
             return;
         }
+        // the kept outbox goes with what was in memory
+        self.persist();
         for target in [ignored_target(), paused_target(), consent_target()] {
             if let Err(e) = self.settings.delete(&target) {
                 // an empty value reads as none (not asked, nothing ignored, no pause), as tokens.rs's tombstone does
@@ -239,21 +462,27 @@ pub fn now_and_offset() -> (i64, i64) {
 pub const MAX_UNANSWERED_NUDGES: u32 = 3;
 
 /// When to nudge the page: while records wait, at most once a minute, and not after [`MAX_UNANSWERED_NUDGES`] with no
-/// pull in between (an SPA that doesn't pull isn't poked for ever). A pull, or the outbox emptying and filling again,
-/// starts the count afresh.
+/// pull in between (an SPA that doesn't pull isn't poked for ever). A pull, the outbox emptying and filling again, or a
+/// sign-in (a signed-out page takes nothing; signed in, it can) starts the count afresh, a sign-in at once.
 #[derive(Debug, Default)]
 pub struct Nudger {
     last: Option<i64>,
     unanswered: u32,
     takes: u64,
+    sign_ins: u64,
 }
 
 impl Nudger {
-    /// `takes`: how many takes the page made so far (the outbox counts them).
-    pub fn due(&mut self, now: i64, waiting: bool, takes: u64) -> bool {
+    /// `takes`: how many takes the page made so far (the outbox counts them); `sign_ins`: sign-ins so far this run.
+    pub fn due(&mut self, now: i64, waiting: bool, takes: u64, sign_ins: u64) -> bool {
         if takes != self.takes {
             self.takes = takes;
             self.unanswered = 0;
+        }
+        if sign_ins != self.sign_ins {
+            self.sign_ins = sign_ins;
+            self.unanswered = 0;
+            self.last = None;
         }
         if !waiting {
             self.unanswered = 0;
@@ -376,9 +605,18 @@ pub fn flush_now(app: &tauri::AppHandle) {
     use tauri::Manager;
     if let Some(t) = app.try_state::<Tracking>() {
         t.lock().settle(&zone);
+        t.persist();
     }
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.eval(NUDGE_JS);
+    }
+}
+
+/// Keeps what still waits for the page (Quit and the end of the Windows session, after the last take's wait).
+pub fn persist(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    if let Some(t) = app.try_state::<Tracking>() {
+        t.persist();
     }
 }
 
@@ -388,6 +626,8 @@ pub fn finish(app: &tauri::AppHandle) {
     let (now, _) = now_and_offset();
     if let Some(t) = app.try_state::<Tracking>() {
         t.lock().quit(now, &zone);
+        // kept now too: if the wait below is cut short, nothing recorded is lost
+        t.persist();
     }
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.eval(NUDGE_JS);
@@ -403,7 +643,10 @@ pub fn waiting(app: &tauri::AppHandle) -> bool {
 /// The page takes what waits (and acks the batch it stored last).
 #[tauri::command]
 pub fn tracker_take(state: tauri::State<'_, Tracking>, ack: Option<u64>) -> Batch {
-    state.lock().take(ack, &zone)
+    let b = state.lock().take(ack, &zone);
+    // the kept copy follows every take: an acked batch must not come back after a restart under a new id
+    state.persist();
+    b
 }
 
 /// This computer's time zone, as a function of the instant (for [`crate::tracker::Offset`]).
@@ -496,6 +739,7 @@ pub fn run_loop(app: tauri::AppHandle) {
             };
             let mut nudger = Nudger::default();
             let mut flush = MinuteFlush::default();
+            let mut keep = MinuteFlush::default();
             let mut input = crate::presence::InputFeed::default();
             let mut pause = PauseWatch::default();
             loop {
@@ -515,6 +759,10 @@ pub fn run_loop(app: tauri::AppHandle) {
                     }
                     (today_label(t.today_ms(now, &zone)), t.is_paused(now), t.outbox.waiting(), t.outbox.takes())
                 };
+                // once a minute what waits is kept (encrypted, issue #28): a crash or a Quit signed out loses at most a minute
+                if keep.due(now) {
+                    state.persist();
+                }
                 crate::tray::show_state(&app, &label, paused, state.consent() == Consent::Allowed);
                 // a pause's hour ran out (or the tray started or ended one): the page shows it again
                 if pause.changed(paused) {
@@ -527,7 +775,7 @@ pub fn run_loop(app: tauri::AppHandle) {
                         let _ = w.eval(crate::presence::INPUT_JS);
                     }
                 }
-                if nudger.due(now, waiting, takes) {
+                if nudger.due(now, waiting, takes, state.sign_ins()) {
                     if let Some(w) = app.get_webview_window("main") {
                         let _ = w.eval(NUDGE_JS);
                     }
@@ -558,6 +806,197 @@ mod tests {
             self.0.lock().unwrap().remove(t);
             Ok(())
         }
+    }
+
+    /// The outbox's file, in memory, shared across "restarts".
+    #[derive(Clone, Default)]
+    struct MemFile(Arc<Mutex<Option<Vec<u8>>>>, Arc<Mutex<u32>>);
+    impl OutboxFile for MemFile {
+        fn read(&self) -> Result<Option<Vec<u8>>, String> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        fn write(&self, b: &[u8]) -> Result<(), String> {
+            *self.1.lock().unwrap() += 1;
+            *self.0.lock().unwrap() = Some(b.to_vec());
+            Ok(())
+        }
+        fn delete(&self) -> Result<(), String> {
+            *self.0.lock().unwrap() = None;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn usage_recorded_signed_out_is_delivered_after_a_restart_and_a_sign_in() {
+        // issue #28 I1: tracking on, signed out (the page takes nothing), Quit; the next start, the person signs in: the
+        // page is nudged again and gets every second and session once
+        use crate::tracker::{App, Sample};
+        const M: i64 = 60_000;
+        let (v, file) = (FakeVault::default(), MemFile::default());
+        let start = |now| Tracking::start_with(IgnoredApps::new(Box::new(v.clone()), ignored_target()), Box::new(v.clone()), Box::new(file.clone()), now, 0);
+        let t = start(1_000_000);
+        t.set_consent(true);
+        let mut n = Nudger::default();
+        let mut nudges = 0;
+        // ten minutes in a.exe; the page is at Sign in and never takes
+        for i in 0..=120 {
+            let at = 1_000_000 + i * 5_000;
+            t.record(&Sample { at, app: Some(App::new("a.exe", "A")), idle_ms: 0 }, 0);
+            if i % 12 == 0 {
+                t.lock().settle(0);
+                t.persist();
+            }
+            let (waiting, takes) = {
+                let g = t.lock();
+                (g.outbox.waiting(), g.outbox.takes())
+            };
+            nudges += n.due(at, waiting, takes, t.sign_ins()) as u32;
+        }
+        assert_eq!(nudges, MAX_UNANSWERED_NUDGES, "signed out: the nudges stop after three");
+        // Quit: the open session ends into the outbox, the page doesn't take it in time, it is kept
+        t.lock().quit(1_000_000 + 10 * M, 0);
+        t.persist();
+        drop(t);
+        let kept = file.0.lock().unwrap().clone().expect("kept at Quit");
+        assert!(String::from_utf8_lossy(&kept).contains("a.exe"), "this fake keeps it plain; the app's file is DPAPI (below)");
+
+        // the next start (an update in between): it is all there, nothing taken yet
+        let t = start(2_000_000_000);
+        assert!(t.lock().outbox.waiting());
+        let mut n = Nudger::default();
+        let at = 2_000_000_000;
+        let (waiting, takes) = {
+            let g = t.lock();
+            (g.outbox.waiting(), g.outbox.takes())
+        };
+        for k in 0..3 {
+            assert!(n.due(at + k * M, waiting, takes, t.sign_ins()));
+        }
+        assert!(!n.due(at + 3 * M, waiting, takes, t.sign_ins()), "still signed out: quiet");
+        // the person signs in (account.rs tells lib.rs, lib.rs tells tracking): nudged at once
+        t.signed_in();
+        assert!(n.due(at + 3 * M + 5_000, waiting, takes, t.sign_ins()));
+        // the page takes, stores, acks
+        let b = t.lock().take(None, 0);
+        t.persist();
+        assert_eq!(b.hours.iter().map(|h| h.seconds).sum::<u64>(), 600, "ten minutes");
+        assert_eq!(b.sessions.len(), 1);
+        assert_eq!((b.sessions[0].start, b.sessions[0].end), (1_000_000, 1_000_000 + 10 * M));
+        assert_eq!(b.apps, vec![crate::tracker::AppName { app_id: "a.exe".into(), name: "A".into() }]);
+        assert!(b.id >= 2_000_000_000, "a new run's ids come from its clock");
+        // Quit before the ack: the same batch, same id, comes again after a restart (the page applies an id once)
+        drop(t);
+        let t = start(2_100_000_000);
+        let again = t.lock().take(None, 0);
+        assert_eq!(again, b);
+        let empty = t.lock().take(Some(b.id), 0);
+        assert!(empty.is_empty());
+        t.persist();
+        assert!(file.0.lock().unwrap().is_none(), "nothing waits: the file goes");
+        drop(t);
+        // and a restart after that delivers nothing twice
+        let t = start(2_200_000_000);
+        assert!(!t.lock().outbox.waiting());
+        assert!(t.lock().take(None, 0).is_empty());
+    }
+
+    #[test]
+    fn the_kept_outbox_is_written_only_when_it_changed_and_a_reset_deletes_it() {
+        let (v, file) = (FakeVault::default(), MemFile::default());
+        let t = Tracking::start_with(IgnoredApps::new(Box::new(v.clone()), ignored_target()), Box::new(v.clone()), Box::new(file.clone()), 0, 0);
+        t.persist();
+        assert_eq!(*file.1.lock().unwrap(), 0, "nothing waits: nothing written");
+        t.set_consent(true);
+        for i in 0..4 {
+            t.record(&crate::tracker::Sample { at: i * 5_000, app: Some(crate::tracker::App::new("a.exe", "A")), idle_ms: 0 }, 0);
+        }
+        t.lock().settle(0);
+        t.persist();
+        t.persist();
+        assert_eq!(*file.1.lock().unwrap(), 1, "written once for one change");
+        t.reset(30_000, false);
+        assert!(file.0.lock().unwrap().is_none());
+    }
+
+    /// Its writes fail; reads give `content`; counts deletes and set-asides.
+    #[derive(Default)]
+    struct BadFile {
+        content: Option<Vec<u8>>,
+        deletes: Arc<Mutex<u32>>,
+        asides: Arc<Mutex<u32>>,
+    }
+    impl OutboxFile for BadFile {
+        fn read(&self) -> Result<Option<Vec<u8>>, String> {
+            Ok(self.content.clone())
+        }
+        fn write(&self, _: &[u8]) -> Result<(), String> {
+            Err("disk full".into())
+        }
+        fn delete(&self) -> Result<(), String> {
+            *self.deletes.lock().unwrap() += 1;
+            Ok(())
+        }
+        fn set_aside(&self) {
+            *self.asides.lock().unwrap() += 1;
+        }
+    }
+
+    #[test]
+    fn a_failed_write_takes_the_out_of_date_copy_away() {
+        // review: a stale copy could hold a batch the page already took as loose hours, sent again after a restart
+        let v = FakeVault::default();
+        let f = BadFile::default();
+        let deletes = f.deletes.clone();
+        let t = Tracking::start_with(IgnoredApps::new(Box::new(v.clone()), ignored_target()), Box::new(v.clone()), Box::new(f), 0, 0);
+        t.set_consent(true);
+        for i in 0..4 {
+            t.record(&crate::tracker::Sample { at: i * 5_000, app: Some(crate::tracker::App::new("a.exe", "A")), idle_ms: 0 }, 0);
+        }
+        t.lock().settle(0);
+        t.persist();
+        assert_eq!(*deletes.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn a_copy_this_run_cant_read_is_set_aside_not_deleted() {
+        let v = FakeVault::default();
+        for content in [b"not json".to_vec(), br#"{"version":99,"hours":[],"sessions":[],"apps":[],"in_flight":null,"next_id":1}"#.to_vec()] {
+            let f = BadFile { content: Some(content), ..Default::default() };
+            let (deletes, asides) = (f.deletes.clone(), f.asides.clone());
+            let t = Tracking::start_with(IgnoredApps::new(Box::new(v.clone()), ignored_target()), Box::new(v.clone()), Box::new(f), 0, 0);
+            assert_eq!(*asides.lock().unwrap(), 1);
+            t.persist();
+            assert_eq!(*deletes.lock().unwrap(), 0, "an empty outbox deleted the copy it couldn't read");
+        }
+    }
+
+    #[test]
+    fn a_lab_build_keeps_its_outbox_apart_from_the_owners() {
+        assert_eq!(outbox_file_name("com.onelifestack.desktop/"), "screen-time.bin");
+        assert_eq!(outbox_file_name("com.onelifestack.desktop.lab/"), "screen-time-com-onelifestack-desktop-lab.bin");
+        // and it is kept next to the WebView data, not in the scratch folder emptied at every start
+        let lib = include_str!("lib.rs");
+        assert!(lib.contains("local.join(tracking::outbox_file_name(tokens::prefix()))"));
+        assert_ne!(outbox_file_name(crate::tokens::prefix()), crate::files::FOLDER);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_kept_outbox_is_encrypted_for_this_windows_user() {
+        let dir = std::env::temp_dir().join(format!("ols-outbox-test-{}", std::process::id()));
+        let f = ProtectedFile { path: dir.join("screen-time.bin") };
+        assert_eq!(f.read().unwrap(), None);
+        let plain = br#"{"hours":[["planted-app.exe",0,1000]]}"#;
+        f.write(plain).unwrap();
+        let on_disk = std::fs::read(&f.path).unwrap();
+        assert!(!String::from_utf8_lossy(&on_disk).contains("planted-app"), "a plain file");
+        assert_eq!(f.read().unwrap().as_deref(), Some(plain.as_slice()));
+        f.write(b"second").unwrap();
+        assert_eq!(f.read().unwrap().as_deref(), Some(b"second".as_slice()));
+        f.delete().unwrap();
+        f.delete().unwrap();
+        assert!(!f.path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -733,18 +1172,23 @@ mod tests {
         const M: i64 = 60_000;
         let mut n = Nudger::default();
         let mut takes = 0;
-        let sent: Vec<bool> = (0..6).map(|i| n.due(i * M, true, takes)).collect();
+        let sent: Vec<bool> = (0..6).map(|i| n.due(i * M, true, takes, 0)).collect();
         assert_eq!(sent, [true, true, true, false, false, false]);
         // the page pulls (a new SPA): nudges again
         takes += 1;
-        assert!(n.due(6 * M, true, takes));
+        assert!(n.due(6 * M, true, takes, 0));
         // under a minute since the last: no
-        assert!(!n.due(6 * M + 30_000, true, takes));
+        assert!(!n.due(6 * M + 30_000, true, takes, 0));
         // three more without a pull, then quiet; nothing waits for a while, then records wait again: nudged again
-        assert!(n.due(7 * M, true, takes) && n.due(8 * M, true, takes));
-        assert!(!n.due(9 * M, true, takes));
-        assert!(!n.due(10 * M, false, takes));
-        assert!(n.due(11 * M, true, takes));
+        assert!(n.due(7 * M, true, takes, 0) && n.due(8 * M, true, takes, 0));
+        assert!(!n.due(9 * M, true, takes, 0));
+        assert!(!n.due(10 * M, false, takes, 0));
+        assert!(n.due(11 * M, true, takes, 0));
+        // issue #28: quiet after three with no pull (signed out), then a sign-in: nudged at once, even within the minute
+        assert!(n.due(12 * M, true, takes, 0) && n.due(13 * M, true, takes, 0));
+        assert!(!n.due(14 * M, true, takes, 0) && !n.due(15 * M, true, takes, 0));
+        assert!(n.due(15 * M + 1_000, true, takes, 1), "a sign-in starts the nudges again");
+        assert!(!n.due(15 * M + 2_000, true, takes, 1));
     }
 
     #[test]

@@ -55,6 +55,8 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _i
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
             }
+            // what the page didn't take is kept for the next start (issue #28)
+            crate::tracking::persist(app);
             0
         }
         // SAFETY: the arguments are the ones this window procedure received.
