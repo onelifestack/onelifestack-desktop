@@ -23,7 +23,9 @@
 // the first run stored. A third open: the page gets through its gate, opens its own store
 // (onelifestack-wellbeing-lab-user) and registers this computer once as a desktop; it then signs out as the page does
 // (DELETE /api/devices/<id>, POST /api/auth/logout); a fourth open with a fresh refresh token: signed in again, a second
-// registration, and the store and a marker in localStorage are still there (Sign out erases nothing on this computer).
+// registration, and the store and a marker in localStorage are still there (Sign out erases nothing on this computer);
+// then unlinked from another device: asked to sign in again, nothing erased, registered again after a sign-in (issue #28
+// M5; the journey lives in lab/signinlab.mjs, shared with wincheck --lab and accountcheck).
 // All of these use a scratch webview profile. Never the snapshot, never the app's own targets; nothing signs up anywhere.
 // It refuses to start when OneLifeStack or My Digital Well Being is installed for this Windows user already (the
 // owner's own install is never touched). The apps it opens use a scratch webview profile, except the copy the installer
@@ -33,7 +35,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
-import { LAB_ENV, LAB_PREFIX, OWN_PREFIX, cleanupResults, credentialThere, credentialsUnder, deleteUnder, guardOwnSettings, writeLabCredential } from "./creds.mjs";
+import { LAB_ENV, LAB_PREFIX, OWN_PREFIX, cleanupResults, credentialThere, credentialsUnder, deleteUnder, guardOwnSettings } from "./creds.mjs";
+import { PAGE_TEXT, plantExpression, readMarkerExpression, signInJourney } from "./signinlab.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const args = process.argv.slice(2);
@@ -52,7 +55,6 @@ const RUN_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const WELCOME = "Your time, across your devices."; // the old build's first page
 const SIGN_IN_TITLE = `Sign in to ${NEW_NAME}`; // the new build's sign-in panel (desktop.js)
 const CANT_REACH = `Can't reach ${NEW_NAME}`; // the page's own answer when the server can't be reached at all
-const STORE = "onelifestack-wellbeing-lab-user"; // the page's IndexedDB database for the fake account
 const TRACKING = `${OWN_PREFIX}settings/tracking`;
 const scratch = join(root, ".desk/installcheck");
 const profile = join(scratch, "profile"); // the old and the new app's webview profile in this run
@@ -160,11 +162,6 @@ while ((Get-Date) -lt $end) {
   }
 }
 
-const PAGE_TEXT = "document.body ? document.body.innerText : ''";
-// IndexedDB database names of the page, as a JSON array string
-const DB_NAMES = "indexedDB.databases().then((l) => JSON.stringify(l.map((d) => d.name)), () => '[]')";
-const namesOf = (s) => { try { return JSON.parse(s ?? "[]"); } catch { return []; } };
-
 // opens the installed app and the debugging port; true when its page shows one of `expect` (which one: `out.which`).
 // `during` runs with the page's evaluate while it is open. Without `profile` the scratch profile is new each time; with
 // one it is kept (and used as it is).
@@ -227,158 +224,6 @@ function feedServer(setup, version) {
   });
   return new Promise((ok) => server.listen(0, "127.0.0.1", () => ok({ server, url: `http://127.0.0.1:${server.address().port}/releases`, served })));
 }
-
-// plan p1c: fake accounts (a refresh token that rotates on each use; any other refresh token is invalid_grant) and a fake
-// app server whose /api/auth/me answers only an access token accounts handed out. Phase 2c: the app server also holds
-// the account's devices (the wellbeing page lists them, registers this computer, patches and deletes it) and the
-// session end (`DELETE /api/auth/session`) makes accounts refuse the refresh token it had. Made-up values only.
-function signInServers() {
-  const seen = { refreshes: [], bearers: [], posts: [], postAuth: [], ended: 0 };
-  const devices = []; // oldest first; the last one is "current" (the most recently registered still held)
-  const registered = []; // every id handed out
-  let n = 1;
-  const accounts = createServer((req, res) => {
-    let body = "";
-    req.on("data", (d) => { body += d; });
-    req.on("end", () => {
-      const form = new URLSearchParams(body);
-      if (req.method !== "POST" || req.url !== "/oauth2/token" || form.get("grant_type") !== "refresh_token") { res.writeHead(404); return res.end(); }
-      const sent = form.get("refresh_token");
-      seen.refreshes.push(sent);
-      res.writeHead(sent === `lab-refresh-${n}` ? 200 : 400, { "Content-Type": "application/json" });
-      if (sent !== `lab-refresh-${n}`) return res.end(JSON.stringify({ error: "invalid_grant" }));
-      n += 1;
-      res.end(JSON.stringify({ access_token: `lab-access-${n - 1}`, refresh_token: `lab-refresh-${n}`, token_type: "Bearer", expires_in: 900 }));
-    });
-  });
-  const listed = () => devices.map((d, i) => ({ ...d, current: i === devices.length - 1 }));
-  const app = createServer((req, res) => {
-    let body = "";
-    req.on("data", (d) => { body += d; });
-    req.on("end", () => {
-      const auth = req.headers.authorization ?? "";
-      const url = (req.url ?? "").split("?")[0];
-      const send = (status, value) => {
-        res.writeHead(status, { "Content-Type": "application/json" });
-        res.end(status === 204 ? "" : JSON.stringify(value ?? {}));
-      };
-      let json = {};
-      try { json = body ? JSON.parse(body) : {}; } catch {}
-      if (url === "/api/auth/me") {
-        seen.bearers.push(auth);
-        return /^Bearer lab-access-\d+$/.test(auth) ? send(200, { id: "lab-user", email: "lab@example.invalid", displayName: "Lab" }) : send(401, {});
-      }
-      const one = url.match(/^\/api\/devices\/([^/]+)$/);
-      if (url === "/api/devices" && req.method === "GET") return send(200, listed());
-      if (url === "/api/devices" && req.method === "POST") {
-        seen.posts.push(json);
-        seen.postAuth.push(auth);
-        const id = `lab-dev-${registered.length + 1}`;
-        registered.push(id);
-        devices.push({ id, name: json.name ?? "", kind: json.kind, sync: true, everyday: true });
-        return send(200, listed().at(-1));
-      }
-      if (one && req.method === "PATCH") {
-        const d = devices.find((x) => x.id === one[1]);
-        if (!d) return send(404, {});
-        Object.assign(d, json, { id: d.id });
-        return send(200, listed().find((x) => x.id === d.id));
-      }
-      if (one && req.method === "DELETE") {
-        const i = devices.findIndex((x) => x.id === one[1]);
-        if (i >= 0) devices.splice(i, 1);
-        return send(204);
-      }
-      if (url === "/api/auth/session" && req.method === "DELETE") {
-        seen.ended += 1;
-        n += 1; // accounts now refuses the refresh token it had
-        return send(204);
-      }
-      if (url === "/api/auth/logout" && req.method === "POST") return send(204);
-      return send(404, {});
-    });
-  });
-  const listen = (s) => new Promise((ok) => s.listen(0, "127.0.0.1", () => ok(`http://127.0.0.1:${s.address().port}`)));
-  return Promise.all([listen(accounts), listen(app)]).then(([acc, api]) => ({
-    accounts: acc, api, seen, devices, registered,
-    // the refresh token accounts accepts now (a fresh one to plant after the session ended)
-    expectedRefresh: () => `lab-refresh-${n}`,
-    close: () => { accounts.close(); app.close(); },
-  }));
-}
-
-// opens `exe` with `env` and the debugging port; runs `what` in its page: an expression (awaited), or a function that
-// gets `ask` (an awaited evaluate) and answers a value; the value, or a string saying why there was none
-async function evaluateIn(exe, env, what, limitMs = 60000) {
-  const child = spawn(exe, [], { stdio: "ignore", env: { ...process.env, ...env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}` } });
-  try {
-    const page = await until(async () => {
-      try {
-        const list = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
-        return list.find((x) => x.type === "page" && /tauri\.localhost/.test(x.url));
-      } catch { return null; }
-    }, 60000);
-    if (!page) return { error: "no page" };
-    await sleep(3000);
-    const ws = new WebSocket(page.webSocketDebuggerUrl);
-    await new Promise((ok, bad) => { ws.onopen = ok; ws.onerror = bad; });
-    let id = 0;
-    const ask = (expression) => new Promise((ok) => {
-      const i = ++id;
-      ws.addEventListener("message", function h(m) { const msg = JSON.parse(m.data); if (msg.id === i) { ws.removeEventListener("message", h); ok(msg.result?.result?.value); } });
-      ws.send(JSON.stringify({ id: i, method: "Runtime.evaluate", params: { expression, awaitPromise: true, returnByValue: true } }));
-    });
-    const value = await Promise.race([
-      typeof what === "function" ? what(ask) : ask(what),
-      sleep(limitMs).then(() => `no answer in ${limitMs / 1000} s`),
-    ]);
-    ws.close();
-    return { value };
-  } finally {
-    kill(child.pid);
-    await sleep(2000);
-  }
-}
-
-// markers the old app's page gets before the update: a localStorage value and an IndexedDB database with one record.
-// Answers JSON {names} (every IndexedDB database name now) or {error}.
-const plantExpression = (value, db = "ols-lab-before-update", lsKey = "ols.lab.marker") => `(async () => {
-  try {
-    localStorage.setItem(${JSON.stringify(lsKey)}, ${JSON.stringify(value)});
-    await new Promise((ok, bad) => {
-      const r = indexedDB.open(${JSON.stringify(db)}, 1);
-      r.onupgradeneeded = () => r.result.createObjectStore("m");
-      r.onerror = () => bad(r.error);
-      r.onsuccess = () => {
-        const db = r.result;
-        const t = db.transaction("m", "readwrite");
-        t.objectStore("m").put(${JSON.stringify(value)}, "marker");
-        t.oncomplete = () => { db.close(); ok(); };
-        t.onerror = () => bad(t.error);
-      };
-    });
-    return JSON.stringify({ names: (await indexedDB.databases()).map((d) => d.name) });
-  } catch (e) { return JSON.stringify({ error: String(e) }); }
-})()`;
-// what the updated app's page still has: the marker record, the localStorage value, every database name
-const readMarkerExpression = (db = "ols-lab-before-update", lsKey = "ols.lab.marker") => `(async () => {
-  try {
-    const names = (await indexedDB.databases()).map((d) => d.name);
-    const record = await new Promise((ok, bad) => {
-      const r = indexedDB.open(${JSON.stringify(db)});
-      r.onerror = () => bad(r.error);
-      r.onsuccess = () => {
-        const db = r.result;
-        try {
-          const q = db.transaction("m", "readonly").objectStore("m").get("marker");
-          q.onsuccess = () => { db.close(); ok(q.result ?? null); };
-          q.onerror = () => { db.close(); bad(q.error); };
-        } catch (e) { db.close(); bad(e); }
-      };
-    });
-    return JSON.stringify({ names, record, local: localStorage.getItem(${JSON.stringify(lsKey)}) });
-  } catch (e) { return JSON.stringify({ error: String(e) }); }
-})()`;
 
 if (!oldSetup || !newSetup || !existsSync(oldSetup) || !existsSync(newSetup) || (signinExe && !existsSync(signinExe)) || (labExe && !existsSync(labExe))) {
   console.error("usage: npm run installcheck -- --old <previous>-setup.exe --new <this>-setup.exe [--lab-exe <debug exe at the previous version>] [--signin-exe <debug exe at this version>]");
@@ -500,11 +345,14 @@ try {
     trackingBefore ? `${TRACKING} ${trackingAfter ? "still there" : "gone"}` : "no answer on this computer before the run (the lab never writes the owner's settings)",
   );
   const ownDataAfter = listOwnData();
+  // nothing that was there is gone; the apps may add their own (issue #28: screen-time*.bin, what waits for the page)
+  const lostData = ownDataBefore && ownDataAfter ? ownDataBefore.filter((f) => !ownDataAfter.includes(f)) : [];
+  const newData = ownDataBefore && ownDataAfter ? ownDataAfter.filter((f) => !ownDataBefore.includes(f)) : [];
   record(
-    "the app's own data folder is untouched by the update",
-    ownDataBefore ? !!ownDataAfter && JSON.stringify(ownDataAfter) === JSON.stringify(ownDataBefore) : null,
+    "the app's own data folder loses nothing in the update",
+    ownDataBefore ? !!ownDataAfter && lostData.length === 0 : null,
     ownDataBefore
-      ? `${ownData}: before ${ownDataBefore.join(", ") || "(empty)"}; after ${ownDataAfter ? ownDataAfter.join(", ") || "(empty)" : "GONE"}`
+      ? `${ownData}: before ${ownDataBefore.join(", ") || "(empty)"}; after ${ownDataAfter ? ownDataAfter.join(", ") || "(empty)" : "GONE"}${lostData.length ? `; GONE: ${lostData.join(", ")}` : ""}${newData.length ? `; new: ${newData.join(", ")}` : ""}`
       : `no ${ownData} on this computer before the run, so nothing to compare (after: ${ownDataAfter ? ownDataAfter.join(", ") || "empty" : "still none"})`,
   );
   record(`installed version is ${newV}`,v3?.DisplayVersion === newV, v3?.DisplayVersion ?? "none");
@@ -585,97 +433,8 @@ try {
 
   // ---- 3b. signed in through accounts, across a restart (plan p1c; a debug build at the new version, lab prefix) ----
   if (signinExe) {
-    const s = await signInServers();
-    // its own try: a failure here is recorded and the uninstall below still runs
-    try {
-      const target = `${LAB_PREFIX}refresh/${s.accounts}`;
-      writeLabCredential(target, "lab-refresh-1");
-      const env = { ...LAB_ENV, OLS_ACCOUNTS_BASE: `${s.accounts}/`, OLS_API_BASE: `${s.api}/`, WEBVIEW2_USER_DATA_FOLDER: join(scratch, "signin-webview") };
-      const me = "fetch('/api/auth/me').then((r) => r.status, (e) => 'failed: ' + e.message)";
-      const first = await evaluateIn(signinExe, env, me);
-      record(
-        "lab build: a refresh token in Credential Manager (lab prefix) signs the app in at start; the page's /api/auth/me carries the refreshed access token",
-        first.value === 200 && s.seen.refreshes[0] === "lab-refresh-1" && s.seen.bearers.includes("Bearer lab-access-1"),
-        `${first.error ?? `answer ${first.value}`}; accounts saw ${s.seen.refreshes.length} refresh(es)`,
-      );
-      const second = await evaluateIn(signinExe, env, me);
-      record(
-        "lab build: after a restart it is still signed in, with the rotated refresh token the first run stored",
-        second.value === 200 && s.seen.refreshes.at(-1) === "lab-refresh-2" && s.seen.bearers.includes("Bearer lab-access-2"),
-        `${second.error ?? `answer ${second.value}`}; refreshes in order: ${s.seen.refreshes.map((r) => (r ?? "none").replace(/^lab-refresh-/, "#")).join(", ")}`,
-      );
-
-      const kept = randomBytes(8).toString("hex");
-      // the third open: the page's own gate (its store, this computer's registration), then its Sign out
-      const third = await evaluateIn(signinExe, env, async (ask) => {
-        const o = { store: false, recovery: null, signOut: null };
-        const note = (t) => { if (/recovery code/i.test(t) && !o.recovery) o.recovery = t.replace(/\s+/g, " ").trim().slice(0, 100); };
-        const end = Date.now() + 30000;
-        while (Date.now() < end) {
-          note((await ask(PAGE_TEXT)) ?? "");
-          o.store = namesOf(await ask(DB_NAMES)).includes(STORE);
-          if (o.store && s.seen.posts.length >= 1) break;
-          await sleep(500);
-        }
-        await sleep(3000); // a second registration, or a recovery code screen, would show by now
-        note((await ask(PAGE_TEXT)) ?? "");
-        const dev = s.devices.at(-1);
-        if (dev) {
-          // the page's own sign-out calls, exactly as it makes them; a marker first (erased by a wipe of WebView data)
-          o.planted = await ask(plantExpression(kept, "ols-lab-kept", "ols.lab.kept"));
-          o.signOut = await ask(`(async () => {
-            try {
-              const d = await fetch("/api/devices/${dev.id}", { method: "DELETE" });
-              const o = await fetch("/api/auth/logout", { method: "POST" });
-              return d.status + "," + o.status;
-            } catch (e) { return "failed: " + e.message; }
-          })()`);
-          await sleep(6000); // Chromium writes localStorage a little after it is set; the bridge ends the session
-        }
-        return o;
-      }, 120000);
-      const t = third.value;
-      const posts = s.seen.posts;
-      record(
-        "lab build (0.3.0): signed in, the page opens its own store and registers this computer once as a desktop",
-        !!t && typeof t === "object" && t.store && posts.length === 1 && posts[0].kind === "desktop" && !t.recovery,
-        third.error ?? (typeof t === "object" ? `store ${STORE} ${t.store ? "there" : "missing"}; POST /api/devices seen ${posts.length} time(s) in the run (opens 1-3 together; the first sign-in registers, later ones find it listed)${posts.length ? `, kind ${posts.map((p) => JSON.stringify(p.kind)).join(", ")}` : ""}; ${t.recovery ? `a recovery code screen showed: "${t.recovery}"` : "no recovery code screen"}` : String(t)),
-      );
-
-      // the fourth open: a fresh refresh token (the sign-out forgot this computer's), the page signs in again
-      const next = s.expectedRefresh();
-      writeLabCredential(target, next);
-      const fourth = await evaluateIn(signinExe, env, async (ask) => {
-        const o = { names: [] };
-        const end = Date.now() + 30000;
-        while (Date.now() < end) {
-          if (s.seen.posts.length >= 2) break;
-          await sleep(500);
-        }
-        await sleep(3000); // a late wipe after the device was found gone would have landed by now
-        o.me = await ask("fetch('/api/auth/me').then((r) => r.status, (e) => 'failed: ' + e.message)");
-        o.names = namesOf(await ask(DB_NAMES));
-        o.kept = JSON.parse((await ask(readMarkerExpression("ols-lab-kept", "ols.lab.kept"))) ?? "{}");
-        o.panel = await ask("typeof window.__olsSignInPanel === 'function' ? !!window.__olsSignInPanel() : null");
-        return o;
-      }, 120000);
-      const f = fourth.value;
-      const signedOut = typeof t === "object" && t ? t.signOut : null;
-      // refresh #K planted -> accounts hands out lab-access-K: the second registration must carry it
-      const nextAccess = `Bearer lab-access-${next.replace(/^lab-refresh-/, "")}`;
-      const kp = typeof f === "object" && f ? f.kept ?? {} : {};
-      const dbKept = !kp.error && kp.record === kept;
-      const lsKept = kp.local === kept;
-      record(
-        "lab build: Sign out then sign in again erases nothing on this computer",
-        !!f && typeof f === "object" && f.me === 200 && f.panel !== true && s.registered.length === 2 && s.seen.posts.length === 2 && s.seen.postAuth[1] === nextAccess && s.seen.ended >= 1 && dbKept,
-        fourth.error ?? (typeof f === "object" ? `page's sign-out answers ${signedOut ?? "none"}, session ended ${s.seen.ended} time(s); planted ${next}; then /api/auth/me ${f.me}, sign-in panel ${f.panel === true ? "shown" : "not shown"}, registrations ${s.registered.join(", ")} (second carried ${s.seen.postAuth[1] === nextAccess ? "the token issued after the re-plant" : `${s.seen.postAuth[1] ?? "none"}, expected ${nextAccess}`}); marker database ols-lab-kept ${dbKept ? "still there, same value" : `GONE or different${kp.error ? ` (${kp.error})` : ""}`}; localStorage ols.lab.kept ${lsKept ? "still there" : "not there (second witness; Chromium writes it lazily)"}; the page's own store ${STORE} ${f.names.includes(STORE) ? "listed (it is re-created on every open, so not evidence)" : "not listed"}` : String(f)),
-      );
-    } catch (e) {
-      record("lab build: signed in through accounts across a restart", false, String(e.message).slice(0, 200));
-    } finally {
-      s.close();
-    }
+    // its own servers and try (lab/signinlab.mjs): a failure there is recorded and the uninstall below still runs
+    await signInJourney({ exe: signinExe, record, port, scratch });
   } else {
     record("lab build: signed in through accounts across a restart", null, "no --signin-exe given");
   }

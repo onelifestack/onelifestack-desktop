@@ -3,8 +3,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { LAB_ENV, LAB_PREFIX, OWN_PREFIX, cleanupResults, credentialThere, credentialsUnder, deleteCredential, deleteUnder, guardOwnSettings, namesIn, writeLabCredential } from "../creds.mjs";
+import { basename, join, resolve } from "node:path";
+import { LAB_ENV, LAB_OUTBOX, LAB_PREFIX, OWN_PREFIX, outboxFileName, cleanupResults, credentialThere, credentialsUnder, deleteCredential, deleteUnder, guardOwnSettings, namesIn, writeLabCredential } from "../creds.mjs";
 
 const lab = resolve(import.meta.dirname, "..");
 const src = (f) => readFileSync(join(lab, f), "utf8");
@@ -28,6 +28,18 @@ test("the lab writes a credential under its own prefix only (plan p1c's planted 
     deleteCredential(target);
   }
   assert.ok(!credentialThere(target));
+});
+
+test("the lab build's kept screen time is its own file, and goes with the lab's credentials (issue #28)", () => {
+  // the same names tracking.rs gives (its test pins the Rust side to these two)
+  assert.equal(outboxFileName(OWN_PREFIX), "screen-time.bin");
+  assert.equal(outboxFileName(LAB_PREFIX), "screen-time-com-onelifestack-desktop-lab.bin");
+  const rust = readFileSync(join(lab, "..", "src-tauri", "src", "tracking.rs"), "utf8");
+  assert.ok(rust.includes(`assert_eq!(outbox_file_name("com.onelifestack.desktop.lab/"), "screen-time-com-onelifestack-desktop-lab.bin");`));
+  assert.ok(LAB_OUTBOX.endsWith(join("com.onelifestack.desktop", "screen-time-com-onelifestack-desktop-lab.bin")));
+  assert.notEqual(basename(LAB_OUTBOX), "screen-time.bin", "the owner's");
+  const c = src("creds.mjs");
+  assert.ok(c.split("export function deleteUnder(")[1].includes("if (prefix === LAB_PREFIX) rmSync(LAB_OUTBOX, { force: true });"));
 });
 
 test("deleting under a prefix refuses the app's own", () => {
@@ -85,7 +97,7 @@ test("when cmdkey can't list, the guard deletes nothing and says not checked", (
 });
 
 test("the lab scripts parse", () => {
-  for (const f of ["creds.mjs", "wincheck.mjs", "installcheck.mjs", "accountcheck.mjs", "probe-hidden.mjs"]) {
+  for (const f of ["creds.mjs", "signinlab.mjs", "wincheck.mjs", "installcheck.mjs", "accountcheck.mjs", "probe-hidden.mjs"]) {
     execFileSync(process.execPath, ["--check", join(lab, f)], { stdio: "pipe" });
   }
 });

@@ -10,9 +10,16 @@
 ; file too, without ever running it), shortcuts and registry entries, one by one, and never a whole folder tree, never
 ; the app's data folders, and it starts no program.
 ;
-; The in-app update starts this installer and only then quits, so the old exe may still be in use for a moment: its
-; delete is tried for up to 15 s. If it still can't go (the old copy is running), the old copy is left whole, with its
-; entry and shortcuts (the new copy's shortcuts are made already), and the next install tries again.
+; The old copy must not be running when it is removed. The old app's in-app update starts this installer (passive) and
+; only then quits, and a setup run by hand may find it in the tray. So before anything is installed
+; (NSIS_HOOK_PREINSTALL, below; Tauri's own running-app check looks only at the new folder), the installer waits up to
+; 10 s for the old program to quit, then closes it through the Restart Manager the way Tauri closes its own app (the old
+; app gets the end-of-session messages and gives its page a last take). In a setup run by hand the person is asked
+; first; Cancel stops the setup before anything is installed.
+;
+; After install the old exe's delete is still tried for up to 15 s. If it still can't go, its files and uninstall entry
+; stay (it can be uninstalled from Settings, and the next install tries again), but its shortcuts and its start at
+; login go anyway, so only the new copy shows and starts.
 
 !macro NSIS_HOOK_POSTINSTALL
   ; where the old copy lives (Tauri wrote it, quoted or not)
@@ -68,8 +75,8 @@
   ols_old_no_exe_2:
   IfErrors 0 ols_old_exe_gone
     IntOp $R1 $R1 + 1
-    ; still running after 15 s: leave everything as it is
-    IntCmp $R1 30 ols_old_copy_done 0 ols_old_copy_done
+    ; still running after 15 s: its files and uninstall entry stay, its shortcuts and start at login go
+    IntCmp $R1 30 ols_old_give_up 0 ols_old_give_up
     Sleep 500
     Goto ols_old_exe_retry
   ols_old_exe_gone:
@@ -86,5 +93,60 @@
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\OneLifeStack"
   DeleteRegKey HKCU "Software\OneLifeStack\OneLifeStack"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "OneLifeStack"
+  Goto ols_old_copy_done
+
+  ols_old_give_up:
+  Delete "$SMPROGRAMS\OneLifeStack.lnk"
+  Delete "$DESKTOP\OneLifeStack.lnk"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "OneLifeStack"
   ols_old_copy_done:
+!macroend
+
+!macro NSIS_HOOK_PREINSTALL
+  ; where the old copy lives, as after install (quotes and a trailing backslash trimmed)
+  ReadRegStr $R0 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\OneLifeStack" "InstallLocation"
+  StrCpy $R1 $R0 1
+  StrCmp $R1 '"' 0 +2
+    StrCpy $R0 $R0 "" 1
+  StrCpy $R1 $R0 1 -1
+  StrCmp $R1 '"' 0 +2
+    StrCpy $R0 $R0 -1
+  StrCpy $R1 $R0 1 -1
+  StrCmp $R1 "\" 0 +2
+    StrCpy $R0 $R0 -1
+  StrCpy $R3 $INSTDIR
+  StrCpy $R1 $R3 1 -1
+  StrCmp $R1 "\" 0 +2
+    StrCpy $R3 $R3 -1
+
+  ; no old copy, or in this very folder (Tauri's own check closes that one), or its program is gone already. The old
+  ; program is onelifestack-desktop.exe (0.1.2 set no mainBinaryName either; a test checks this build's)
+  StrCmp $R0 "" ols_pre_done
+  StrCmp $R0 $R3 ols_pre_done
+  IfFileExists "$R0\onelifestack-desktop.exe" 0 ols_pre_done
+
+  ; the in-app update: the old app quits on its own just after starting this. A running exe can't be opened for
+  ; writing; nothing is written to it. Tried every 0.5 s, 20 times.
+  StrCpy $R1 0
+  ols_pre_wait:
+  ClearErrors
+  FileOpen $R2 "$R0\onelifestack-desktop.exe" a
+  IfErrors ols_pre_running
+    FileClose $R2
+    Goto ols_pre_done
+  ols_pre_running:
+  IntOp $R1 $R1 + 1
+  IntCmp $R1 20 ols_pre_close 0 ols_pre_close
+  Sleep 500
+  Goto ols_pre_wait
+
+  ; still running after 10 s: closed through the Restart Manager (asked first in a setup run by hand)
+  ols_pre_close:
+  IfSilent ols_pre_shut 0
+  StrCmp $PassiveMode 1 ols_pre_shut 0
+  MessageBox MB_OKCANCEL|MB_ICONINFORMATION "OneLifeStack is still running. Choose OK to close it, so My Digital Well Being can take its place." IDOK ols_pre_shut
+    Abort "OneLifeStack is still running. Quit it from the tray, then run this setup again."
+  ols_pre_shut:
+  !insertmacro RestartManager_ShutdownFile "$R0\onelifestack-desktop.exe" $R2
+  ols_pre_done:
 !macroend

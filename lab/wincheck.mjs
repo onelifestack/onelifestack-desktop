@@ -5,26 +5,21 @@
 //   3. after a restart, Welcome again
 // and on each start: WebAssembly compiles under the CSP (sql.js), a non-UTF-8 body goes through the bridge, an absolute
 // server URL goes through the bridge, and any other origin is refused.
-// The account journey against a real server (sign up, vault set-up, recovery code) is lab/accountcheck.mjs.
-// --lab (phase 4 and 5) also: the recovery file saved by "Download recovery file" and read back through the file
-// picker; the toast in Action Center (generic words, gone once answered); Ruling 2026-12-01 (an ended session locks and
-// asks to sign in, nothing erased, the device re-binds; an unlink wipes only once confirmed after signing in); the
-// tray's Quit (a second launch with --lab-quit): the app ends within ~4 s, the page's last take first, no sync after.
 // Pictures are the page's own (Page.captureScreenshot): never the screen. They land in lab/shots/.
 //
-// --lab <exe>: also the token's restart check against a local fake server (this script starts it on 127.0.0.1). It
-// needs a build that reads OLS_API_BASE, which only debug builds do (a release build always talks to its own server):
-// `cargo build -p onelifestack-desktop --features custom-protocol` (debug, with the SPA embedded) gives target/debug/onelifestack-desktop.exe.
-// Signs in (POST /api/auth/token), checks the token is in Credential Manager (cmdkey) and an echo of it comes back
-// redacted, quits, starts again, and GET /api/auth/me with the page's stand-in answers 200 (the fake server only
-// accepts the real token). Then stop syncing deletes the credential, the page pulls the tracker's batch (tracker_take),
-// and the pinned SPA's QR-pairing calls are replayed (poll, trade, account calls, register) with a restart: the paired
-// desktop is still signed in, and the trade never reached the fake server (which spends tokens as API.md says). The
-// fake server's credential
-// (com.onelifestack.desktop.lab/http://127.0.0.1:<port>: every launch sets OLS_CRED_PREFIX, issue #19) and everything
-// else under the lab's prefix is deleted at the end whatever happens; the owner's own targets
-// (com.onelifestack.desktop/...) are never used by a debug build, and settings a release build creates in a run go.
-// Usage: node lab/wincheck.mjs [path\to\OneLifeStack.exe] [--lab path\to\debug.exe]
+// --lab <debug exe> (issue #28 M5): today's sign-in through accounts against local fakes on 127.0.0.1, the journey in
+// lab/signinlab.mjs (shared with installcheck and accountcheck): a planted made-up refresh token signs in and outlives a
+// restart, the page registers this computer, its Sign out erases nothing, and unlinked from another device the app asks
+// to sign in again, erases nothing and registers again (no wipe, no Welcome). It needs a build that reads
+// OLS_ACCOUNTS_BASE / OLS_API_BASE, which only debug builds do: `cargo build -p onelifestack-desktop --features
+// custom-protocol` gives target/debug/onelifestack-desktop.exe.
+// --lab <exe> --vault-era: the old phase 4/5 journey (password sign-up, recovery file, toasts, ended session, another
+// account, Quit's last take) and the old token check, kept for porting: today's bridge refuses a password sign-in, so
+// they fail at the first step (STATUS.md lists what is not ported).
+// Everything under the lab's prefix (com.onelifestack.desktop.lab/: every launch sets OLS_CRED_PREFIX, issue #19) is
+// deleted at the end whatever happens; the owner's own targets (com.onelifestack.desktop/...) are never used by a debug
+// build, and settings a release build creates in a run go.
+// Usage: node lab/wincheck.mjs [path\to\OneLifeStack.exe] [--lab path\to\debug.exe [--vault-era]]
 //        (default target/release/onelifestack-desktop.exe)
 import { spawn, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -32,6 +27,7 @@ import { createServer } from "node:http";
 import { mkdirSync, rmSync, writeFileSync, existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { LAB_ENV, LAB_PREFIX, cleanupResults, credentialThere, deleteCredential, deleteUnder, guardOwnSettings } from "./creds.mjs";
+import { signInJourney } from "./signinlab.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const args = process.argv.slice(2);
@@ -40,6 +36,9 @@ const labExe = labAt >= 0 ? resolve(args[labAt + 1] ?? "") : null;
 const positional = args.filter((a, i) => !a.startsWith("--") && (labAt < 0 || i !== labAt + 1));
 // --phase4: only the phase 4 lab part (needs --lab); for working on it, never for a result
 const only4 = args.includes("--phase4");
+// --vault-era (with --lab): the old phase 4/5 journey and token check, kept for porting; they sign in with a password,
+// which today's bridge refuses (404 sign_in_in_browser), so they fail at the first step. Never for a result.
+const vaultEra = args.includes("--vault-era");
 const portAt = args.indexOf("--port");
 // (the port's value is not the exe; without --port, nothing is dropped)
 const exe = resolve(positional.filter((a) => portAt < 0 || a !== args[portAt + 1])[0] ?? join(root, "target/release/onelifestack-desktop.exe"));
@@ -384,7 +383,7 @@ async function labPage() {
   return cdp;
 }
 
-if (labExe && !only4) {
+if (labExe && vaultEra && !only4) {
   if (!existsSync(labExe)) {
     record("lab build", false, `no app at ${labExe}: cargo build -p onelifestack-desktop --features custom-protocol`);
   } else {
@@ -718,7 +717,7 @@ async function signInAndUnlock(cdp, email, password, code, timeoutMs = 120000) {
 // the SPA's own router, without a reload (a reload locks the vault)
 const go = (cdp, path) => evaluate(cdp, `history.pushState({}, "", ${JSON.stringify(path)}); dispatchEvent(new PopStateEvent("popstate")); "ok"`);
 
-if (labExe && existsSync(labExe)) {
+if (labExe && vaultEra && existsSync(labExe)) {
   const sync = await syncServer();
   const target = `${LAB_PREFIX}${sync.origin}`;
   const lines = [];
@@ -1004,41 +1003,7 @@ if (labExe && existsSync(labExe)) {
     cdp = await connect((await pageTarget()).webSocketDebuggerUrl);
     const again1 = await signInAndUnlock(cdp, email, password, code);
     record("phase 5: after Quit and a start, signed in and unlocked again", again1.ok, again1.passed.join(" > "));
-
-    // ---- unlinked from another device: the 401 locks first; after signing in, the device list without this device
-    // confirms the unlink: wiped, back at Welcome (Ruling 2026-12-01) ----
-    const unlinkedAt = Date.now();
-    sync.unlink(dev.id);
-    // the first 401 may be sync's (the shell signs out and reloads) or the account query's (the SPA's own sign-in):
-    // either way the person is asked to sign in, and nothing is wiped before that
-    const askedAgain = await askedToSignIn(90000);
-    const out2 = after(unlinkedAt, /^signed out: /);
-    const early = after(unlinkedAt, /^revoked: /);
-    record(
-      "phase 5 (ruling): an unlink's 401 asks to sign in first (nothing wiped before the unlink is confirmed)",
-      askedAgain && !early,
-      `${out2 ? out2.line : "the SPA's own sign-in (its account query had the 401 first)"}; ${early ? "WIPED before sign-in" : "nothing wiped"}`,
-    );
-    const signed = await signInAndUnlock(cdp, email, password, code);
-    const wiped = await waitFor(cdp, (v) => v.text.includes(WELCOME), "Welcome after the unlink", 90000).catch((e) => ({ path: "", text: e.message }));
-    const revokedLine = after(unlinkedAt, /^revoked: /);
-    record("phase 4: an unlinked device is wiped and back at Welcome", wiped.text.includes(WELCOME) && !!revokedLine, `${signed.passed.join(" > ")}; ${wiped.path}; ${revokedLine?.line ?? "no revoke"} ${await shot(cdp, "lab-revoked.png")}`);
-    // what the page kept is gone; what is there now is only what a fresh start writes (desktop.js's lock default, the
-    // SPA's look defaults)
-    const left = await pageKeeps();
-    record("phase 4: the page's storage was cleared", left.ls.length === 0, `left: ${left.ls.join(",") || "only a fresh start's"}; indexedDB ${left.idb.join(",") || "none"}`);
-    record("phase 4: no Credential Manager entry for this server (token, device id, paired account)", !credentialThere(target) && !credentialThere(idTarget) && !credentialThere(accountTarget), target);
-    await sleep(35000);
-    const late = sync.log.filter((l) => l.at >= Date.now() - 30000 && l.path.startsWith("/api/relay/")).length;
-    record("phase 4: nothing syncs after the wipe", late === 0, `${late} relay call(s) in the last 30 s`);
-    // after a restart: Welcome again (no vault, no session came back)
-    cdp.close();
-    await stop(app);
-    await sleep(2000);
-    app = launch(labExe, env, lines);
-    cdp = await connect((await pageTarget()).webSocketDebuggerUrl);
-    const again = await waitFor(cdp, (v) => v.text.includes(WELCOME), "Welcome after a restart", 60000).catch((e) => ({ text: e.message }));
-    record("phase 4: after a restart, still Welcome (nothing came back)", again.text.includes(WELCOME));
+    // (the unlink is the shared journey's now, as today's app does it: lab/signinlab.mjs, run by --lab below)
   } catch (e) {
     record("phase 4 journey", false, e.message);
     if (cdp) await shot(cdp, "lab-phase4-fail.png").catch(() => {});
@@ -1053,6 +1018,21 @@ if (labExe && existsSync(labExe)) {
     sync.server.close();
     await sleep(2000);
     rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 1000 });
+  }
+}
+
+// ---- --lab: today's sign-in through accounts and the unlink, against local fakes (issue #28 M5, lab/signinlab.mjs) ----
+if (labExe && !vaultEra) {
+  if (!existsSync(labExe)) {
+    record("lab build", false, `no app at ${labExe}: cargo build -p onelifestack-desktop --features custom-protocol`);
+  } else {
+    // the debug build plays two apps in front (OLS_TRACKER_SCRIPT) with tracking allowed for this run, never stored
+    await signInJourney({ exe: labExe, record, port, scratch, extraEnv: { ...LAB_ENV, OLS_TRACKER_SCRIPT: "lab-one.exe,lab-two.exe", OLS_TRACKING_CONSENT: "allow" } });
+    record(
+      "lab build: the vault-era journey (recovery file, toasts in Action Center, ended session, another account, Quit's last take, relay)",
+      null,
+      "not ported to the sign-in through accounts yet (STATUS.md); --vault-era runs the old one, which needs the retired password sign-in",
+    );
   }
 }
 

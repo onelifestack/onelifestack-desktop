@@ -49,9 +49,9 @@ Classic (white, blue `#1a73e8`, dark follows Windows). `desktop-pipeline` skill,
 - `src-tauri/src/desktop.js` (after bridge.js, before the SPA): `Notification` becomes a Windows toast (`toast.rs`)
   with the page pop-up's buttons, and a press presses that button; Windows input reaches the SPA's activity as a
   window `mousemove` (`presence.rs`); `olsnetwork` from bridge.js shows the "Offline" note. Tested by `npm run test:js`.
-- `src-tauri/windows/hooks.nsh`: after install, removes the old "OneLifeStack" copy (exe, uninstaller file (never run),
+- `src-tauri/windows/hooks.nsh`: before install, waits for (then closes) a running old copy; after install, removes the old "OneLifeStack" copy (exe, uninstaller file (never run),
   shortcuts, uninstall entry, Run value; never app data) once the new shortcut exists. installcheck: not run yet (STATUS).
-- `src-tauri/src/revoke.rs`: a 401 on a sync call (`/api/relay/…`, `/api/devices…`) with this computer's token or cookie
+- `src-tauri/src/revoke.rs`: a 401 on a sync call (`/api/relay/…`, `/api/devices…`, `/api/everyday/…`) with this computer's token or cookie
   forgets the sign-in and reloads; nothing native erases anything (an unlinked device: the page registers again).
 - Capabilities (app manifest in `build.rs`): the window gets only `allow-` `api-fetch`, `open-file`, `tracker-take`,
   `tracker-settings`, `tracker-status`, `tracker-ask-consent`, `reminder-toast`, `account-sign-in`; no `core:default` or plugin permissions.
@@ -66,7 +66,8 @@ Classic (white, blue `#1a73e8`, dark follows Windows). `desktop-pipeline` skill,
   exe>` adds the token's restart check and the phase 4 journey against local fake servers
   (`cargo build -p onelifestack-desktop --features custom-protocol`); `npm run installcheck -- ... --signin-exe <debug
   exe>` checks the sign-in outlives a restart (lab prefix, fake accounts); `npm run test:js` tests `desktop.js`.
-  Stale (STATUS.md): `lab/accountcheck.mjs` and wincheck `--lab` (password sign-in, the retired unlink wipe).
+  `--lab`, accountcheck and installcheck `--signin-exe` share `lab/signinlab.mjs` (fake accounts, unlink); wincheck
+  `--vault-era` is the old, unported password journey (STATUS.md).
 - `desk gate --no-build` from desktop-pipeline: the kit, app.json/tokens, commit-email and typecheck/vitest checks don't
   apply (no kit, no own React code, OneLifeStack identity); the rest do (drag and drop, per-user NSIS, one copy, pinned
   actions, read-only token, STATUS/CLAUDE length, no tracked secrets). Its "unsafe-eval" and `core:default` rules do
@@ -76,5 +77,6 @@ Classic (white, blue `#1a73e8`, dark follows Windows). `desktop-pipeline` skill,
 ## Rules
 - PRs into `develop`; never `main`. Unsigned preview builds until the owner sets up signing; never sign or upload.
 - The tracker records exe and product names only: never window titles, screen contents or keystrokes (a test checks
-  the sources). Nothing about usage goes to a plain file: it waits in memory until the page takes it.
+  the sources). Nothing about usage goes to a plain file: it waits in memory until the page takes it, and its only copy
+  on disk is `screen-time.bin` in app local data, DPAPI-encrypted for the Windows user (issue #28; lab builds: own name).
 - Secrets (data key, app token) go to Windows Credential Manager, never plain files.

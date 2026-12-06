@@ -27,6 +27,9 @@ pub const REFUSAL_COOL_DOWN: i64 = 30;
 /// How many tokens of this run are kept for redaction (review M-6), besides the ones held now: an access token lives
 /// 900 s and a refusal may refresh every 30 s, so 30 refreshes (access and refresh token each) fit in one's life.
 pub const SEEN_MAX: usize = 64;
+/// A refresh with no answer is sent again after this, once: well inside the 30 s in which accounts answers the token
+/// rotated out last with the same successor (a lost reply, AppRefreshTokens.ReuseDetector).
+pub const LOST_REPLY_RETRY: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// What an account call may carry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,7 +103,7 @@ impl Account {
         let seen = refresh.get().into_iter().collect();
         Self {
             accounts,
-            client: crate::signin::accounts_client(),
+            client: crate::signin::refresh_client(),
             refresh,
             access: Arc::new(Mutex::new(None)),
             gate: Arc::new(tokio::sync::Mutex::new(())),
@@ -251,15 +254,21 @@ impl Account {
             return Refreshed::Access(t);
         }
         let Some(sent) = self.refresh.get() else { return Refreshed::Nothing };
+        // the cool-down before this refresh armed it, put back if the refresh brings no token (a lost reply must be
+        // retried within accounts' 30 s, not after a cool-down of the same length: issue #28)
+        let mut cooled_before = None;
         if stale.is_some() {
             // an API that refuses even a fresh token: one refresh per cool-down, so the token endpoint's limit holds
             let now = (self.now)();
-            if now < self.cooled_until.load(Ordering::SeqCst) {
+            let before = self.cooled_until.load(Ordering::SeqCst);
+            if now < before {
                 eprintln!("account: the API refused a fresh token again; no refresh for {REFUSAL_COOL_DOWN} s");
                 return Refreshed::Nothing;
             }
             self.cooled_until.store(now + REFUSAL_COOL_DOWN, Ordering::SeqCst);
+            cooled_before = Some(before);
         }
+        let cooled_until = self.cooled_until.clone();
         let orphaned = self.orphaned.clone();
         let (client, accounts, refresh, access, generation, writing, seen, changed, now) = (
             self.client.clone(),
@@ -276,7 +285,23 @@ impl Account {
             let _gate = guard;
             let started = generation.load(Ordering::SeqCst);
             let form = [("grant_type", "refresh_token"), ("refresh_token", sent.as_str()), ("client_id", CLIENT_ID)];
-            match token_request(&client, &accounts, &form, Some(&sent), now()).await {
+            let mut answer = token_request(&client, &accounts, &form, Some(&sent), now()).await;
+            if matches!(answer, Err(TokenError::NoAnswer | TokenError::Network)) {
+                // no answer, or a 5xx with no code (a proxy's 502/504): accounts may have rotated the token and the
+                // reply was lost. The same token again within 30 s gets the same successor
+                // (AppRefreshTokens.ReuseDetector), so it is sent again now, once, rather than later, when it would end
+                // the sign-in
+                tokio::time::sleep(LOST_REPLY_RETRY).await;
+                answer = token_request(&client, &accounts, &form, Some(&sent), now()).await;
+            }
+            // still no answer at all: this refresh reached nobody, so it doesn't count against the cool-down (a 5xx,
+            // a 429 or another refusal does: accounts answered)
+            if matches!(answer, Err(TokenError::NoAnswer)) {
+                if let Some(before) = cooled_before {
+                    cooled_until.store(before, Ordering::SeqCst);
+                }
+            }
+            match answer {
                 Ok(t) => {
                     Self::remember(&seen, &t.access);
                     Self::remember(&seen, &t.refresh);
@@ -435,6 +460,17 @@ mod tests {
     }
 
     #[test]
+    fn a_proxys_504_is_sent_again_at_once_and_keeps_the_sign_in() {
+        // review (issue #28): a gateway timeout after accounts rotated the token is a lost reply too
+        let acc = fake_accounts(vec![(504, String::new()), (200, token_json("access-new", "refresh-new"))], Duration::ZERO);
+        let v = FakeVault::default();
+        let a = signed_in(&acc.base, &v, 0);
+        assert_eq!(run(a.bearer()), Bearer::Token("access-new".into()));
+        assert_eq!(acc.forms.lock().unwrap().len(), 2);
+        assert_eq!(v.read(&refresh_target(&acc.base)).unwrap().as_deref(), Some("refresh-new"));
+    }
+
+    #[test]
     fn invalid_grant_signs_out_and_deletes() {
         let acc = fake_accounts(vec![(400, r#"{"error":"invalid_grant"}"#.into())], Duration::ZERO);
         let v = FakeVault::default();
@@ -518,7 +554,11 @@ mod tests {
         let a = Arc::new(signed_in(&acc.base, &v, 0));
         let a1 = a.clone();
         let h = std::thread::spawn(move || run(a1.bearer()));
-        std::thread::sleep(Duration::from_millis(100));
+        // the sign-out lands while the refresh is out (a fixed sleep lost that race under a loaded full run)
+        let by = std::time::Instant::now() + Duration::from_secs(10);
+        while acc.forms.lock().unwrap().is_empty() && std::time::Instant::now() < by {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         a.forget();
         assert_eq!(h.join().unwrap(), Bearer::Ended);
         assert!(!a.signed_in());
@@ -585,6 +625,155 @@ mod tests {
         assert_eq!(*told.lock().unwrap(), vec![false], "the page is told signed-in = false");
         assert!(v.0 .0.lock().unwrap().is_empty(), "the rotated-out refresh token stayed");
         assert!(a.secrets().contains(&"refresh-new".to_string()), "still redacted");
+    }
+
+    /// Accounts' refresh rule (onelifestack-app AppRefreshTokens.ReuseDetector): the current token rotates; the token
+    /// rotated out last, repeated within `leeway` while its successor is unused, gets the same successor (a new access
+    /// token); any other token ends the sign-in (`invalid_grant`, and nothing works after). `lose[i]`: the i-th
+    /// request's reply is lost (the connection closes) after the server did its part.
+    struct RotatingAccounts {
+        base: Url,
+        forms: Arc<Mutex<Vec<String>>>,
+        ended: Arc<Mutex<bool>>,
+    }
+
+    fn rotating_accounts(first: &str, leeway: Duration, lose: Vec<bool>) -> RotatingAccounts {
+        use std::io::{Read, Write};
+        struct State {
+            current: Option<String>,
+            previous: Option<(String, std::time::Instant)>,
+            n: u32,
+        }
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = crate::bridge::parse_base(&format!("http://127.0.0.1:{}", l.local_addr().unwrap().port())).unwrap();
+        let forms = Arc::new(Mutex::new(Vec::new()));
+        let ended = Arc::new(Mutex::new(false));
+        let state = Arc::new(Mutex::new(State { current: Some(first.into()), previous: None, n: 0 }));
+        let (log, end) = (forms.clone(), ended.clone());
+        std::thread::spawn(move || {
+            for conn in l.incoming() {
+                let Ok(mut s) = conn else { return };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = s.read(&mut chunk).unwrap_or(0);
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(e) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..e]).to_ascii_lowercase();
+                        let len = head.lines().find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
+                        if buf.len() >= e + 4 + len {
+                            break;
+                        }
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let at = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|e| e + 4).unwrap_or(buf.len());
+                let form = String::from_utf8_lossy(&buf[at..]).into_owned();
+                let i = {
+                    let mut f = log.lock().unwrap();
+                    f.push(form.clone());
+                    f.len() - 1
+                };
+                let sent = form.split('&').find_map(|p| p.strip_prefix("refresh_token=")).unwrap_or("").to_string();
+                let (status, body) = {
+                    let mut st = state.lock().unwrap();
+                    st.n += 1;
+                    let n = st.n;
+                    if st.current.as_deref() == Some(sent.as_str()) {
+                        let next = format!("refresh-{n}");
+                        st.previous = Some((sent, std::time::Instant::now()));
+                        st.current = Some(next.clone());
+                        (200, token_json(&format!("access-{n}"), &next))
+                    } else if st.previous.as_ref().is_some_and(|(p, t)| *p == sent && t.elapsed() < leeway) {
+                        // its successor is unused: a use of it would have rotated it, replacing `previous`
+                        let next = st.current.clone().unwrap();
+                        (200, token_json(&format!("access-{n}"), &next))
+                    } else {
+                        st.current = None;
+                        st.previous = None;
+                        *end.lock().unwrap() = true;
+                        (400, r#"{"error":"invalid_grant"}"#.to_string())
+                    }
+                };
+                if lose.get(i).copied().unwrap_or(false) {
+                    drop(s);
+                    continue;
+                }
+                let head = format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = s.write_all(head.as_bytes()).and_then(|_| s.write_all(body.as_bytes()));
+            }
+        });
+        RotatingAccounts { base, forms, ended }
+    }
+
+    #[test]
+    fn a_lost_refresh_reply_is_sent_again_in_time_and_keeps_the_sign_in() {
+        // issue #28: accounts rotated the token but the reply never came. The same token, sent again within 30 s, gets
+        // the same successor: the sign-in stays and the successor is what is kept
+        // a reply lost to the timeout is sent again inside accounts' 30 s too
+        assert!(crate::signin::REFRESH_TIMEOUT + LOST_REPLY_RETRY < Duration::from_secs(25));
+        let acc = rotating_accounts("refresh-old", Duration::from_secs(30), vec![true]);
+        let v = FakeVault::default();
+        let a = signed_in(&acc.base, &v, 0);
+        assert_eq!(run(a.bearer()), Bearer::Token("access-2".into()));
+        let forms = acc.forms.lock().unwrap().clone();
+        assert_eq!(forms.len(), 2);
+        assert!(forms.iter().all(|f| f.contains("refresh_token=refresh-old")), "{forms:?}");
+        assert!(a.signed_in() && !*acc.ended.lock().unwrap());
+        assert_eq!(v.read(&refresh_target(&acc.base)).unwrap().as_deref(), Some("refresh-1"), "the successor is kept");
+        // and it works: the next refresh rotates it normally
+        assert_eq!(run(a.after_refusal("access-2")), Bearer::Token("access-3".into()));
+        assert_eq!(v.read(&refresh_target(&acc.base)).unwrap().as_deref(), Some("refresh-3"));
+        assert!(!*acc.ended.lock().unwrap());
+    }
+
+    #[test]
+    fn a_refused_tokens_lost_refresh_is_not_held_back_by_the_cool_down() {
+        // issue #28: the API refused the access token; its refresh's reply is lost twice (accounts unreachable for a
+        // moment). The next refusal refreshes at once, inside accounts' 30 s, instead of after a 30 s cool-down (by then
+        // the token rotated out would end the sign-in)
+        let acc = rotating_accounts("refresh-old", Duration::from_secs(30), vec![true, true]);
+        let v = FakeVault::default();
+        let a = Account::with_clock(acc.base.clone(), Box::new(PersistentTokenStore::load(v.clone(), refresh_target(&acc.base))), crate::signin::now_secs);
+        assert!(a.signed_in_with(Tokens { access: "access-old".into(), refresh: "refresh-old".into(), expires_at: crate::signin::now_secs() + 900 }));
+        assert_eq!(run(a.after_refusal("access-old")), Bearer::Unavailable, "no answer: not signed out");
+        assert!(a.signed_in());
+        assert_eq!(run(a.after_refusal("access-old")), Bearer::Token("access-3".into()));
+        assert!(a.signed_in() && !*acc.ended.lock().unwrap());
+        assert_eq!(v.read(&refresh_target(&acc.base)).unwrap().as_deref(), Some("refresh-1"));
+        // a refresh that did give a token still cools down (review M-5)
+        assert_eq!(run(a.after_refusal("access-3")), Bearer::Unavailable);
+        assert_eq!(acc.forms.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn racing_refreshes_keep_the_sign_in() {
+        // issue #28: a plain call whose token is near its end and a refused call's refresh, at once: one refresh goes,
+        // both use its answer, nothing rotated out is ever sent, the sign-in stays
+        let acc = rotating_accounts("refresh-old", Duration::from_secs(30), vec![]);
+        let v = FakeVault::default();
+        let a = Arc::new(signed_in(&acc.base, &v, crate::signin::now_secs() + 10));
+        let (a1, a2) = (a.clone(), a.clone());
+        let h1 = std::thread::spawn(move || run(a1.bearer()));
+        let h2 = std::thread::spawn(move || run(a2.after_refusal("access-old")));
+        let (b1, b2) = (h1.join().unwrap(), h2.join().unwrap());
+        assert_eq!((b1.clone(), b2), (Bearer::Token("access-1".into()), Bearer::Token("access-1".into())), "{b1:?}");
+        assert_eq!(acc.forms.lock().unwrap().len(), 1);
+        assert!(a.signed_in() && !*acc.ended.lock().unwrap());
+        assert_eq!(v.read(&refresh_target(&acc.base)).unwrap().as_deref(), Some("refresh-1"));
+    }
+
+    #[test]
+    fn the_fake_accounts_ends_a_sign_in_whose_old_token_comes_back_late() {
+        // the rule the tests above lean on, checked on its own: past the leeway the old token ends the sign-in
+        let acc = rotating_accounts("refresh-old", Duration::from_millis(200), vec![true]);
+        let v = FakeVault::default();
+        let a = signed_in(&acc.base, &v, 0);
+        // the lost-reply retry comes after LOST_REPLY_RETRY (500 ms): past this fake's 200 ms
+        assert_eq!(run(a.bearer()), Bearer::Ended);
+        assert!(!a.signed_in() && *acc.ended.lock().unwrap());
     }
 
     static CLOCK: AtomicI64 = AtomicI64::new(1_000_000);
