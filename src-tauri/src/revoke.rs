@@ -286,17 +286,19 @@ fn finish(w: &tauri::WebviewWindow, home: Option<url::Url>) {
 }
 
 /// The erase is done: its pending mark goes. True when the app may open: the mark is gone, or, read back as stored
-/// (never what the erase believes it wrote: a late write may have put "all" back), says only the page's clear is left,
-/// or is switched to that now. "Page only" keeps the native sign-in (tokens) at the next start, but that start clears
+/// (never what the erase believes it wrote: a late write may have put "all" back; a read that fails counts as "all"),
+/// says only the page's clear is left, or is switched to that now (and reads back so). "Page only" keeps the native sign-in (tokens) at the next start, but that start clears
 /// the WebView profile again: page data of a sign-in made since that hasn't synced is lost. False: the mark still says
 /// the whole erase, and the next start would take a new sign-in with it.
 pub fn settle_mark(v: &dyn crate::tokens::Vault, sleep: impl FnMut(Duration)) -> bool {
     let Err(e) = v.delete(&pending_target()) else { return true };
     eprintln!("unlinked: the erase is done but its pending mark stayed: {e}");
-    match found_at_start(v) {
-        // nothing readable there: the next start finds nothing to erase either
-        Found::Nothing | Found::Page => true,
-        Found::All => keep_pending(v, PENDING_PAGE, sleep),
+    // what is stored, read directly: a read that fails tells nothing (the mark may really say "all"), so it is treated
+    // as "all" (re-review of PR #38)
+    match v.read(&pending_target()) {
+        Ok(None) => true,
+        Ok(Some(m)) if m == PENDING_PAGE => true,
+        Ok(Some(_)) | Err(_) => keep_pending(v, PENDING_PAGE, sleep),
     }
 }
 
@@ -1008,6 +1010,26 @@ mod tests {
         assert_eq!(found_at_start(&late), Found::Page);
         // a delete that fails with nothing stored: nothing to erase at the next start: open
         assert!(settle_mark(&Stuck::default(), |_| {}));
+        // re-review of PR #38: a read that fails tells nothing (the mark may really say "all"): not open, unless "page
+        // only" is written and reads back, which a store whose reads fail never does
+        struct Blind(FakeVault);
+        impl Vault for Blind {
+            fn read(&self, _: &str) -> Result<Option<String>, String> {
+                Err("Credential Manager is locked".into())
+            }
+            fn write(&self, t: &str, s: &str) -> Result<(), String> {
+                self.0.write(t, s)
+            }
+            fn delete(&self, _: &str) -> Result<(), String> {
+                Err("Credential Manager is locked".into())
+            }
+        }
+        let blind = Blind(FakeVault::default());
+        blind.0.write(&pending_target(), PENDING_ALL).unwrap();
+        let tries = Mutex::new(0);
+        assert!(!settle_mark(&blind, |_| *tries.lock().unwrap() += 1), "opened on a mark it couldn't read");
+        assert_eq!(*tries.lock().unwrap(), PENDING_TRIES - 1, "the switch to page only was tried");
+        assert_eq!(blind.0.read(&pending_target()).unwrap().as_deref(), Some(PENDING_PAGE));
         // the usual case: the mark goes
         let v = FakeVault::default();
         v.write(&pending_target(), PENDING_ALL).unwrap();
@@ -1023,7 +1045,7 @@ mod tests {
         assert!(!shut.contains("navigate(") && !shut.contains("WIPING.store(false"));
         assert!(after.contains("w.navigate(home)") && after.contains("WIPING.store(false"));
         let settle = src.split("pub fn settle_mark(").nth(1).unwrap().split("\n}\n").next().unwrap();
-        assert!(settle.contains("found_at_start(v)") && !settle.contains("switched"));
+        assert!(settle.contains("match v.read(&pending_target())") && !settle.contains("found_at_start") && !settle.contains("switched"));
     }
 
     #[test]
