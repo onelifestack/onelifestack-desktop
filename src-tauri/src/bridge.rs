@@ -1460,15 +1460,18 @@ impl Bridge {
                 (Some(s), Some(t)) => self.refused(s, t),
                 _ => false,
             };
-            // sync refused this computer's sign-in: unlinked, or signed out elsewhere (phase 4, review focus 5). Not when
+            // sync refused this computer's sign-in with a plain 401: signed out elsewhere, a password change, "sign out
+            // everywhere" (phase 4, review focus 5; an unlink from elsewhere says device_unlinked, above). Not when
             // the sign-in it carried was already gone or replaced (a refresh), or a sign-out started meanwhile (the
             // 401 is that sign-out's doing): its token was still the one held, or the very session cookie it carried still
             // the jar's (a sign-in meanwhile put a fresh one there: that session is not the refused one)
             let still_ours = if sent.is_some() { forgot } else { cookie_sent.is_some() && self.session_cookie(&self.base) == cookie_sent };
             let quiet = self.sign_outs.load(Ordering::SeqCst) == started && self.endings.load(Ordering::SeqCst) == endings_before;
-            // Ruling 2026-12-01 (the SPA's own rule): that is not yet an unlink. This computer's sign-in goes (token and
-            // cookies) and the app asks to sign in again; nothing is erased now, and the device id stays: the device
-            // list after the next sign-in tells an unlink from elsewhere (erase) from a password change (issue #29)
+            // Ruling 2026-12-01: a plain 401 is never an unlink. This computer's sign-in goes (token and cookies) and the
+            // app asks to sign in again; nothing is erased, and the device id stays. Only the server's 401
+            // device_unlinked erases (issue #29, #791); a device missing from a list never does. So a plain 401 now
+            // and an unlink of the device later erases nothing unless a call or refresh carrying this computer's
+            // sign-in gets device_unlinked then (by contract: nothing held here hears of it otherwise; issue #36 ruling 6)
             if ours && still_ours && quiet && is_sync_call(&path) {
                 self.forget_sign_in();
                 if let Some(f) = self.session_ended.get() {
