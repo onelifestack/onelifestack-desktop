@@ -3860,7 +3860,7 @@ mod tests {
             let (h, p, disk, r) = (held_then.clone(), pending.clone(), s.disk.clone(), refresh.clone());
             b.on_erase_pending(Box::new(move || {
                 h.lock().unwrap().push((disk.get().is_some(), r.get().is_some()));
-                assert!(crate::revoke::keep_pending(&p, "1"));
+                assert!(crate::revoke::keep_pending_now(&p, "1"));
             }));
             let erased = counting_unlinked(&b);
             let res = run(b.send(req("GET", "/api/everyday/changes?after=0", &[], None)));
