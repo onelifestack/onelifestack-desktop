@@ -259,7 +259,7 @@ fn erase(app: &AppHandle, native: bool) {
     });
 }
 
-/// The page's data is gone (or isn't this run's to clear): the pending mark goes, the start page loads, the bridge opens.
+/// The page's data is gone (or isn't this run's to clear): the pending mark goes, the bridge opens, the start page loads.
 /// A mark that can't go and still says the whole erase (its switch to the page's clear failed, or a late write put
 /// "all" back) would wipe a sign-in made from now on at the next start: the app stays locked, as for a clear not done,
 /// until the mark goes or reads back as page only (issue #37 item 3).
@@ -275,11 +275,13 @@ fn finish(w: &tauri::WebviewWindow, home: Option<url::Url>) {
             std::thread::sleep(LATER_ROUND);
         }
     }
+    // the bridge opens first: the window refuses the app's pages while it is shut (lib.rs, may_navigate), and the blank
+    // page the window is on makes no calls
     FINISHING.off(|| {
+        WIPING.store(false, Ordering::SeqCst);
         if let Some(home) = home {
             let _ = w.navigate(home);
         }
-        WIPING.store(false, Ordering::SeqCst);
     });
 }
 
@@ -388,11 +390,11 @@ impl Finishing {
         open();
     }
 
-    /// A page load at `url`: `show` writes the text again, `leave` goes to the blank page ([`after_load`]). Never turns
-    /// the screen on or off.
-    pub fn on_load(&self, url: &str, show: impl FnOnce(), leave: impl FnOnce()) {
+    /// A page load at `url` (`wiping`: the bridge is shut by an erase): `show` writes the text again, `leave` goes to
+    /// the blank page ([`after_load`]). Never turns the screen on or off.
+    pub fn on_load(&self, wiping: bool, url: &str, show: impl FnOnce(), leave: impl FnOnce()) {
         let g = self.lock();
-        match after_load(*g, url) {
+        match after_load(wiping, *g, url) {
             AfterLoad::Show => show(),
             AfterLoad::Leave => leave(),
             AfterLoad::Nothing => {}
@@ -412,29 +414,38 @@ impl Default for Finishing {
 
 static FINISHING: Finishing = Finishing::new();
 
-/// What a finished page load does while the erase is locked.
+/// What a finished page load does while an erase runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AfterLoad {
-    /// not locked: nothing
+    /// no erase, or the blank page with no "Finishing…" to show: nothing
     Nothing,
-    /// the blank page again (a reload): the "Finishing…" text goes back on it
+    /// the blank page again while "Finishing…" is shown (a reload): the text goes back on it
     Show,
-    /// any other page: off it, to the blank page (the old store must not open)
+    /// any other page while the bridge is shut: off it, to the blank page (the old store must not open)
     Leave,
 }
 
-/// What a page load at `url` does; `finishing`: the window shows "Finishing…".
-pub fn after_load(finishing: bool, url: &str) -> AfterLoad {
-    match (finishing, url) {
-        (false, _) => AfterLoad::Nothing,
-        (true, "about:blank") => AfterLoad::Show,
-        (true, _) => AfterLoad::Leave,
+/// What a page load at `url` does; `wiping`: the bridge is shut by an erase (the whole time, the first clear round and
+/// an erase resumed at start included: review of PR #38, 2); `finishing`: the window shows "Finishing…".
+pub fn after_load(wiping: bool, finishing: bool, url: &str) -> AfterLoad {
+    match (wiping, finishing, url) {
+        (false, _, _) => AfterLoad::Nothing,
+        (true, true, "about:blank") => AfterLoad::Show,
+        (true, false, "about:blank") => AfterLoad::Nothing,
+        (true, _, _) => AfterLoad::Leave,
     }
+}
+
+/// Whether the window may go to `url` (the app's own origin, nav.rs) now; `wiping`: the bridge is shut by an erase.
+/// Only the blank page then: a page of the app would open the old store, e.g. sign_in_again's start page landing
+/// after the erase's about:blank (review of PR #38, 2).
+pub fn may_navigate(wiping: bool, url: &str) -> bool {
+    !wiping || url == "about:blank"
 }
 
 /// The window finished loading `url` (lib.rs): while "Finishing…" is shown, it stays shown (issue #37 item 2).
 pub fn page_loaded(w: &tauri::WebviewWindow, url: &url::Url) {
-    FINISHING.on_load(url.as_str(), || write_finishing(w), || {
+    FINISHING.on_load(wiping(), url.as_str(), || write_finishing(w), || {
         let _ = w.navigate("about:blank".parse().expect("about:blank"));
     });
 }
@@ -876,11 +887,22 @@ mod tests {
     fn the_finishing_screen_comes_back_after_a_reload() {
         // issue #37 item 2: the "Finishing…" text was written once per LATER_ROUND; a reload of the window blanked it for
         // up to a minute. Every page load while it is shown puts it back; any other page while locked goes to about:blank
-        assert_eq!(after_load(false, "about:blank"), AfterLoad::Nothing);
-        assert_eq!(after_load(false, "http://tauri.localhost/"), AfterLoad::Nothing);
-        assert_eq!(after_load(true, "about:blank"), AfterLoad::Show);
-        assert_eq!(after_load(true, "http://tauri.localhost/"), AfterLoad::Leave);
-        assert_eq!(after_load(true, "http://tauri.localhost/screentime"), AfterLoad::Leave);
+        // after_load(bridge shut by an erase, "Finishing…" shown, url)
+        assert_eq!(after_load(false, false, "about:blank"), AfterLoad::Nothing);
+        assert_eq!(after_load(false, false, "http://tauri.localhost/"), AfterLoad::Nothing);
+        assert_eq!(after_load(true, true, "about:blank"), AfterLoad::Show);
+        assert_eq!(after_load(true, true, "http://tauri.localhost/"), AfterLoad::Leave);
+        assert_eq!(after_load(true, true, "http://tauri.localhost/screentime"), AfterLoad::Leave);
+        // review of PR #38 (2): the guard covers the whole time the bridge is shut, not only the "Finishing…" screen:
+        // the first clear round (30 s), an erase resumed at start, and sign_in_again's navigate(home) landing after the
+        // erase's about:blank. The text itself only while it is shown
+        assert_eq!(after_load(true, false, "http://tauri.localhost/"), AfterLoad::Leave);
+        assert_eq!(after_load(true, false, "about:blank"), AfterLoad::Nothing);
+        // the window refuses the app's pages while the bridge is shut (on_navigation), the blank page always
+        assert!(!may_navigate(true, "http://tauri.localhost/"));
+        assert!(!may_navigate(true, "tauri://localhost/screentime"));
+        assert!(may_navigate(true, "about:blank"));
+        assert!(may_navigate(false, "http://tauri.localhost/"));
         let src = include_str!("revoke.rs");
         // only the erase's thread turns the screen on (show_finishing) and finish() off, the start page opening under the
         // same lock; a page load only writes the text again (review of PR #38, 1:
@@ -896,6 +918,12 @@ mod tests {
         let lib = include_str!("lib.rs");
         assert!(lib.contains(".on_page_load(|w, p| {") && lib.contains("revoke::page_loaded(&w, p.url())"));
         assert!(lib.contains("p.event() == PageLoadEvent::Finished"));
+        assert!(lib.contains("nav::Nav::Allow => revoke::may_navigate(revoke::wiping(), url.as_str()),"));
+        let loaded = src.split("pub fn page_loaded(").nth(1).unwrap().split("\n}\n").next().unwrap();
+        assert!(loaded.contains("FINISHING.on_load(wiping(), url.as_str(),"));
+        // finish() opens the bridge before the start page loads, so on_navigation lets it through
+        let fin = src.split("\nfn finish(").nth(1).unwrap().split("\n}\n").next().unwrap();
+        assert!(fin.find("WIPING.store(false, Ordering::SeqCst);").unwrap() < fin.find("w.navigate(home)").unwrap());
     }
 
     #[test]
@@ -906,7 +934,7 @@ mod tests {
         let f = Arc::new(Finishing::new());
         let events = Arc::new(Mutex::new(Vec::new()));
         // a load while off writes nothing and turns nothing on
-        f.on_load("about:blank", || events.lock().unwrap().push("show-while-off"), || events.lock().unwrap().push("leave"));
+        f.on_load(true, "about:blank", || events.lock().unwrap().push("show-while-off"), || events.lock().unwrap().push("leave"));
         assert!(!f.is_on() && events.lock().unwrap().is_empty());
         f.on(|| events.lock().unwrap().push("on"));
         let (inside, wait) = std::sync::mpsc::channel();
@@ -914,6 +942,7 @@ mod tests {
             let (f, e) = (f.clone(), events.clone());
             std::thread::spawn(move || {
                 f.on_load(
+                    true,
                     "about:blank",
                     || {
                         inside.send(()).unwrap();
@@ -931,7 +960,7 @@ mod tests {
         assert_eq!(*events.lock().unwrap(), vec!["on", "show", "home"], "the start page before the load's text, or the text after it");
         assert!(!f.is_on(), "the screen is on again after finish(): stuck until restart");
         // a late load after finish(): nothing
-        f.on_load("about:blank", || events.lock().unwrap().push("late"), || {});
+        f.on_load(true, "about:blank", || events.lock().unwrap().push("late"), || {});
         assert_eq!(events.lock().unwrap().len(), 3);
         assert!(!f.is_on());
     }

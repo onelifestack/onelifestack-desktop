@@ -225,7 +225,8 @@ pub fn run() {
                 .visible(!starts_hidden(std::env::args()))
                 // the window shows the app and nothing else: web links open in the system browser
                 .on_navigation(move |url| match nav::decide(url) {
-                    nav::Nav::Allow => true,
+                    // the app's own pages only while no erase has the bridge shut (review of PR #38, 2)
+                    nav::Nav::Allow => revoke::may_navigate(revoke::wiping(), url.as_str()),
                     nav::Nav::External => {
                         open_outside(&nav_app, url);
                         false
