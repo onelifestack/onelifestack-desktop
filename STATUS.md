@@ -1,4 +1,5 @@
 # Status (2026-12-06)
+<<<<<<< HEAD
 ## Issue #29: unlink erase only when the unlink came from elsewhere (your decision, 2026-12-05)
 - **Sign out here keeps; unlink from elsewhere erases.** Before the page's own `DELETE /api/devices/{this computer's id}`
   or any sign-out call goes out, the bridge keeps that id as "signed out here" (Credential Manager
@@ -16,6 +17,13 @@
   WebView2's clear is done (cut short: what is left runs at the next start; after the native part, only the clear).
 - **Limits:** a Sign out here whose unlink never reached the server, then an unlink from elsewhere before the next
   list: not erased. The real erase (WebView2 clear, `erase-pending`, resume) has source checks only; lab step 6 not run.
+## Issue #30: the one-time import of the old screen time
+- SPA → onelifestack-app develop 28d130ad (import card #790, `device_unlinked` #791). The card reads the old vault
+  IndexedDB (same origin), unlocks it in the page, first pulls through `/api/devices` + `/api/everyday/` (bridged
+  already). Read, not run: the web diff between the pins adds no new API path, worker or native call.
+- **Not run, by hand on a clean Windows user** (installcheck has no vault journey): 0.1.2 with screen time → this
+  build → sign in → card → recovery code → history, no card after restart. WebAuthn PRF in WebView2: **not checked**.
+- `device_unlinked` (server only at this pin; the page doesn't act on it): native still signs out only on `invalid_grant`.
 ## Issue #28 (review fixes for PR #27; with it, closes #26)
 - **I1, signed-out usage kept:** the outbox waits in `screen-time.bin` (app local data, DPAPI for this Windows user),
   written each minute it changed, at a take, Quit and Windows shutdown; deleted when empty; read back at start (lab
@@ -40,14 +48,13 @@
   OneLifeStack_0.1.2_x64-setup.exe --new "My Digital Well Being_0.3.0_x64-setup.exe" --lab-exe <0.1.2 lab exe>
   --signin-exe <0.3.0 lab exe>`. This worker runs as ompra, whose install is yours, and may not create a user.
   **Give nobody a 0.3.0 installer, and don't update your own copy, until that run passes.**
-- SPA pinned at onelifestack-app 96ef6c23, wellbeing role (`VITE_OLS_WELLBEING_HOST=tauri.localhost`); plain everyday
+- SPA pinned at onelifestack-app 28d130ad (#30; was 96ef6c23), wellbeing role (`VITE_OLS_WELLBEING_HOST=tauri.localhost`); plain everyday
   store (`onelifestack-wellbeing-<userId>`), no vault, no recovery code, sync off until the page turns it on.
 - Name "My Digital Well Being", 0.3.0, Classic look. Identifier stays `com.onelifestack.desktop` (same WebView data,
   Credential Manager targets, tracking answer, toast id).
-- **Renamed install:** `src-tauri/windows/hooks.nsh` removes the old "OneLifeStack" copy after install (exe, the
-  uninstaller's file, never run; shortcuts, uninstall entry, autostart value), never a folder tree or app data. A
-  taskbar pin of the old app breaks.
-- **Your call: the old vault's screen time is kept, not moved** (invisible until an import ships in the app repo).
+- **Renamed install:** `hooks.nsh` removes the old copy after install (exe, uninstaller file never run, shortcuts,
+  uninstall entry, autostart value), never a folder tree or app data. A taskbar pin of the old app breaks.
+- The old vault's screen time is kept, never moved natively; the page's one-time import (#30) brings it over.
 - API base stays the homelab snapshot (`:8445`). Offline: `olsnetwork` → "Offline · showing what's on this computer".
 - **Known limits:** accounts down: not re-checked in a window. Toast press with the new name: not checked (Windows
   notifications are off for the app on this computer).
@@ -57,6 +64,7 @@
 - **Open:** a 401 retry resends a POST body; a 401 on a fresh token's retry still reaches the page; absolute-URL calls
   with no page bearer get no account token; the dead stand-in path is not checked against the SPA's real sync calls.
 - **Not checked:** real accounts' `/oauth2/authorize` for `ols-desktop`; a browser sign-in.
+<<<<<<< HEAD
 ## Earlier
 - #19: lab scripts use `com.onelifestack.desktop.lab/` and delete (and FAIL on) any `com.onelifestack.desktop/settings/*`
   a run created (**your call**). `wincheck/desk.ps1` (desktop-pipeline) still needs `OLS_CRED_PREFIX`. Notifications:
@@ -66,13 +74,15 @@
   `npm run test:js` 42/42; the independent review's findings are fixed (above). Not run: see below.
 - 2026-12-06, issue #28: tests 225 + 1, clippy clean, JS 41/41; `tauri build --bundles nsis` built the 0.3.0
   installer with the new hook (unsigned, kept here, handed to nobody); review: its points fixed above.
+- 2026-12-06, #30 (`fetch-spa:ps` built 28d130ad into `dist/`): tests 225 + 1, clippy clean, JS 41/41.
+- Last update proof that ran: 0.1.0 → 0.1.1 (2026-12-02), 7/10, 0 failed, 3 not checked (toasts).
 - Not run: update proof (above); `wincheck`, `--lab`, accountcheck, installcheck `--signin-exe` (each opens windows
   beside your live install); `desk gate` (needs approval in worker sessions); CI: not seen from here.
-- Last update proof that ran: 0.1.0 → 0.1.1 (2026-12-02), 7/10, 0 failed, 3 not checked (toasts).
 ## Known limits
+- Notifications: Windows' settings decide (Settings > System > Notifications > My Digital Well Being; PR #14).
 - A native toast answered in the window stays in Action Center. Two reminders due at once with the same words: a
   toast's press goes to the first pop-up.
 - Bridge: `fetch` only, 30 s timeout, abort doesn't cancel, no body cap; its fake-server tests run one at a time.
 ## Waiting on the owner
-- The update proof (a clean Windows user); code signing; Windows notifications on for the app (toast proof); an import
-  of the old vault's screen time (app repo); a snapshot account.
+- The update proof and #30's import journey (a clean Windows user); code signing; Windows notifications on for the app
+  (toast proof); a snapshot account.
