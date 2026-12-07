@@ -60,6 +60,7 @@
   assertion failed: bytes[len] == STR_SENTINEL`, query `optimized_mir` for `BufReader<R>::read_exact::{closure#0}`.
   The installed std is broken; reinstalling it, `rustup update` or a pinned `rust-toolchain.toml` all install under
   ompra (not allowed): yours to do. Rerun at d8a4476 (placeholder `dist/`): cargo test, same panic, same crate.
+  Rerun at fa4b697 (SPA 28d130ad fresh): clippy clean, test:js 43/43, contractcheck passed; cargo test, same panic.
 - 2026-12-06: #29 before #791 tests 241 + 1 (no cargo result since); #28 225 + 1, 0.3.0 installer (handed to nobody).
 - Last update proof that ran: 0.1.0 → 0.1.1 (2026-12-02), 7/10, 0 failed, 3 not checked (toasts).
 - Not run: update proof (above); installcheck `--signin-exe`; `desk gate` (needs approval); CI: not seen from here.
