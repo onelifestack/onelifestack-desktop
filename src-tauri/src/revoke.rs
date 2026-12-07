@@ -213,23 +213,18 @@ fn erase(app: &AppHandle, native: bool) {
     if let Some(w) = &w {
         let _ = w.navigate("about:blank".parse().expect("about:blank"));
     }
-    // whether the mark says only the page's clear is left (a resumed page clear's mark already does)
-    let switched = if native {
+    if native {
         let (now, _) = crate::tracking::now_and_offset();
         // (a lab build's open-file copies are in a folder of its own: lib.rs)
         let files = app.try_state::<crate::files::OpenFiles>().map(|f| f.root.clone());
         wipe_native(&app.state::<crate::bridge::Bridge>(), &app.state::<crate::tracking::Tracking>(), files.as_deref(), now, crate::bridge::base_override().is_some());
         // the native erase is done: only the page's clear is left (not kept: the mark still says all, and finish()
         // keeps sign-in shut until it doesn't, issue #37 item 3; logged by keep_pending)
-        let switched = match pending_vault() {
-            Some(v) => keep_pending(v.as_ref(), PENDING_PAGE, std::thread::sleep),
-            None => true,
-        };
+        if let Some(v) = pending_vault() {
+            keep_pending(v.as_ref(), PENDING_PAGE, std::thread::sleep);
+        }
         crate::tray::refresh(app);
-        switched
-    } else {
-        true
-    };
+    }
     std::thread::spawn(move || {
         // no window (never so in the app): nothing to clear the page's data with now; locked, pending, next start
         let Some(w) = w else {
@@ -241,7 +236,7 @@ fn erase(app: &AppHandle, native: bool) {
         let lab = crate::bridge::base_override().is_some() || crate::tokens::prefix() != crate::tokens::TARGET_PREFIX;
         if !may_clear_profile(lab, std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_some()) {
             eprintln!("unlinked: a lab build with the app's own profile: its data is not cleared");
-            return finish(&w, home, switched);
+            return finish(&w, home);
         }
         // the start page only once WebView2 says the clear is done (it runs on after the call returns): it must not
         // open the old store, and the clear must not take what the new page writes. A clear that can't start yet (at
@@ -249,7 +244,7 @@ fn erase(app: &AppHandle, native: bool) {
         let mut round = 0u32;
         loop {
             if clear_with_retries(|left| try_clear(&w, left), std::thread::sleep, CLEAR_TIMEOUT) {
-                return finish(&w, home, switched);
+                return finish(&w, home);
             }
             // not cleared in time (review #3, issue #36 ruling 4): the old store must not open again, so no start page
             // and no sign-in; the bridge stays shut (WIPING), the mark stays, a short screen says why, and the clear
@@ -265,13 +260,13 @@ fn erase(app: &AppHandle, native: bool) {
 }
 
 /// The page's data is gone (or isn't this run's to clear): the pending mark goes, the start page loads, the bridge opens.
-/// A mark that can't go and still says the whole erase (`switched` false: its switch to the page's clear failed too)
-/// would wipe a sign-in made from now on at the next start: the app stays locked, as for a clear not done, until the
-/// mark goes or says only the page is left (issue #37 item 3).
-fn finish(w: &tauri::WebviewWindow, home: Option<url::Url>, switched: bool) {
+/// A mark that can't go and still says the whole erase (its switch to the page's clear failed, or a late write put
+/// "all" back) would wipe a sign-in made from now on at the next start: the app stays locked, as for a clear not done,
+/// until the mark goes or reads back as page only (issue #37 item 3).
+fn finish(w: &tauri::WebviewWindow, home: Option<url::Url>) {
     if let Some(v) = pending_vault() {
         let mut round = 0u32;
-        while !settle_mark(v.as_ref(), switched, std::thread::sleep) {
+        while !settle_mark(v.as_ref(), std::thread::sleep) {
             if round == 0 {
                 eprintln!("unlinked: the erase is done but its mark still says all of it; locked until it goes (a sign-in now would be erased at the next start)");
             }
@@ -287,17 +282,18 @@ fn finish(w: &tauri::WebviewWindow, home: Option<url::Url>, switched: bool) {
     WIPING.store(false, Ordering::SeqCst);
 }
 
-/// The erase is done: its pending mark goes. True when the app may open: the mark is gone, or it says only the page's
-/// clear is left (`switched`, or switched now: a start then clears the page again and keeps a sign-in made since; the
-/// page's store is empty, so nothing of this run's is lost). False: the mark still says the whole erase, and the next
-/// start would take a new sign-in with it.
-pub fn settle_mark(v: &dyn crate::tokens::Vault, switched: bool, sleep: impl FnMut(Duration)) -> bool {
-    match v.delete(&pending_target()) {
-        Ok(()) => true,
-        Err(e) => {
-            eprintln!("unlinked: the erase is done but its pending mark stayed: {e}");
-            switched || keep_pending(v, PENDING_PAGE, sleep)
-        }
+/// The erase is done: its pending mark goes. True when the app may open: the mark is gone, or, read back as stored
+/// (never what the erase believes it wrote: a late write may have put "all" back), says only the page's clear is left,
+/// or is switched to that now. "Page only" keeps the native sign-in (tokens) at the next start, but that start clears
+/// the WebView profile again: page data of a sign-in made since that hasn't synced is lost. False: the mark still says
+/// the whole erase, and the next start would take a new sign-in with it.
+pub fn settle_mark(v: &dyn crate::tokens::Vault, sleep: impl FnMut(Duration)) -> bool {
+    let Err(e) = v.delete(&pending_target()) else { return true };
+    eprintln!("unlinked: the erase is done but its pending mark stayed: {e}");
+    match found_at_start(v) {
+        // nothing readable there: the next start finds nothing to erase either
+        Found::Nothing | Found::Page => true,
+        Found::All => keep_pending(v, PENDING_PAGE, sleep),
     }
 }
 
@@ -683,7 +679,7 @@ mod tests {
         let src = include_str!("revoke.rs");
         let erase = src.split("\nfn erase(app: &AppHandle, native: bool) {").nth(1).unwrap().split("\n}\n").next().unwrap();
         let lock = erase.split("if clear_with_retries(").nth(1).unwrap();
-        let (cleared, not) = lock.split_once("return finish(&w, home, switched);").unwrap();
+        let (cleared, not) = lock.split_once("return finish(&w, home);").unwrap();
         assert!(cleared.starts_with("|left| try_clear(&w, left), std::thread::sleep, CLEAR_TIMEOUT) {"));
         // the not-cleared path: the screen, then the next round; never the start page or an open bridge
         assert!(not.contains("show_finishing(&w);") && not.contains("std::thread::sleep(LATER_ROUND);"));
@@ -696,7 +692,7 @@ mod tests {
         let code = src.split("#[cfg(test)]\nmod tests").next().unwrap();
         assert_eq!(code.matches("WIPING.store(false").count(), 1);
         let fin = src.split("\nfn finish(").nth(1).unwrap().split("\n}\n").next().unwrap();
-        assert!(fin.contains("settle_mark(v.as_ref(), switched, std::thread::sleep)") && fin.contains("w.navigate(home)") && fin.contains("WIPING.store(false"));
+        assert!(fin.contains("settle_mark(v.as_ref(), std::thread::sleep)") && fin.contains("w.navigate(home)") && fin.contains("WIPING.store(false"));
         assert!(src.split("pub fn settle_mark(").nth(1).unwrap().split("\n}\n").next().unwrap().contains("v.delete(&pending_target())"));
         assert_eq!(FINISHING_TEXT, "Finishing removing this computer's data, try again shortly");
         let screen = src.split("fn show_finishing(").nth(1).unwrap().split("\n}\n").next().unwrap();
@@ -870,34 +866,42 @@ mod tests {
         // issue #37 item 3: the switch to "only the page's clear is left" failed, then the mark's delete failed too. Opened
         // now, a sign-in made next would be wiped by the next start's full erase. So the erase isn't done: the app stays
         // locked (as for a pending erase) until the mark goes or says only the page is left
+        // Review of PR #38 (3): what decides is the mark as stored, read back, never what the erase believes it wrote (a
+        // late "all" from the bridge may have replaced its "page only")
         let stuck = Stuck::default();
         stuck.0.write(&pending_target(), PENDING_ALL).unwrap();
-        assert!(!settle_mark(&stuck, false, |_| {}), "opened with a mark that will erase the next sign-in");
+        assert!(!settle_mark(&stuck, |_| {}), "opened with a mark that will erase the next sign-in");
         assert_eq!(found_at_start(&stuck), Found::All);
-        // switched before: the next start only clears the page again, the sign-in is kept: open
-        assert!(settle_mark(&stuck, true, |_| {}));
-        // the delete fails but the switch goes through now: open, and the next start only clears the page
+        // stored as "page only" (the switch went through): the next start only clears the page again: open
+        stuck.0.write(&pending_target(), PENDING_PAGE).unwrap();
+        assert!(settle_mark(&stuck, |_| {}));
+        // the switch went through, then a late bridge write put "all" back: not open
+        stuck.0.write(&pending_target(), PENDING_ALL).unwrap();
+        assert!(!settle_mark(&stuck, |_| {}), "trusted a switch a late write undid");
+        // the delete fails but the switch goes through now (read back): open, and the next start only clears the page
         let late = Stuck(FakeVault::default(), true);
+        late.0.write(&pending_target(), PENDING_PAGE).unwrap();
         late.0.write(&pending_target(), PENDING_ALL).unwrap();
-        assert!(settle_mark(&late, false, |_| {}));
+        assert!(settle_mark(&late, |_| {}));
         assert_eq!(found_at_start(&late), Found::Page);
+        // a delete that fails with nothing stored: nothing to erase at the next start: open
+        assert!(settle_mark(&Stuck::default(), |_| {}));
         // the usual case: the mark goes
         let v = FakeVault::default();
         v.write(&pending_target(), PENDING_ALL).unwrap();
-        assert!(settle_mark(&v, false, |_| {}));
+        assert!(settle_mark(&v, |_| {}));
         assert_eq!(found_at_start(&v), Found::Nothing);
         // finish() opens only once settled; meanwhile "Finishing…", retried every LATER_ROUND
         let src = include_str!("revoke.rs");
         let fin = src.split("\nfn finish(").nth(1).unwrap().split("\n}\n").next().unwrap();
-        let (wait, open) = fin.split_once("while !settle_mark(v.as_ref(), switched, std::thread::sleep) {").expect("finish waits for the mark");
+        let (wait, open) = fin.split_once("while !settle_mark(v.as_ref(), std::thread::sleep) {").expect("finish waits for the mark");
         assert!(!wait.contains("navigate(") && !wait.contains("WIPING.store(false"));
         let (shut, after) = open.split_once("\n        }\n").unwrap();
         assert!(shut.contains("show_finishing(w);") && shut.contains("std::thread::sleep(LATER_ROUND);"));
         assert!(!shut.contains("navigate(") && !shut.contains("WIPING.store(false"));
         assert!(after.contains("w.navigate(home)") && after.contains("WIPING.store(false"));
-        // what the erase passes on: the switch's own answer; a resumed page clear's mark already says only the page
-        let erase = src.split("\nfn erase(app: &AppHandle, native: bool) {").nth(1).unwrap().split("\n}\n").next().unwrap();
-        assert!(erase.contains("let switched = if native {") && erase.contains("return finish(&w, home, switched);"));
+        let settle = src.split("pub fn settle_mark(").nth(1).unwrap().split("\n}\n").next().unwrap();
+        assert!(settle.contains("found_at_start(v)") && !settle.contains("switched"));
     }
 
     #[test]
@@ -927,7 +931,7 @@ mod tests {
         assert!(resume.contains("found_at_start(v.as_ref())") && resume.contains("Found::Page if begin() =>"));
         assert!(resume.find("erase(app, false)") < resume.find("erase(app, true)"));
         // the start page (and the pending mark's delete) only from a clear WebView2 said is done: finish()
-        assert!(body[clearing..].contains(") {\n                return finish(&w, home, switched);\n            }"));
+        assert!(body[clearing..].contains(") {\n                return finish(&w, home);\n            }"));
         assert!(!body.contains("clear_all_browsing_data"), "wry's clear doesn't wait");
         let clear = src.split("#[cfg(windows)]\nfn clear_page_data").nth(1).unwrap();
         assert!(clear.contains("ClearBrowsingDataCompletedHandler::create"));
