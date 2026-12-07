@@ -534,6 +534,9 @@ pub struct Bridge {
     /// called once that unlink is judged an erase, before any token goes: keeps the erase as pending (revoke.rs,
     /// issue #36 ruling 1), so a crash before the erase still erases at the next start
     erase_pending: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// tests only: this bridge reads as shut by an erase, without the process-wide flag every other test shares
+    #[cfg(test)]
+    shut_here: std::sync::atomic::AtomicBool,
     /// bumped by every sign-out of this computer that sets the mark (issue #29)
     marks: AtomicU64,
     /// how many of those are on their way now: a list answered meanwhile may predate the unlink
@@ -612,6 +615,8 @@ impl Bridge {
             signed_out_here,
             unlinked: std::sync::OnceLock::new(),
             erase_pending: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            shut_here: std::sync::atomic::AtomicBool::new(false),
             marks: AtomicU64::new(0),
             marking: AtomicU64::new(0),
             account: Mutex::new(None),
@@ -775,7 +780,20 @@ impl Bridge {
         self.device_id.get()
     }
 
+    /// An erase runs (revoke.rs): the bridge sends nothing, and an answer to a call already on its way when it started
+    /// stores nothing, since forget_all may have run already (review of PR #38, 4).
+    fn wiping(&self) -> bool {
+        #[cfg(test)]
+        if self.shut_here.load(Ordering::SeqCst) {
+            return true;
+        }
+        crate::revoke::wiping()
+    }
+
     fn learn_device_id(&self, id: &str) {
+        if self.wiping() {
+            return;
+        }
         if !id.is_empty() && self.device_id.get().as_deref() != Some(id) {
             self.device_id.set(Some(id.to_string()));
         }
@@ -788,6 +806,9 @@ impl Bridge {
     /// Registered (or re-bound): the device, and the account it now belongs to (a different account registering this
     /// computer, after the page's own sign-out and sign-in, replaces both). Nothing is erased.
     fn learn_registration(&self, id: &str) {
+        if self.wiping() {
+            return;
+        }
         self.learn_device_id(id);
         if let Some(a) = self.signed_in_account() {
             if self.paired_account.get().as_deref() != Some(a.as_str()) {
@@ -1017,6 +1038,9 @@ impl Bridge {
     /// refresh ended the session of the token it sent, so the device slot would otherwise hold an ended session.
     fn keep_pairing_token(&self, token: String, started: Option<u64>, sent: Option<&str>, sign_outs: u64) -> bool {
         let _g = self.signed_out.lock().unwrap_or_else(|p| p.into_inner());
+        if self.wiping() {
+            return false;
+        }
         if started.is_some_and(|s| self.pairing_ends.load(Ordering::SeqCst) != s) {
             let promoted = sent.is_some_and(|s| self.device.get().as_deref() == Some(s));
             if promoted && self.sign_outs.load(Ordering::SeqCst) == sign_outs {
@@ -1034,6 +1058,9 @@ impl Bridge {
     /// pairing slot no longer holds it). Counts as an end of the pairing slot, so a refresh of it on its way follows it.
     fn promote_pairing(&self, token: &str, started: u64) -> bool {
         let _g = self.signed_out.lock().unwrap_or_else(|p| p.into_inner());
+        if self.wiping() {
+            return false;
+        }
         if self.pairing.get().as_deref() != Some(token) || self.device.get().is_some() {
             return false;
         }
@@ -1050,6 +1077,9 @@ impl Bridge {
     /// Stores a device token unless a sign-out started after `started`; false when it did.
     fn keep_device_token(&self, token: String, started: u64) -> bool {
         let _g = self.signed_out.lock().unwrap_or_else(|p| p.into_inner());
+        if self.wiping() {
+            return false;
+        }
         if self.sign_outs.load(Ordering::SeqCst) != started {
             return false;
         }
@@ -3055,6 +3085,36 @@ mod tests {
         let tail = code.split("pub async fn send(&self").nth(1).unwrap();
         let swap = tail.find("crate::signin::is_device_unlinked(401, &bytes) {\n            plain_401(headers)").expect("the plain 401 swap");
         assert!(swap < tail.find("redact_values(&bytes, headers, &self.secrets())").unwrap());
+    }
+
+    #[test]
+    fn a_call_answered_while_an_erase_runs_stores_nothing() {
+        // review of PR #38 (4): a call already past send()'s wiping check when the erase starts can be answered after
+        // forget_all; its token, its pairing's promotion, a refreshed pairing token and a device id it names are dropped
+        let b = Bridge::new(parse_base("http://127.0.0.1:9").unwrap());
+        b.pairing.set(Some("pairing-P".into()));
+        let sign_outs = b.sign_outs.load(Ordering::SeqCst);
+        let ends = b.pairing_ends.load(Ordering::SeqCst);
+        b.shut_here.store(true, Ordering::SeqCst);
+        assert!(!b.keep_device_token("device-late".into(), sign_outs), "a token stored after the erase");
+        assert!(!b.keep_pairing_token("pairing-late".into(), Some(ends), Some("pairing-P"), sign_outs));
+        assert!(!b.promote_pairing("pairing-P", sign_outs), "a pairing promoted after the erase");
+        b.learn_device_id("dev-late");
+        b.learn_registration("dev-late");
+        assert_eq!((b.device.get(), b.pairing.get().as_deref(), b.device_id.get(), b.paired_account.get()), (None, Some("pairing-P"), None, None));
+        // the bridge open again: stored as before
+        b.shut_here.store(false, Ordering::SeqCst);
+        b.learn_device_id("dev-new");
+        assert_eq!(b.device_id.get().as_deref(), Some("dev-new"));
+        assert!(b.keep_device_token("device-new".into(), sign_outs));
+        // the app's own check is revoke::wiping() (the process-wide flag), read in each of them
+        let code = include_str!("bridge.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
+        for f in ["fn keep_device_token(", "fn keep_pairing_token(", "fn promote_pairing(", "fn learn_device_id(", "fn learn_registration("] {
+            let body = code.split(f).nth(1).unwrap().split("\n    }\n").next().unwrap();
+            assert!(body.contains("if self.wiping() {"), "{f} stores while an erase runs");
+        }
+        let w = code.split("fn wiping(&self) -> bool {").nth(1).unwrap().split("\n    }\n").next().unwrap();
+        assert!(w.contains("crate::revoke::wiping()"));
     }
 
     #[test]
