@@ -493,6 +493,10 @@ pub struct AccountStatus {
 #[tauri::command]
 pub async fn account_sign_in(app: tauri::AppHandle, bridge: tauri::State<'_, crate::bridge::Bridge>) -> Result<AccountStatus, String> {
     use tauri_plugin_opener::OpenerExt;
+    // no new sign-in until an erase is done (issue #36 ruling 4): its clear would take it, or the old store open again
+    if crate::revoke::wiping() {
+        return Err("refused".into());
+    }
     let account = bridge.signin().cloned().ok_or_else(|| "refused".to_string())?;
     let opener = app.clone();
     let tokens = sign_in(account.accounts(), move |u| opener.opener().open_url(u.as_str(), None::<&str>).map_err(|e| e.to_string()))
@@ -501,6 +505,11 @@ pub async fn account_sign_in(app: tauri::AppHandle, bridge: tauri::State<'_, cra
         eprintln!("sign-in: didn't finish ({e:?})");
         e.code().to_string()
     })?;
+    // an erase started while the browser was open: these tokens aren't kept (nobody holds them, so the session ends)
+    if crate::revoke::wiping() {
+        bridge.end_session_soon(tokens.access);
+        return Err("refused".into());
+    }
     // signed in before (a sign-in that still held a token): that session ends now, so it doesn't stay listed
     let before = account.held_access();
     if !account.signed_in_with(tokens) {

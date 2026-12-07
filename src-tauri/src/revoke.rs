@@ -19,8 +19,10 @@
 //!
 //! The lab's fake server (debug builds, `OLS_API_BASE`) erases only what is its own: its tokens, its outbox file and the
 //! page's data in its own scratch profile and its own open-file copies (`lab/open-files`), never the settings, which
-//! this Windows user shares with the real app. An erase whose WebView2 clear never reports back ends after
-//! [`CLEAR_TIMEOUT`], kept as pending.
+//! this Windows user shares with the real app. The page's clear is asked for once WebView2's controller is there and
+//! tried again with a growing wait (issue #36 ruling 3); not done within [`CLEAR_TIMEOUT`], the app stays locked (no
+//! start page, no calls, no sign-in, "Finishing…" in the window), tries again every [`LATER_ROUND`], and the erase
+//! stays pending for the next start (ruling 4).
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -210,72 +212,125 @@ fn erase(app: &AppHandle, native: bool) {
         crate::tray::refresh(app);
     }
     std::thread::spawn(move || {
-        // `cleared`: the page's data is gone (or isn't this run's to clear): the pending mark goes
-        let finish = move |w: Option<&tauri::WebviewWindow>, home: Option<url::Url>, cleared: bool| {
-            if cleared {
-                if let Some(v) = pending_vault() {
-                    let _ = v.delete(&pending_target());
-                }
-            }
-            if let (Some(w), Some(home)) = (w, home) {
-                let _ = w.navigate(home);
-            }
-            WIPING.store(false, Ordering::SeqCst);
+        // no window (never so in the app): nothing to clear the page's data with now; locked, pending, next start
+        let Some(w) = w else {
+            eprintln!("unlinked: no window to clear the page's data in; kept as pending for the next start");
+            return;
         };
-        let Some(w) = w else { return finish(None, None, false) };
         std::thread::sleep(Duration::from_millis(800));
-        // the start page only once WebView2 says the clear is done (it runs on after the call returns): it must not
-        // open the old store, and the clear must not take what the new page writes
-        let back = w.clone();
-        let then = move |cleared: bool| finish(Some(&back), home, cleared);
         // a lab build: another server, or its Credential Manager targets under another prefix (review of #33)
         let lab = crate::bridge::base_override().is_some() || crate::tokens::prefix() != crate::tokens::TARGET_PREFIX;
         if !may_clear_profile(lab, std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_some()) {
             eprintln!("unlinked: a lab build with the app's own profile: its data is not cleared");
-            return then(true);
+            return finish(&w, home);
         }
-        // run once: from the clear's completion, or as not cleared when it can't start or WebView2 never calls back
-        // (review of #32: the erase would hold the bridge shut until Quit); the pending mark stays for the next start
-        let done = Once::new(Box::new(then));
-        let timer = done.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(CLEAR_TIMEOUT);
-            if timer.run(false) {
-                eprintln!("unlinked: WebView2 never said the clear was done; back to the start page, tried again at the next start");
+        // the start page only once WebView2 says the clear is done (it runs on after the call returns): it must not
+        // open the old store, and the clear must not take what the new page writes. A clear that can't start yet (at
+        // start WebView2's controller may not be there) is tried again with a growing wait (issue #36 ruling 3)
+        let mut round = 0u32;
+        loop {
+            if clear_with_retries(|left| try_clear(&w, left), std::thread::sleep, CLEAR_TIMEOUT) {
+                return finish(&w, home);
             }
-        });
-        let on_done = done.clone();
-        if let Err(e) = clear_page_data(&w, Box::new(move |cleared| {
-            on_done.run(cleared);
-        })) {
-            // the window is back on the start page all the same; the next start tries the clear again
-            eprintln!("unlinked: clearing the page's data failed: {e}");
-            done.run(false);
+            // not cleared in time (review #3, issue #36 ruling 4): the old store must not open again, so no start page
+            // and no sign-in; the bridge stays shut (WIPING), the mark stays, a short screen says why, and the clear
+            // is tried again now and then (and at the next start)
+            if round == 0 {
+                eprintln!("unlinked: WebView2 didn't clear the page's data in time; locked until it does (tried again, and at the next start)");
+            }
+            show_finishing(&w);
+            round += 1;
+            std::thread::sleep(LATER_ROUND);
         }
     });
 }
 
-/// How long the erase waits for WebView2's clear to say it is done before it gives up on it for this run.
-pub const CLEAR_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// A [`Then`] that runs at most once, whoever calls first.
-#[derive(Clone)]
-struct Once(std::sync::Arc<std::sync::Mutex<Option<Then>>>);
-impl Once {
-    fn new(f: Then) -> Self {
-        Once(std::sync::Arc::new(std::sync::Mutex::new(Some(f))))
-    }
-    /// Runs it, unless it already ran: true when this call ran it.
-    fn run(&self, cleared: bool) -> bool {
-        let f = self.0.lock().unwrap_or_else(|p| p.into_inner()).take();
-        match f {
-            Some(f) => {
-                f(cleared);
-                true
-            }
-            None => false,
+/// The page's data is gone (or isn't this run's to clear): the pending mark goes, the start page loads, the bridge opens.
+fn finish(w: &tauri::WebviewWindow, home: Option<url::Url>) {
+    if let Some(v) = pending_vault() {
+        if let Err(e) = v.delete(&pending_target()) {
+            // the next start clears again (nothing of this run's is lost: the page's store is empty)
+            eprintln!("unlinked: the erase is done but its pending mark stayed: {e}");
         }
     }
+    if let Some(home) = home {
+        let _ = w.navigate(home);
+    }
+    WIPING.store(false, Ordering::SeqCst);
+}
+
+/// How long the erase waits, in all, for WebView2's clear to say it is done before the window shows "Finishing…"
+/// (issue #36 ruling 4: the bridge stays shut and the start page stays away until the clear is done).
+pub const CLEAR_TIMEOUT: Duration = Duration::from_secs(30);
+/// The first wait before a clear that couldn't start (or that WebView2 answered as failed) is tried again; it doubles,
+/// up to [`RETRY_WAIT_MAX`], within [`CLEAR_TIMEOUT`] (issue #36 ruling 3).
+pub const FIRST_RETRY_WAIT: Duration = Duration::from_millis(500);
+pub const RETRY_WAIT_MAX: Duration = Duration::from_secs(8);
+/// After a round that didn't clear, the next one starts after this (the window says "Finishing…" meanwhile).
+pub const LATER_ROUND: Duration = Duration::from_secs(60);
+
+/// How one try at the clear ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Try {
+    /// WebView2 said the clear is done
+    Cleared,
+    /// WebView2 answered, but not cleared
+    Failed,
+    /// it couldn't start: no WebView2 controller yet, or the call couldn't reach the webview
+    NotStarted,
+    /// started, and WebView2 never answered in the time left
+    TimedOut,
+}
+
+/// One round of the clear: `attempt(time left)` tries it once and waits at most the time left for WebView2's answer.
+/// A try that couldn't start or failed is tried again after a wait that doubles from [`FIRST_RETRY_WAIT`] (up to
+/// [`RETRY_WAIT_MAX`]), while the round's `budget` lasts; a try WebView2 never answers ends the round. True when cleared.
+pub fn clear_with_retries(mut attempt: impl FnMut(Duration) -> Try, mut sleep: impl FnMut(Duration), budget: Duration) -> bool {
+    let mut left = budget;
+    let mut wait = FIRST_RETRY_WAIT;
+    loop {
+        match attempt(left) {
+            Try::Cleared => return true,
+            Try::TimedOut => return false,
+            Try::Failed | Try::NotStarted => {}
+        }
+        if wait >= left {
+            return false;
+        }
+        sleep(wait);
+        left -= wait;
+        wait = (wait * 2).min(RETRY_WAIT_MAX);
+    }
+}
+
+/// One try at clearing the page's data, waiting at most `left` for WebView2's answer.
+fn try_clear(w: &tauri::WebviewWindow, left: Duration) -> Try {
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Err(e) = clear_page_data(w, Box::new(move |t| {
+        let _ = tx.send(t);
+    })) {
+        eprintln!("unlinked: clearing the page's data could not reach the webview: {e}");
+        return Try::NotStarted;
+    }
+    match rx.recv_timeout(left) {
+        Ok(t) => t,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Try::TimedOut,
+        // the webview dropped the call without running it
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Try::NotStarted,
+    }
+}
+
+/// What the window says while the clear isn't done (issue #36 ruling 4).
+pub const FINISHING_TEXT: &str = "Finishing removing this computer's data, try again shortly";
+
+/// The "Finishing…" screen on the blank page the window is on (fixed text, the app's own look; no page of the app is
+/// loaded, so nothing of the old store opens).
+fn show_finishing(w: &tauri::WebviewWindow) {
+    let js = format!(
+        "document.title='My Digital Well Being';document.documentElement.innerHTML='<body style=\"margin:0;height:100vh;display:flex;align-items:center;justify-content:center;font:15px Segoe UI,system-ui,sans-serif;background:Canvas;color:CanvasText;color-scheme:light dark\"><p>{}</p></body>'",
+        FINISHING_TEXT.replace('\'', "\\'")
+    );
+    let _ = w.eval(js);
 }
 
 /// Whether the erase may clear the WebView's data: always for the real app; for a lab build (a debug build pointed at
@@ -285,11 +340,12 @@ pub fn may_clear_profile(lab: bool, own_profile: bool) -> bool {
     !lab || own_profile
 }
 
-/// What runs after the clear, told whether the page's data is gone.
-type Then = Box<dyn FnOnce(bool) + Send>;
+/// What runs after a try at the clear, told how it ended.
+type Then = Box<dyn FnOnce(Try) + Send>;
 
-/// Clears all of the WebView's data (IndexedDB, storage, cookies, cache), then `then(true)` (from WebView2's
-/// completion), or `then(false)` when the clear couldn't start.
+/// Clears all of the WebView's data (IndexedDB, storage, cookies, cache), then `then` from WebView2's completion
+/// ([`Try::Cleared`] or [`Try::Failed`]), or at once [`Try::NotStarted`] when there is no WebView2 controller yet or
+/// the clear can't start.
 #[cfg(windows)]
 fn clear_page_data(w: &tauri::WebviewWindow, then: Then) -> Result<(), String> {
     use webview2_com::ClearBrowsingDataCompletedHandler;
@@ -297,25 +353,26 @@ fn clear_page_data(w: &tauri::WebviewWindow, then: Then) -> Result<(), String> {
     use windows_core::Interface;
     // run once: from the completion, or at once when the clear can't start
     let then = std::sync::Arc::new(std::sync::Mutex::new(Some(then)));
-    let run = |t: &std::sync::Mutex<Option<Then>>, cleared: bool| {
+    let run = |t: &std::sync::Mutex<Option<Then>>, how: Try| {
         if let Some(f) = t.lock().ok().and_then(|mut g| g.take()) {
-            f(cleared);
+            f(how);
         }
     };
     let on_done = then.clone();
     w.with_webview(move |pw| {
         // SAFETY: WebView2 COM calls on the webview's own thread (with_webview runs there), on interfaces it handed out.
+        // The clear is asked for only once the controller's CoreWebView2 exists (issue #36 ruling 3)
         let started = unsafe {
             pw.controller().CoreWebView2().and_then(|core| core.cast::<ICoreWebView2_13>()).and_then(|c| c.Profile()).and_then(|p| p.cast::<ICoreWebView2Profile2>()).and_then(|p| {
                 p.ClearBrowsingDataAll(&ClearBrowsingDataCompletedHandler::create(Box::new(move |r| {
-                    run(&on_done, r.is_ok());
+                    run(&on_done, if r.is_ok() { Try::Cleared } else { Try::Failed });
                     Ok(())
                 })))
             })
         };
         if let Err(e) = started {
-            eprintln!("unlinked: clearing the page's data could not start: {e}; back to the start page, tried again at the next start");
-            run(&then, false);
+            eprintln!("unlinked: clearing the page's data could not start yet: {e}; tried again shortly");
+            run(&then, Try::NotStarted);
         }
     })
     .map_err(|e| e.to_string())
@@ -324,7 +381,7 @@ fn clear_page_data(w: &tauri::WebviewWindow, then: Then) -> Result<(), String> {
 #[cfg(not(windows))]
 fn clear_page_data(w: &tauri::WebviewWindow, then: Then) -> Result<(), String> {
     w.clear_all_browsing_data().map_err(|e| e.to_string())?;
-    then(true);
+    then(Try::Cleared);
     Ok(())
 }
 
@@ -484,17 +541,97 @@ mod tests {
     }
 
     #[test]
-    fn the_end_of_the_clear_runs_once_whoever_comes_first() {
-        // the completion and the timeout race: the first one ends the erase (clears WIPING, keeps or deletes the
-        // pending mark), the other does nothing
-        let runs = Arc::new(Mutex::new(Vec::new()));
-        let r = runs.clone();
-        let done = Once::new(Box::new(move |cleared| r.lock().unwrap().push(cleared)));
-        let timer = done.clone();
-        assert!(timer.run(false), "the timeout came first");
-        assert!(!done.run(true), "the late completion ran again");
-        assert_eq!(*runs.lock().unwrap(), vec![false], "the pending mark must stay: the clear isn't known done");
+    fn a_clear_that_cant_start_yet_is_tried_again_with_a_growing_wait() {
+        // issue #36 ruling 3 (review #1): at start WebView2's controller may not be there yet. The clear is tried again
+        // (bounded, the wait doubling) instead of giving up to the start page; one that WebView2 answers as failed too
+        let tries = Mutex::new(Vec::new());
+        let slept = Mutex::new(Vec::new());
+        let answers = Mutex::new(vec![Try::NotStarted, Try::NotStarted, Try::Failed, Try::Cleared]);
+        let cleared = clear_with_retries(
+            |left| {
+                tries.lock().unwrap().push(left);
+                answers.lock().unwrap().remove(0)
+            },
+            |d| slept.lock().unwrap().push(d),
+            CLEAR_TIMEOUT,
+        );
+        assert!(cleared);
+        let ms = |v: &Mutex<Vec<Duration>>| v.lock().unwrap().iter().map(|d| d.as_millis()).collect::<Vec<_>>();
+        assert_eq!(ms(&slept), vec![500, 1_000, 2_000]);
+        assert_eq!(ms(&tries), vec![30_000, 29_500, 28_500, 26_500], "each try waits at most what is left");
+        // never there: bounded, and not cleared
+        let n = Mutex::new(0);
+        let total = Mutex::new(Duration::ZERO);
+        let cleared = clear_with_retries(
+            |_| {
+                *n.lock().unwrap() += 1;
+                Try::NotStarted
+            },
+            |d| *total.lock().unwrap() += d,
+            CLEAR_TIMEOUT,
+        );
+        assert!(!cleared);
+        assert!(*total.lock().unwrap() <= CLEAR_TIMEOUT && *n.lock().unwrap() <= 8, "unbounded: {} tries", n.lock().unwrap());
+        assert!(RETRY_WAIT_MAX <= Duration::from_secs(10));
+        // the clear is asked for from the controller's CoreWebView2; none yet is "not started", tried again
+        let src = include_str!("revoke.rs");
+        let clear = src.split("#[cfg(windows)]\nfn clear_page_data").nth(1).unwrap();
+        assert!(clear.contains("pw.controller().CoreWebView2()") && clear.contains("run(&then, Try::NotStarted)"));
+        let one = src.split("fn try_clear(").nth(1).unwrap().split("\n}\n").next().unwrap();
+        assert!(one.contains("return Try::NotStarted;") && one.contains("rx.recv_timeout(left)"));
+        assert!(one.contains("RecvTimeoutError::Timeout) => Try::TimedOut"));
+        // retried on the erase's own thread, never in setup() (with_webview runs on the event loop setup() holds)
+        let erase = src.split("\nfn erase(app: &AppHandle, native: bool) {").nth(1).unwrap().split("\n}\n").next().unwrap();
+        let spawned = erase.split("std::thread::spawn(move || {").nth(1).expect("the clear runs on a thread of its own");
+        assert!(spawned.contains("clear_with_retries(|left| try_clear(&w, left), std::thread::sleep, CLEAR_TIMEOUT)"));
+    }
+
+    #[test]
+    fn a_clear_webview2_never_answers_keeps_the_app_locked() {
+        // issue #36 ruling 4 (review #3; this replaces "after the timeout the start page loads"): a try WebView2 never
+        // answers ends the round as not cleared, and then nothing opens: no start page, no pending mark deleted, the
+        // bridge stays shut (WIPING), the window says "Finishing…", and no sign-in starts
+        let n = Mutex::new(0);
+        assert!(!clear_with_retries(
+            |left| {
+                *n.lock().unwrap() += 1;
+                assert_eq!(left, CLEAR_TIMEOUT);
+                Try::TimedOut
+            },
+            |_| panic!("a timed-out clear isn't waited on again in the same round"),
+            CLEAR_TIMEOUT,
+        ));
+        assert_eq!(*n.lock().unwrap(), 1);
         assert!(CLEAR_TIMEOUT >= Duration::from_secs(10) && CLEAR_TIMEOUT <= Duration::from_secs(60));
+        let src = include_str!("revoke.rs");
+        let erase = src.split("\nfn erase(app: &AppHandle, native: bool) {").nth(1).unwrap().split("\n}\n").next().unwrap();
+        let lock = erase.split("if clear_with_retries(").nth(1).unwrap();
+        let (cleared, not) = lock.split_once("return finish(&w, home);").unwrap();
+        assert!(cleared.starts_with("|left| try_clear(&w, left), std::thread::sleep, CLEAR_TIMEOUT) {"));
+        // the not-cleared path: the screen, then the next round; never the start page or an open bridge
+        assert!(not.contains("show_finishing(&w);") && not.contains("std::thread::sleep(LATER_ROUND);"));
+        for opens in ["navigate(", "WIPING.store(false", "v.delete(", "finish("] {
+            assert!(!not.contains(opens), "the not-cleared path does {opens}");
+        }
+        let no_window = erase.split("let Some(w) = w else {").nth(1).unwrap().split("};").next().unwrap();
+        assert!(!no_window.contains("WIPING.store(false") && !no_window.contains("finish("));
+        // only finish() opens again, and it is reached from a done clear (or a lab build that clears nothing)
+        let code = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+        assert_eq!(code.matches("WIPING.store(false").count(), 1);
+        let fin = src.split("\nfn finish(").nth(1).unwrap().split("\n}\n").next().unwrap();
+        assert!(fin.contains("v.delete(&pending_target())") && fin.contains("w.navigate(home)") && fin.contains("WIPING.store(false"));
+        assert_eq!(FINISHING_TEXT, "Finishing removing this computer's data, try again shortly");
+        let screen = src.split("fn show_finishing(").nth(1).unwrap().split("\n}\n").next().unwrap();
+        assert!(screen.contains("FINISHING_TEXT") && screen.contains("w.eval("));
+        // no new sign-in while an erase runs, before the browser opens and before its tokens are kept
+        let signin = include_str!("signin.rs").split("pub async fn account_sign_in(").nth(1).unwrap().split("\n}\n").next().unwrap();
+        let checks: Vec<usize> = signin.match_indices("if crate::revoke::wiping() {").map(|(i, _)| i).collect();
+        assert_eq!(checks.len(), 2);
+        assert!(checks[0] < signin.find("sign_in(account.accounts()").unwrap());
+        assert!(checks[1] < signin.find("account.signed_in_with(tokens)").unwrap());
+        // the bridge sends nothing while it is locked
+        let send = include_str!("bridge.rs").split("pub async fn send(&self").nth(1).unwrap();
+        assert!(send[..200].contains("if crate::revoke::wiping() {"));
     }
 
     #[test]
@@ -600,23 +737,21 @@ mod tests {
         let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("revoke: {s}"));
         // (issue #36 ruling 2: the write is keep_pending's, tried PENDING_TRIES times)
         assert!(at("keep_pending(v.as_ref(), if native") < at("about:blank") && at("about:blank") < at("wipe_native("));
-        assert!(at("wipe_native(") < at("clear_page_data(&w"), "the native erase before the page's clear");
+        let clearing = at("clear_with_retries(|left| try_clear(&w, left)");
+        assert!(at("wipe_native(") < clearing, "the native erase before the page's clear");
         // a clear that didn't finish runs again alone: a sign-in made since isn't taken by a second native erase
-        assert!(at("wipe_native(") < at("PENDING_PAGE);") && at("PENDING_PAGE);") < at("clear_page_data(&w"));
+        assert!(at("wipe_native(") < at("PENDING_PAGE);") && at("PENDING_PAGE);") < clearing);
         let resume = src.split("pub fn resume_pending(").nth(1).unwrap().split("\n}\n").next().unwrap();
         assert!(resume.contains("found_at_start(v.as_ref())") && resume.contains("Found::Page =>"));
         assert!(resume.find("erase(app, false)") < resume.find("erase(app, true)"));
-        let finish = body.split("let finish = move |").nth(1).unwrap().split("};").next().unwrap();
-        assert!(finish.contains("if cleared {") && finish.contains("v.delete(&pending_target())") && finish.contains("w.navigate(home)"));
-        assert!(body.contains("let then = move |cleared: bool| finish("), "the start page is the clear's `then`");
+        // the start page (and the pending mark's delete) only from a clear WebView2 said is done: finish()
+        assert!(body[clearing..].contains(") {\n                return finish(&w, home);\n            }"));
         assert!(!body.contains("clear_all_browsing_data"), "wry's clear doesn't wait");
         let clear = src.split("#[cfg(windows)]\nfn clear_page_data").nth(1).unwrap();
-        assert!(clear.contains("ClearBrowsingDataCompletedHandler::create") && clear.contains("run(&on_done, r.is_ok())"));
-        assert!(clear.contains("run(&then, false)"), "a clear that can't start leaves the erase pending");
-        // review of #32: a completion that never comes ends the erase after CLEAR_TIMEOUT, as not cleared (pending kept)
-        let timer = body.split("let timer = done.clone();").nth(1).unwrap();
-        assert!(timer.contains("std::thread::sleep(CLEAR_TIMEOUT)") && timer.contains("timer.run(false)"));
-        assert!(body.contains("let done = Once::new(Box::new(then));") && body.contains("done.run(false);"));
+        assert!(clear.contains("ClearBrowsingDataCompletedHandler::create"));
+        assert!(clear.contains("run(&on_done, if r.is_ok() { Try::Cleared } else { Try::Failed })"));
+        // review of #32 / issue #36 ruling 4: a completion that never comes ends the round after CLEAR_TIMEOUT, as not
+        // cleared: pending kept, and locked (a_clear_webview2_never_answers_keeps_the_app_locked)
         assert!(body.contains("base_override().is_some()"), "the lab keeps the user's settings");
         // a lab build by its Credential Manager prefix alone never clears the real app's profile either
         assert!(body.contains("crate::tokens::prefix() != crate::tokens::TARGET_PREFIX"));
