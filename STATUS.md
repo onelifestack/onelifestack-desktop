@@ -64,7 +64,7 @@
 - **Not checked:** real accounts' `/oauth2/authorize` for `ols-desktop`; a browser sign-in.
 - #19 (earlier): lab scripts use `com.onelifestack.desktop.lab/`, delete (and FAIL on) any owner `settings/*` a run made.
 ## Checks
-- 2026-12-07, #37 on the homelab (Linux, rustc 1.99.1; SPA 3b364f21 fetched fresh): `cargo test --lib` 247 passed,
+- 2026-12-07, #37 + PR #38 review fixes on the homelab (Linux, rustc 1.99.1; SPA 3b364f21): `cargo test --lib` 249 passed,
   0 failed; clippy `--all-targets -D warnings` clean (Linux cfg only); `npm run test:js` 43: 41 pass, 2 skipped
   (Windows only), 0 fail; contractcheck passed. **Not run:** Windows build/clippy, lab, wincheck, accountcheck.
 - 2026-12-07, #36 at 99b3585 (SPA 28d130ad, fetched fresh; as at e87c6fb): clippy `--all-targets -D warnings`
