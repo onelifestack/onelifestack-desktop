@@ -1,29 +1,26 @@
-# Status (2026-12-06)
-<<<<<<< HEAD
-## Issue #29: unlink erase only when the unlink came from elsewhere (your decision, 2026-12-05)
-- **Sign out here keeps; unlink from elsewhere erases.** Before the page's own `DELETE /api/devices/{this computer's id}`
-  or any sign-out call goes out, the bridge keeps that id as "signed out here" (Credential Manager
-  `signed-out-here/<server>`, so a crash between the unlink and the logout still counts). Signed in as the account the
-  device was registered with, the device gone (missing from `GET /api/devices`, a re-bind's 404, an everyday push's 404
-  naming it) erases unless the mark names it: WebView2's `ClearBrowsingDataAll`, every token (the account sign-in too,
-  so you sign in once more after), device id, the kept `screen-time.bin`, the tracking settings. The answer that showed
-  it never reaches the page, so no new device is registered meanwhile. Another account signed in: nothing erased.
-- **How I read "401 with the session ended": not an erase on its own.** The server gives no unlink code; a password
-  change, "sign out everywhere" or a lost rotation reply answer the same 401. The 401 asks to sign in and keeps the
-  device id; the list after that sign-in decides. **Limit:** a lost computer nobody signs into again is not erased.
-- **Review fixes:** a list (asked after the mark) still showing the device clears a stale mark; only a 404 with the
-  server's `not_found` counts; a new account sign-in judges nothing until its `/me`; a mark Credential Manager refuses
-  stops the unlink; the erase leaves the page first, refuses calls meanwhile, and is kept as `erase-pending` until
-  WebView2's clear is done (cut short: what is left runs at the next start; after the native part, only the clear).
-- **Limits:** a Sign out here whose unlink never reached the server, then an unlink from elsewhere before the next
-  list: not erased. The real erase (WebView2 clear, `erase-pending`, resume) has source checks only; lab step 6 not run.
+# Status (2026-12-07)
+## Issue #29: erase only on 401 `device_unlinked` (your rule, 2026-12-05; server signal onelifestack-app #791)
+- **Erases:** any call or refresh carrying this computer's sign-in answered 401 `device_unlinked` (the device was
+  unlinked from another device or a browser; a lost computer gets it at its first call back online, no sign-in needed),
+  unless a Sign out here marked the device (`signed-out-here/<server>`, kept before the page's own unlink or sign-out
+  goes out) or a sign-out is on its way. Then: WebView2's `ClearBrowsingDataAll` (page off on `about:blank` first),
+  every token (the account sign-in too), device id, `screen-time.bin` and `.bin.unreadable`, tracking settings, open-file
+  copies. The answer never reaches the page. With the mark set, `device_unlinked` only signs out.
+- **Erases nothing:** a plain 401 (sign-out, password change, sign out everywhere: sign in again), a refresh's 400
+  `invalid_grant` (sign in again), any 404 (`not_found` is also a missing route), a device missing from the list.
+- **Crash-safe:** kept as `erase-pending` until WebView2's clear says done. A clear silent for 30 s opens the bridge
+  again but leaves the window on `about:blank` (no page writes into a half-cleared profile); a late completion still
+  brings the start page and drops the mark; none: the next start clears. Lab builds clear only their own profile.
+- **Limit (review, not fixed):** quit or crash between the refresh's `device_unlinked` (refresh token deleted) and the
+  `erase-pending` write: nothing held will hear `device_unlinked` again, so that computer is not erased.
+- **Checked against the server's code** at the pin (`npm run contractcheck`: exact body, 401 problem+json, the refresh
+  swap, the server's own tests' expectations). The real server itself was not run (WSL needs approval here).
 ## Issue #30: the one-time import of the old screen time
 - SPA → onelifestack-app develop 28d130ad (import card #790, `device_unlinked` #791). The card reads the old vault
   IndexedDB (same origin), unlocks it in the page, first pulls through `/api/devices` + `/api/everyday/` (bridged
   already). Read, not run: the web diff between the pins adds no new API path, worker or native call.
 - **Not run, by hand on a clean Windows user** (installcheck has no vault journey): 0.1.2 with screen time → this
   build → sign in → card → recovery code → history, no card after restart. WebAuthn PRF in WebView2: **not checked**.
-- `device_unlinked` (server only at this pin; the page doesn't act on it): native still signs out only on `invalid_grant`.
 ## Issue #28 (review fixes for PR #27; with it, closes #26)
 - **I1, signed-out usage kept:** the outbox waits in `screen-time.bin` (app local data, DPAPI for this Windows user),
   written each minute it changed, at a take, Quit and Windows shutdown; deleted when empty; read back at start (lab
@@ -34,11 +31,9 @@
   old exe still can't go after install, its shortcuts and autostart value go anyway. Both builds' exe is
   `onelifestack-desktop.exe` (test). **The hook has passed its source test only; see Checks for the build.**
 - **M1:** `/api/everyday/` counts as sync. With the account's token, a 401 ends the sign-in only when accounts refuses
-  the refresh (`invalid_grant`); a fresh token refused again reaches the page and the sign-in stays (p1c's open item).
-- **M2:** a new device taken from the list takes the signed-in account too. **M3:** the browser result pages use the
-  Classic palette, light and dark. **M4:** the capability description says My Digital Well Being.
-- **M5:** `lab/signinlab.mjs` is the sign-in journey run by installcheck `--signin-exe`, wincheck `--lab` and
-  accountcheck. **Not ported:** the old `--lab` journey's recovery file, toasts, another account, Quit's last take.
+  the refresh (`invalid_grant`, or 401 `device_unlinked`: #29); a fresh token refused again reaches the page.
+- **M2:** a new device from the list takes the signed-in account. **M3/M4:** result pages in Classic; new name.
+- **M5:** `lab/signinlab.mjs` is the sign-in journey of installcheck `--signin-exe`, wincheck `--lab`, accountcheck.
 - **Refresh reuse:** racing refreshes share one call; a lost reply is sent again after 0.5 s. **Limit:** accounts
   unreachable for over ~30 s right after a rotation it applied ends the sign-in. **410 `claimer_gone`** reaches the page.
 ## Phase 2c (0.3.0): the desktop app becomes My Digital Well Being
@@ -60,24 +55,19 @@
   notifications are off for the app on this computer).
 ## Phase 1c (0.2.0): sign in once through accounts in the browser
 - PKCE S256 + loopback (`signin.rs`), refresh token in Credential Manager, access token in memory, one refresh at a
-  time (`account.rs`). Only `invalid_grant` signs out. Password sign-ins are refused (404 `sign_in_in_browser`).
+  time (`account.rs`). Only `invalid_grant` (and 401 `device_unlinked`) signs out. Password sign-ins are refused (404 `sign_in_in_browser`).
 - **Open:** a 401 retry resends a POST body; a 401 on a fresh token's retry still reaches the page; absolute-URL calls
   with no page bearer get no account token; the dead stand-in path is not checked against the SPA's real sync calls.
 - **Not checked:** real accounts' `/oauth2/authorize` for `ols-desktop`; a browser sign-in.
-<<<<<<< HEAD
-## Earlier
-- #19: lab scripts use `com.onelifestack.desktop.lab/` and delete (and FAIL on) any `com.onelifestack.desktop/settings/*`
-  a run created (**your call**). `wincheck/desk.ps1` (desktop-pipeline) still needs `OLS_CRED_PREFIX`. Notifications:
-  Windows' settings decide.
+- #19 (earlier): lab scripts use `com.onelifestack.desktop.lab/`, delete (and FAIL on) any owner `settings/*` a run made.
 ## Checks
-- 2026-12-06, issue #29 (real SPA 96ef6c23 in `dist/`): `cargo test --workspace` 241 + 1 passed; clippy clean;
-  `npm run test:js` 42/42; the independent review's findings are fixed (above). Not run: see below.
-- 2026-12-06, issue #28: tests 225 + 1, clippy clean, JS 41/41; `tauri build --bundles nsis` built the 0.3.0
-  installer with the new hook (unsigned, kept here, handed to nobody); review: its points fixed above.
-- 2026-12-06, #30 (`fetch-spa:ps` built 28d130ad into `dist/`): tests 225 + 1, clippy clean, JS 41/41.
+- 2026-12-07, #29 final (SPA 28d130ad): `npm run test:js` 43/43; `npm run contractcheck` 14/14. **Not run:** cargo
+  test, clippy, the lab build, `wincheck --lab`, accountcheck: this computer's rustc 1.100.1 panics (ICE decoding std's
+  MIR) compiling `rustls-native-certs`, also after `cargo clean`; rustup needs approval here. The last commit's revoke.rs
+  change has not been compiled. Independent review of the #791 change: finding 1 and 3 fixed, 2 is the limit above.
+- 2026-12-06: #29 tests 241 + 1, clippy clean; #28 tests 225 + 1, 0.3.0 installer built (unsigned, handed to nobody).
 - Last update proof that ran: 0.1.0 → 0.1.1 (2026-12-02), 7/10, 0 failed, 3 not checked (toasts).
-- Not run: update proof (above); `wincheck`, `--lab`, accountcheck, installcheck `--signin-exe` (each opens windows
-  beside your live install); `desk gate` (needs approval in worker sessions); CI: not seen from here.
+- Not run: update proof (above); installcheck `--signin-exe`; `desk gate` (needs approval); CI: not seen from here.
 ## Known limits
 - Notifications: Windows' settings decide (Settings > System > Notifications > My Digital Well Being; PR #14).
 - A native toast answered in the window stays in Action Center. Two reminders due at once with the same words: a
