@@ -275,11 +275,12 @@ fn finish(w: &tauri::WebviewWindow, home: Option<url::Url>) {
             std::thread::sleep(LATER_ROUND);
         }
     }
-    FINISHING.store(false, Ordering::SeqCst);
-    if let Some(home) = home {
-        let _ = w.navigate(home);
-    }
-    WIPING.store(false, Ordering::SeqCst);
+    FINISHING.off(|| {
+        if let Some(home) = home {
+            let _ = w.navigate(home);
+        }
+        WIPING.store(false, Ordering::SeqCst);
+    });
 }
 
 /// The erase is done: its pending mark goes. True when the app may open: the mark is gone, or, read back as stored
@@ -358,8 +359,58 @@ fn try_clear(w: &tauri::WebviewWindow, left: Duration) -> Try {
     }
 }
 
-/// Set while the window shows "Finishing…": a page load meanwhile (a reload) puts it back (issue #37 item 2).
-static FINISHING: AtomicBool = AtomicBool::new(false);
+/// Whether the window shows "Finishing…" (issue #37 item 2), behind one small lock. Only the erase's thread changes it:
+/// on with the text ([`Finishing::on`]), off as the start page opens ([`Finishing::off`], finish()). A page load only
+/// reads it, writing the text again on a reload ([`Finishing::on_load`]); it decides under the same lock, so finish()
+/// can't turn it off in between and leave the window on "Finishing…" (review of PR #38, 1).
+pub struct Finishing(std::sync::Mutex<bool>);
+
+impl Finishing {
+    pub const fn new() -> Self {
+        Finishing(std::sync::Mutex::new(false))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The erase's thread: the screen is on, `show` writes it.
+    pub fn on(&self, show: impl FnOnce()) {
+        let mut g = self.lock();
+        *g = true;
+        show();
+    }
+
+    /// finish(): the screen is off, `open` loads the start page (a load deciding now is waited for).
+    pub fn off(&self, open: impl FnOnce()) {
+        let mut g = self.lock();
+        *g = false;
+        open();
+    }
+
+    /// A page load at `url`: `show` writes the text again, `leave` goes to the blank page ([`after_load`]). Never turns
+    /// the screen on or off.
+    pub fn on_load(&self, url: &str, show: impl FnOnce(), leave: impl FnOnce()) {
+        let g = self.lock();
+        match after_load(*g, url) {
+            AfterLoad::Show => show(),
+            AfterLoad::Leave => leave(),
+            AfterLoad::Nothing => {}
+        }
+    }
+
+    pub fn is_on(&self) -> bool {
+        *self.lock()
+    }
+}
+
+impl Default for Finishing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+static FINISHING: Finishing = Finishing::new();
 
 /// What a finished page load does while the erase is locked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -383,13 +434,9 @@ pub fn after_load(finishing: bool, url: &str) -> AfterLoad {
 
 /// The window finished loading `url` (lib.rs): while "Finishing…" is shown, it stays shown (issue #37 item 2).
 pub fn page_loaded(w: &tauri::WebviewWindow, url: &url::Url) {
-    match after_load(FINISHING.load(Ordering::SeqCst), url.as_str()) {
-        AfterLoad::Show => show_finishing(w),
-        AfterLoad::Leave => {
-            let _ = w.navigate("about:blank".parse().expect("about:blank"));
-        }
-        AfterLoad::Nothing => {}
-    }
+    FINISHING.on_load(url.as_str(), || write_finishing(w), || {
+        let _ = w.navigate("about:blank".parse().expect("about:blank"));
+    });
 }
 
 /// What the window says while the clear isn't done (issue #36 ruling 4).
@@ -398,7 +445,11 @@ pub const FINISHING_TEXT: &str = "Finishing removing this computer's data, try a
 /// The "Finishing…" screen on the blank page the window is on (fixed text, the app's own look; no page of the app is
 /// loaded, so nothing of the old store opens).
 fn show_finishing(w: &tauri::WebviewWindow) {
-    FINISHING.store(true, Ordering::SeqCst);
+    FINISHING.on(|| write_finishing(w));
+}
+
+/// Writes the "Finishing…" text on the page the window is on.
+fn write_finishing(w: &tauri::WebviewWindow) {
     let js = format!(
         "document.title='My Digital Well Being';document.documentElement.innerHTML='<body style=\"margin:0;height:100vh;display:flex;align-items:center;justify-content:center;font:15px Segoe UI,system-ui,sans-serif;background:Canvas;color:CanvasText;color-scheme:light dark\"><p>{}</p></body>'",
         FINISHING_TEXT.replace('\'', "\\'")
@@ -695,7 +746,7 @@ mod tests {
         assert!(fin.contains("settle_mark(v.as_ref(), std::thread::sleep)") && fin.contains("w.navigate(home)") && fin.contains("WIPING.store(false"));
         assert!(src.split("pub fn settle_mark(").nth(1).unwrap().split("\n}\n").next().unwrap().contains("v.delete(&pending_target())"));
         assert_eq!(FINISHING_TEXT, "Finishing removing this computer's data, try again shortly");
-        let screen = src.split("fn show_finishing(").nth(1).unwrap().split("\n}\n").next().unwrap();
+        let screen = src.split("fn write_finishing(").nth(1).unwrap().split("\n}\n").next().unwrap();
         assert!(screen.contains("FINISHING_TEXT") && screen.contains("w.eval("));
         // no new sign-in while an erase runs, before the browser opens and before its tokens are kept
         let signin = include_str!("signin.rs").split("pub async fn account_sign_in(").nth(1).unwrap().split("\n}\n").next().unwrap();
@@ -831,16 +882,58 @@ mod tests {
         assert_eq!(after_load(true, "http://tauri.localhost/"), AfterLoad::Leave);
         assert_eq!(after_load(true, "http://tauri.localhost/screentime"), AfterLoad::Leave);
         let src = include_str!("revoke.rs");
+        // only the erase's thread turns the screen on (show_finishing) and finish() off, the start page opening under the
+        // same lock; a page load only writes the text again (review of PR #38, 1:
+        // a_page_load_never_turns_finishing_on_and_waits_for_finish)
         let screen = src.split("fn show_finishing(").nth(1).unwrap().split("\n}\n").next().unwrap();
-        assert!(screen.contains("FINISHING.store(true, Ordering::SeqCst)"));
+        assert!(screen.contains("FINISHING.on(|| write_finishing(w))"));
         let fin = src.split("\nfn finish(").nth(1).unwrap().split("\n}\n").next().unwrap();
-        assert!(fin.find("FINISHING.store(false, Ordering::SeqCst)").unwrap() < fin.find("w.navigate(home)").unwrap());
+        assert!(fin.find("FINISHING.off(|| {").unwrap() < fin.find("w.navigate(home)").unwrap());
         let loaded = src.split("pub fn page_loaded(").nth(1).unwrap().split("\n}\n").next().unwrap();
-        assert!(loaded.contains("AfterLoad::Show => show_finishing(w)") && loaded.contains("about:blank"));
+        assert!(loaded.contains("FINISHING.on_load(") && loaded.contains("|| write_finishing(w)") && loaded.contains("about:blank"));
+        assert!(!loaded.contains("show_finishing"));
         // the window tells it every finished load
         let lib = include_str!("lib.rs");
         assert!(lib.contains(".on_page_load(|w, p| {") && lib.contains("revoke::page_loaded(&w, p.url())"));
         assert!(lib.contains("p.event() == PageLoadEvent::Finished"));
+    }
+
+    #[test]
+    fn a_page_load_never_turns_finishing_on_and_waits_for_finish() {
+        // review of PR #38 (1): page_loaded read the flag, then show_finishing set it true; finish() on the erase's thread
+        // could turn it off in between, leaving the app on "Finishing…" (and the flag on) until restart. Now a load decides
+        // and writes under the lock, never turning it on; finish() waits for it, then turns it off and opens
+        let f = Arc::new(Finishing::new());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        // a load while off writes nothing and turns nothing on
+        f.on_load("about:blank", || events.lock().unwrap().push("show-while-off"), || events.lock().unwrap().push("leave"));
+        assert!(!f.is_on() && events.lock().unwrap().is_empty());
+        f.on(|| events.lock().unwrap().push("on"));
+        let (inside, wait) = std::sync::mpsc::channel();
+        let load = {
+            let (f, e) = (f.clone(), events.clone());
+            std::thread::spawn(move || {
+                f.on_load(
+                    "about:blank",
+                    || {
+                        inside.send(()).unwrap();
+                        // finish() runs now, on the erase's thread
+                        std::thread::sleep(Duration::from_millis(150));
+                        e.lock().unwrap().push("show");
+                    },
+                    || e.lock().unwrap().push("leave"),
+                )
+            })
+        };
+        wait.recv().unwrap();
+        f.off(|| events.lock().unwrap().push("home"));
+        load.join().unwrap();
+        assert_eq!(*events.lock().unwrap(), vec!["on", "show", "home"], "the start page before the load's text, or the text after it");
+        assert!(!f.is_on(), "the screen is on again after finish(): stuck until restart");
+        // a late load after finish(): nothing
+        f.on_load("about:blank", || events.lock().unwrap().push("late"), || {});
+        assert_eq!(events.lock().unwrap().len(), 3);
+        assert!(!f.is_on());
     }
 
     /// Credential Manager refusing every write and every delete.
