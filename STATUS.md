@@ -52,12 +52,14 @@
 - **Not checked:** real accounts' `/oauth2/authorize` for `ols-desktop`; a browser sign-in.
 - #19 (earlier): lab scripts use `com.onelifestack.desktop.lab/`, delete (and FAIL on) any owner `settings/*` a run made.
 ## Checks
-- 2026-12-07, #36 at 99b3585 (SPA 28d130ad, fetched fresh; same as at e87c6fb): clippy `--all-targets -D warnings` clean; `npm run test:js` 43/43;
-  `contractcheck` 14/14. **Not run:** cargo test (the new and changed tests too), the lab build, accountcheck and
-  `wincheck --lab` (no exe to run), the real server. `rustc 1.100.1 (20ddd0171 2026-11-25)`, the only toolchain here,
-  panics building `rustls-native-certs`: `panicked at compiler/rustc_serialize/src/serialize.rs:136:9: assertion failed:
-  bytes[len] == STR_SENTINEL`, query `optimized_mir` for `BufReader<R>::read_exact::{closure#0}` (cargo test and the `custom-protocol` lab build, retried). The installed std is
-  broken; reinstalling it, `rustup update` or a pinned toolchain all install under ompra (not allowed): yours to do.
+- 2026-12-07, #36 at 99b3585 (SPA 28d130ad, fetched fresh; as at e87c6fb): clippy `--all-targets -D warnings`
+  clean; `npm run test:js` 43/43; `contractcheck` all passed. **Not run:** cargo test (the new and changed tests
+  compile under clippy but never ran), the lab build, accountcheck and `wincheck --lab` (no exe), the real server.
+  `rustc 1.100.1 (20ddd0171 2026-11-25)`, the only toolchain here, panics building `rustls-native-certs` (cargo test
+  and the `custom-protocol` lab build, retried): `panicked at compiler/rustc_serialize/src/serialize.rs:136:9:
+  assertion failed: bytes[len] == STR_SENTINEL`, query `optimized_mir` for `BufReader<R>::read_exact::{closure#0}`.
+  The installed std is broken; reinstalling it, `rustup update` or a pinned `rust-toolchain.toml` all install under
+  ompra (not allowed): yours to do.
 - 2026-12-06: #29 before #791 tests 241 + 1 (no cargo result since); #28 225 + 1, 0.3.0 installer (handed to nobody).
 - Last update proof that ran: 0.1.0 → 0.1.1 (2026-12-02), 7/10, 0 failed, 3 not checked (toasts).
 - Not run: update proof (above); installcheck `--signin-exe`; `desk gate` (needs approval); CI: not seen from here.
