@@ -530,6 +530,9 @@ pub struct Bridge {
     signed_out_here: Box<dyn TokenStore>,
     /// called when the unlink of this computer's device from somewhere else is seen: the erase (revoke.rs)
     unlinked: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// called once that unlink is judged an erase, before any token goes: keeps the erase as pending (revoke.rs,
+    /// issue #36 ruling 1), so a crash before the erase still erases at the next start
+    erase_pending: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// bumped by every sign-out of this computer that sets the mark (issue #29)
     marks: AtomicU64,
     /// how many of those are on their way now: a list answered meanwhile may predate the unlink
@@ -607,6 +610,7 @@ impl Bridge {
             paired_account,
             signed_out_here,
             unlinked: std::sync::OnceLock::new(),
+            erase_pending: std::sync::OnceLock::new(),
             marks: AtomicU64::new(0),
             marking: AtomicU64::new(0),
             account: Mutex::new(None),
@@ -643,9 +647,14 @@ impl Bridge {
         let marks_before = (self.marking.load(Ordering::SeqCst) == 0).then(|| self.marks.load(Ordering::SeqCst));
         let token = match a.bearer().await {
             Bearer::Token(t) => t,
-            // its refresh answered device_unlinked (issue #29): as on a page's call, the erase, or a sign-out
+            // its refresh answered device_unlinked (issue #29): as on a page's call, the erase, or a sign-out. Judged (and
+            // an erase kept as pending) before the sign-in is forgotten (issue #36 ruling 1)
             Bearer::Unlinked => {
-                if !self.device_unlinked(marks_before) {
+                let erase = self.device_unlinked(marks_before);
+                a.forget();
+                if erase {
+                    self.erase_now();
+                } else {
                     self.forget_sign_in();
                     if let Some(f) = self.session_ended.get() {
                         f();
@@ -657,10 +666,26 @@ impl Bridge {
         };
         let url = target_url(&self.base, "/api/auth/me").ok()?;
         let res = self.bare.get(url).header("authorization", format!("Bearer {token}")).header("accept", "application/json").send().await.ok()?;
-        if !res.status().is_success() {
+        let status = res.status();
+        let body = res.bytes().await.ok()?;
+        // its own answer says device_unlinked (issue #36 ruling 1), on the token still held: judged and kept as pending
+        // before the sign-in goes, as on the page's calls
+        if status == reqwest::StatusCode::UNAUTHORIZED && crate::signin::is_device_unlinked(401, &body) && a.held_access().as_deref() == Some(token.as_str()) {
+            let erase = self.device_unlinked(marks_before);
+            a.forget();
+            if erase {
+                self.erase_now();
+            } else {
+                self.forget_sign_in();
+                if let Some(f) = self.session_ended.get() {
+                    f();
+                }
+            }
             return None;
         }
-        let body = res.bytes().await.ok()?;
+        if !status.is_success() {
+            return None;
+        }
         self.learn_account(&body);
         serde_json::from_slice::<serde_json::Value>(&body).ok()?.get("email")?.as_str().map(str::to_string)
     }
@@ -701,6 +726,11 @@ impl Bridge {
     /// What to do when this computer's device is seen unlinked from somewhere else (set once, at start): the erase.
     pub fn on_unlinked(&self, f: Box<dyn Fn() + Send + Sync>) {
         let _ = self.unlinked.set(f);
+    }
+
+    /// How to keep an erase as pending before any token goes (set once, at start: revoke's pending mark).
+    pub fn on_erase_pending(&self, f: Box<dyn Fn() + Send + Sync>) {
+        let _ = self.erase_pending.set(f);
     }
 
     /// The self sign-out mark: this computer's device id as "signed out here", kept before the unlink or sign-out call
@@ -772,10 +802,11 @@ impl Bridge {
     }
 
     /// The server answered a call or a refresh carrying this computer's sign-in with 401 `device_unlinked` (issue #29,
-    /// onelifestack-app #791): this computer's device was unlinked from another device. Calls the unlinked hook (the
-    /// erase) unless this computer signed out here: the self sign-out mark is set, or a sign-out of this computer was on
-    /// its way during the call (`marks_before`, see [`Self::settled`]). True when the erase started; the caller signs out
-    /// otherwise, as for a plain 401.
+    /// onelifestack-app #791): this computer's device was unlinked from another device. An erase unless this computer
+    /// signed out here: the self sign-out mark is set, or a sign-out of this computer was on its way during the call
+    /// (`marks_before`, see [`Self::settled`]). True when it is an erase: then it is kept as pending now, before the
+    /// caller forgets any token, and the caller then calls [`Self::erase_now`] (issue #36 ruling 1). False: the caller
+    /// signs out, as for a plain 401.
     fn device_unlinked(&self, marks_before: Option<u64>) -> bool {
         if let Some(m) = self.signed_out_here.get() {
             eprintln!("bridge: device_unlinked after a sign-out here (device {m}); nothing erased, the page asks to sign in");
@@ -786,10 +817,17 @@ impl Bridge {
             return false;
         }
         eprintln!("bridge: this computer's device was unlinked from another device (device_unlinked); erasing this computer's data");
-        if let Some(f) = self.unlinked.get() {
+        if let Some(f) = self.erase_pending.get() {
             f();
         }
         true
+    }
+
+    /// The erase [`Self::device_unlinked`] judged and kept as pending, once the caller has forgotten the tokens.
+    fn erase_now(&self) {
+        if let Some(f) = self.unlinked.get() {
+            f();
+        }
     }
 
     /// Everything the bridge holds for this server goes (the erase, revoke.rs): the sign-in through accounts (its
@@ -1190,9 +1228,12 @@ impl Bridge {
         // No token goes.
         let mut account_ended = signin.is_some() && account_bearer == Bearer::Ended;
         // that refresh answered device_unlinked (issue #29): the erase, and this call never goes out; signed out here
-        // meanwhile, a plain sign-out
-        if signin.is_some() && account_bearer == Bearer::Unlinked {
-            if self.device_unlinked(marks_before) {
+        // meanwhile, a plain sign-out. Judged (an erase kept as pending) before the refresh token goes (#36 ruling 1)
+        if let (Some(a), Bearer::Unlinked) = (&signin, &account_bearer) {
+            let erase = self.device_unlinked(marks_before);
+            a.forget();
+            if erase {
+                self.erase_now();
                 return Err("network".into());
             }
             account_ended = true;
@@ -1252,12 +1293,8 @@ impl Bridge {
         if let (Some(a), Some(stale)) = (&signin, account_sent.clone()) {
             if matches!(&res, Ok(r) if r.status == reqwest::StatusCode::UNAUTHORIZED) {
                 let unlinked = res.as_ref().is_ok_and(|r| crate::signin::is_device_unlinked(401, &r.bytes)) && a.held_access().as_deref() == Some(stale.as_str());
-                let after = if unlinked {
-                    a.forget();
-                    Bearer::Unlinked
-                } else {
-                    a.after_refusal(&stale).await
-                };
+                // nothing is forgotten before the judgement below (issue #36 ruling 1)
+                let after = if unlinked { Bearer::Unlinked } else { a.after_refusal(&stale).await };
                 match after {
                     Bearer::Token(fresh) => {
                         res = read_answer(send_once(Some(&fresh)).await).await;
@@ -1266,8 +1303,13 @@ impl Bridge {
                     // no new token now (no network, a cool-down): the 401 is not the page's to see (review I-1)
                     Bearer::Unavailable => return Err("network".into()),
                     Bearer::Ended => account_ended = true,
+                    // the call's own 401, or the refresh after it, said device_unlinked: judged and kept as pending,
+                    // then the sign-in goes, then the erase
                     Bearer::Unlinked => {
-                        if self.device_unlinked(marks_before) {
+                        let erase = self.device_unlinked(marks_before);
+                        a.forget();
+                        if erase {
+                            self.erase_now();
                             return Err("network".into());
                         }
                         account_ended = true;
@@ -1319,17 +1361,24 @@ impl Bridge {
         // Signed out here (the mark): only signed out, as for a plain 401 (below)
         let mut unlinked_signed_out = false;
         if status == reqwest::StatusCode::UNAUTHORIZED && own_sign_in && crate::signin::is_device_unlinked(401, &bytes) {
+            // still ours is looked at without forgetting anything: the judgement (and an erase's pending mark) comes
+            // before any token goes (issue #36 ruling 1)
             let still_ours = match (slot, &sent, &account_used) {
-                (Some(s), Some(t), _) => self.refused(s, t),
+                (Some(s), Some(t), _) => self.store(s).get().as_deref() == Some(t.as_str()),
                 (_, _, Some(t)) => signin.as_ref().and_then(|a| a.held_access()).as_deref() == Some(t.as_str()),
                 _ => cookie_sent.is_some() && self.session_cookie(&self.base) == cookie_sent,
             };
             if still_ours {
-                if self.device_unlinked(marks_before) {
-                    return Err("network".into());
+                let erase = self.device_unlinked(marks_before);
+                if let (Some(s), Some(t)) = (slot, &sent) {
+                    self.refused(s, t);
                 }
                 if let Some(a) = &signin {
                     a.forget();
+                }
+                if erase {
+                    self.erase_now();
+                    return Err("network".into());
                 }
                 self.forget_sign_in();
                 if let Some(f) = self.session_ended.get() {
@@ -3725,6 +3774,83 @@ mod tests {
                 assert!(f.seen.lock().unwrap().is_empty(), "the call went out after the erase started");
             }
         }
+    }
+
+    /// Credential Manager in memory (the erase's pending mark in the crash test below).
+    #[derive(Clone, Default)]
+    struct MemVault(Arc<Mutex<std::collections::HashMap<String, String>>>);
+    impl crate::tokens::Vault for MemVault {
+        fn read(&self, t: &str) -> Result<Option<String>, String> {
+            Ok(self.0.lock().unwrap().get(t).cloned())
+        }
+        fn write(&self, t: &str, s: &str) -> Result<(), String> {
+            self.0.lock().unwrap().insert(t.into(), s.into());
+            Ok(())
+        }
+        fn delete(&self, t: &str) -> Result<(), String> {
+            self.0.lock().unwrap().remove(t);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_unlink_is_kept_as_pending_before_any_token_goes_and_a_crash_then_still_erases() {
+        // issue #36 ruling 1 (review #2): on every path that recognises device_unlinked (a sync call on the device
+        // token, an account call, the refresh before a call, the refresh after a refusal) the erase-pending mark is kept
+        // while every token is still held; then the tokens go; then the erase. The crash: this run ends right after the
+        // tokens went (the erase hook does nothing). The next start finds the mark and erases everything
+        for path in ["device token", "account call", "refresh before", "refresh after refusal"] {
+            let s = Stores::paired("u-paired");
+            let refresh = Shared::default();
+            let (answers, accounts, access_until) = match path {
+                "device token" => (vec![(401, UNLINKED.to_vec())], vec![], later()),
+                "account call" => (vec![(401, UNLINKED.to_vec())], vec![], later()),
+                "refresh before" => (vec![], vec![(401, String::from_utf8(UNLINKED.to_vec()).unwrap())], 0),
+                _ => (vec![(401, b"".to_vec())], vec![(401, String::from_utf8(UNLINKED.to_vec()).unwrap())], later()),
+            };
+            if path != "device token" {
+                s.disk.set(None);
+            }
+            let f = fake(answers);
+            let acc = fake_accounts(accounts, Duration::ZERO);
+            let b = s.bridge(&f.base);
+            let a = Arc::new(Account::new(acc.base.clone(), Box::new(refresh.clone())));
+            if path != "device token" {
+                assert!(a.signed_in_with(Tokens { access: "access-36".into(), refresh: "refresh-36".into(), expires_at: access_until }));
+                b.set_signin(a.clone());
+            }
+            let pending = MemVault::default();
+            // what was still held when the erase was kept as pending
+            let held_then = Arc::new(Mutex::new(Vec::new()));
+            let (h, p, disk, r) = (held_then.clone(), pending.clone(), s.disk.clone(), refresh.clone());
+            b.on_erase_pending(Box::new(move || {
+                h.lock().unwrap().push((disk.get().is_some(), r.get().is_some()));
+                assert!(crate::revoke::keep_pending(&p, "1"));
+            }));
+            let erased = counting_unlinked(&b);
+            let res = run(b.send(req("GET", "/api/everyday/changes?after=0", &[], None)));
+            assert_eq!(res.err().as_deref(), Some("network"), "{path}: the answer reached the page");
+            assert_eq!(erased.load(Ordering::SeqCst), 1, "{path}: not erased");
+            let token_held = path == "device token";
+            assert_eq!(*held_then.lock().unwrap(), vec![(token_held, !token_held)], "{path}: a token went before the erase was kept as pending");
+            // the crash: the erase never ran; the tokens are gone all the same
+            assert_eq!((s.disk.get(), refresh.get()), (None, None), "{path}: a token stayed");
+            assert!(!a.signed_in());
+            // the next start
+            assert_eq!(crate::revoke::found_at_start(&pending), crate::revoke::Found::All, "{path}: the next start erases nothing");
+        }
+        // signed out here: no erase, so nothing is kept as pending
+        let f = fake(vec![(401, UNLINKED.to_vec())]);
+        let s = Stores::paired("u-paired");
+        s.mark.set(Some("dev-this".into()));
+        let b = s.bridge(&f.base);
+        let kept = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let k = kept.clone();
+        b.on_erase_pending(Box::new(move || {
+            k.fetch_add(1, Ordering::SeqCst);
+        }));
+        run(b.send(req("GET", "/api/everyday/changes?after=0", &[], None))).unwrap();
+        assert_eq!(kept.load(Ordering::SeqCst), 0);
     }
 
     #[test]

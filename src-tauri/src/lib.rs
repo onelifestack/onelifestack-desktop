@@ -200,6 +200,8 @@ pub fn run() {
             app.state::<bridge::Bridge>().on_session_ended(Box::new(move || revoke::sign_in_again(&ended_app)));
             let revoke_app = app.handle().clone();
             app.state::<bridge::Bridge>().on_unlinked(Box::new(move || revoke::revoke(&revoke_app)));
+            // judged an erase: kept as pending before any token goes (issue #36 ruling 1)
+            app.state::<bridge::Bridge>().on_erase_pending(Box::new(revoke::keep_pending_before_erase));
             // the sign-in through accounts started or ended (a sign-in, Sign out, accounts' invalid_grant): the page is
             // told with the window event `olsaccount` (detail {signedIn}); never a token
             let account_app = app.handle().clone();

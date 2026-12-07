@@ -41,8 +41,9 @@ pub enum Bearer {
     /// signed in, but no token now (accounts unreachable, a 5xx or 429, a cool-down): the call must not go out bare,
     /// or its 401 would read as signed out to the page (review I-1)
     Unavailable,
-    /// accounts answered the refresh 401 `device_unlinked` (issue #29): the sign-in is over here, as with
-    /// [`Bearer::Ended`], and this computer's device was unlinked from another device (the bridge decides the erase)
+    /// accounts answered the refresh 401 `device_unlinked` (issue #29): this computer's device was unlinked from another
+    /// device. The tokens are still held: the caller (the bridge) judges the erase, keeps it as pending, and only then
+    /// calls [`Account::forget`] (issue #36 ruling 1)
     Unlinked,
 }
 
@@ -62,7 +63,7 @@ enum Refreshed {
     Access(String),
     /// accounts ended the sign-in (`invalid_grant`): signed out here too
     SignedOut,
-    /// accounts ended the sign-in because this computer's device was unlinked elsewhere (`device_unlinked`)
+    /// accounts said this computer's device was unlinked elsewhere (`device_unlinked`); nothing forgotten yet
     Unlinked,
     /// nothing now (no network, no refresh token): try again later, keep everything
     Nothing,
@@ -339,7 +340,19 @@ impl Account {
                     }
                     Refreshed::SignedOut
                 }
-                Err(e @ (TokenError::InvalidGrant | TokenError::DeviceUnlinked)) => {
+                // issue #36 ruling 1: device_unlinked deletes nothing here. The refresh token stays until the bridge has
+                // judged the answer and kept the erase as pending (revoke.rs); then it forgets the sign-in
+                // ([`Account::forget`]). A crash in between finds the token or the pending mark, never neither
+                Err(TokenError::DeviceUnlinked) => {
+                    let _w = writing.lock().unwrap_or_else(|p| p.into_inner());
+                    if generation.load(Ordering::SeqCst) == started && refresh.get().as_deref() == Some(sent.as_str()) {
+                        eprintln!("account: accounts answered device_unlinked; the bridge ends this sign-in");
+                        Refreshed::Unlinked
+                    } else {
+                        Refreshed::Nothing
+                    }
+                }
+                Err(e @ TokenError::InvalidGrant) => {
                     let ended = {
                         let _w = writing.lock().unwrap_or_else(|p| p.into_inner());
                         let ours = generation.load(Ordering::SeqCst) == started && refresh.get().as_deref() == Some(sent.as_str());
@@ -355,11 +368,7 @@ impl Account {
                         if let Some(f) = changed.get() {
                             f(false);
                         }
-                        if e == TokenError::DeviceUnlinked {
-                            Refreshed::Unlinked
-                        } else {
-                            Refreshed::SignedOut
-                        }
+                        Refreshed::SignedOut
                     } else {
                         Refreshed::Nothing
                     }
@@ -506,8 +515,10 @@ mod tests {
     const UNLINKED: &str = r#"{"status":401,"title":"Unauthorized","code":"device_unlinked","detail":"This device was unlinked from your account"}"#;
 
     #[test]
-    fn device_unlinked_on_a_refresh_ends_the_sign_in_and_says_so() {
-        // issue #29: accounts answers the refresh 401 device_unlinked: signed out here, and the caller learns why
+    fn device_unlinked_on_a_refresh_says_so_and_leaves_the_forget_to_the_caller() {
+        // issue #29: accounts answers the refresh 401 device_unlinked: the caller learns why. Issue #36 ruling 1 (this
+        // replaces "signed out here at once"): the refresh token stays in Credential Manager until the caller (the
+        // bridge) has kept the erase as pending; its forget ends the sign-in
         let acc = fake_accounts(vec![(401, UNLINKED.into())], Duration::ZERO);
         let v = FakeVault::default();
         let a = signed_in(&acc.base, &v, 0);
@@ -515,6 +526,10 @@ mod tests {
         let t = told.clone();
         a.on_change(Box::new(move |on| t.lock().unwrap().push(on)));
         assert_eq!(run(a.bearer()), Bearer::Unlinked);
+        assert!(a.signed_in(), "the refresh token went before the caller could keep the erase as pending");
+        assert_eq!(v.read(&refresh_target(&acc.base)).unwrap().as_deref(), Some("refresh-old"));
+        assert!(told.lock().unwrap().is_empty());
+        a.forget();
         assert!(!a.signed_in());
         assert!(v.0.lock().unwrap().is_empty(), "the refresh token stayed in Credential Manager");
         assert_eq!(*told.lock().unwrap(), vec![false]);

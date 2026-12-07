@@ -59,19 +59,63 @@ fn pending_vault() -> Option<Box<dyn crate::tokens::Vault>> {
 const PENDING_ALL: &str = "1";
 const PENDING_PAGE: &str = "page";
 
+/// What a start finds of an erase that didn't finish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Found {
+    /// nothing pending
+    Nothing,
+    /// the whole erase is still to run (also: kept pending by the bridge, then the app ended before the erase began)
+    All,
+    /// only the page's clear is left
+    Page,
+}
+
+/// What `v` keeps as pending (an unreadable mark counts as nothing: there is nothing to go on).
+pub fn found_at_start(v: &dyn crate::tokens::Vault) -> Found {
+    match v.read(&pending_target()) {
+        Ok(Some(s)) if s == PENDING_PAGE => Found::Page,
+        Ok(Some(s)) if !s.is_empty() => Found::All,
+        _ => Found::Nothing,
+    }
+}
+
+/// Keeps `value` as the pending mark in `v`; true when it reads back.
+pub fn keep_pending(v: &dyn crate::tokens::Vault, value: &str) -> bool {
+    let target = pending_target();
+    match v.write(&target, value) {
+        Ok(()) => v.read(&target).ok().flatten().as_deref() == Some(value),
+        Err(e) => {
+            eprintln!("unlinked: keeping the erase as pending: {e}");
+            false
+        }
+    }
+}
+
+/// The bridge's step before it forgets any token of an unlink it judged an erase (issue #36 ruling 1): the whole erase
+/// is kept as pending, so the app ending from here on still erases at the next start. Not while an erase runs (its
+/// own mark stands, and the bridge sends nothing then).
+pub fn keep_pending_before_erase() {
+    if wiping() {
+        return;
+    }
+    if let Some(v) = pending_vault() {
+        keep_pending(v.as_ref(), PENDING_ALL);
+    }
+}
+
 /// At start: an erase that didn't finish runs again (only its page clear when the native erase was done).
 pub fn resume_pending(app: &AppHandle) {
     let Some(v) = pending_vault() else { return };
-    match v.read(&pending_target()) {
-        Ok(Some(s)) if s == PENDING_PAGE => {
+    match found_at_start(v.as_ref()) {
+        Found::Page => {
             eprintln!("unlinked: the page's data wasn't cleared before the app ended; clearing it now");
             erase(app, false);
         }
-        Ok(Some(s)) if !s.is_empty() => {
+        Found::All => {
             eprintln!("unlinked: an erase didn't finish before the app ended; erasing again");
             erase(app, true);
         }
-        _ => {}
+        Found::Nothing => {}
     }
 }
 
@@ -430,6 +474,22 @@ mod tests {
     }
 
     #[test]
+    fn what_a_start_finds_of_an_erase_kept_as_pending() {
+        // issue #36 ruling 1: the bridge keeps the whole erase as pending before any token goes; a start that finds it
+        // runs the whole erase, one that finds only the page's clear left runs that alone, and none runs nothing
+        let v = FakeVault::default();
+        assert_eq!(found_at_start(&v), Found::Nothing);
+        assert!(keep_pending(&v, PENDING_ALL));
+        assert_eq!(found_at_start(&v), Found::All);
+        assert!(keep_pending(&v, PENDING_PAGE));
+        assert_eq!(found_at_start(&v), Found::Page);
+        v.delete(&pending_target()).unwrap();
+        assert_eq!(found_at_start(&v), Found::Nothing);
+        // the app keeps it through this hook, set before the window exists
+        assert!(include_str!("lib.rs").contains("on_erase_pending(Box::new(revoke::keep_pending_before_erase))"));
+    }
+
+    #[test]
     fn a_debug_build_on_another_server_never_clears_the_real_apps_profile() {
         // the app's own server: always; the lab (another server) only in a scratch profile of its own
         assert!(may_clear_profile(false, false));
@@ -451,7 +511,8 @@ mod tests {
         // a clear that didn't finish runs again alone: a sign-in made since isn't taken by a second native erase
         assert!(at("wipe_native(") < at("PENDING_PAGE);") && at("PENDING_PAGE);") < at("clear_page_data(&w"));
         let resume = src.split("pub fn resume_pending(").nth(1).unwrap().split("\n}\n").next().unwrap();
-        assert!(resume.contains("s == PENDING_PAGE =>") && resume.find("erase(app, false)") < resume.find("erase(app, true)"));
+        assert!(resume.contains("found_at_start(v.as_ref())") && resume.contains("Found::Page =>"));
+        assert!(resume.find("erase(app, false)") < resume.find("erase(app, true)"));
         let finish = body.split("let finish = move |").nth(1).unwrap().split("};").next().unwrap();
         assert!(finish.contains("if cleared {") && finish.contains("v.delete(&pending_target())") && finish.contains("w.navigate(home)"));
         assert!(body.contains("let then = move |cleared: bool| finish("), "the start page is the clear's `then`");
