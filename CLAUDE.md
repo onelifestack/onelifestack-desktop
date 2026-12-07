@@ -56,9 +56,9 @@ Classic (white, blue `#1a73e8`, dark follows Windows). `desktop-pipeline` skill,
   #29: a 401 `device_unlinked` (onelifestack-app #791) on any call or refresh with this computer's sign-in erases
   (WebView2 clear, tokens, device id, outbox file and its `.unreadable`, settings); never a 404 or a list. A Sign out
   **here** keeps all: the bridge marks the device id (`<prefix>signed-out-here/<origin>`) before its own unlink or
-  sign-out, and a mark (or a sign-out on its way) turns `device_unlinked` into a plain sign-out. The erase is kept as
-  `<prefix>erase-pending` until WebView2's clear is done (≤ 30 s, else left for the next start) and resumes at start;
-  the bridge sends nothing meanwhile. Lab builds keep open-file copies in `lab/open-files`.
+  sign-out, and a mark (or a sign-out on its way) turns `device_unlinked` into a plain sign-out (the page gets a plain
+  401). The erase is kept as `<prefix>erase-pending` before any token goes (#36), until WebView2's clear is done, and
+  resumes at start; the bridge sends nothing meanwhile. Not cleared in 30 s: locked ("Finishing…", no sign-in), retried. Lab builds keep open-file copies in `lab/open-files`.
 - Capabilities (app manifest in `build.rs`): the window gets only `allow-` `api-fetch`, `open-file`, `tracker-take`,
   `tracker-settings`, `tracker-status`, `tracker-ask-consent`, `reminder-toast`, `account-sign-in`; no `core:default` or plugin permissions.
 - `src-tauri/src/tray.rs`: today's total, Pause tracking for 1 hour / Resume (or Turn on tracking…), Apps to ignore…,
