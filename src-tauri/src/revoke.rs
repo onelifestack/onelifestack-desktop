@@ -79,21 +79,30 @@ pub fn found_at_start(v: &dyn crate::tokens::Vault) -> Found {
     }
 }
 
-/// Keeps `value` as the pending mark in `v`; true when it reads back.
+/// How many times the pending mark is written before the erase goes on without it (issue #36 ruling 2).
+pub const PENDING_TRIES: u32 = 3;
+
+/// Keeps `value` as the pending mark in `v`, up to [`PENDING_TRIES`] times (a short wait between); true once it reads
+/// back. Never silent: each refusal is logged.
 pub fn keep_pending(v: &dyn crate::tokens::Vault, value: &str) -> bool {
     let target = pending_target();
-    match v.write(&target, value) {
-        Ok(()) => v.read(&target).ok().flatten().as_deref() == Some(value),
-        Err(e) => {
-            eprintln!("unlinked: keeping the erase as pending: {e}");
-            false
+    for n in 1..=PENDING_TRIES {
+        match v.write(&target, value) {
+            Ok(()) if v.read(&target).ok().flatten().as_deref() == Some(value) => return true,
+            Ok(()) => eprintln!("unlinked: keeping the erase as pending (try {n} of {PENDING_TRIES}): it didn't read back"),
+            Err(e) => eprintln!("unlinked: keeping the erase as pending (try {n} of {PENDING_TRIES}): {e}"),
+        }
+        if n < PENDING_TRIES {
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
+    false
 }
 
 /// The bridge's step before it forgets any token of an unlink it judged an erase (issue #36 ruling 1): the whole erase
 /// is kept as pending, so the app ending from here on still erases at the next start. Not while an erase runs (its
-/// own mark stands, and the bridge sends nothing then).
+/// own mark stands, and the bridge sends nothing then). Kept or not, the erase goes on; it tries the mark again itself
+/// and tells the person when that fails too (ruling 2).
 pub fn keep_pending_before_erase() {
     if wiping() {
         return;
@@ -101,6 +110,16 @@ pub fn keep_pending_before_erase() {
     if let Some(v) = pending_vault() {
         keep_pending(v.as_ref(), PENDING_ALL);
     }
+}
+
+/// What the person is told when the erase couldn't be kept as pending (issue #36 ruling 2).
+pub const UNKEPT_NOTICE: &str = "This computer was unlinked from your account, so My Digital Well Being is removing its data now. Windows didn't let the app note that this is under way: if the app closes before it's done, the removal may need to be repeated.";
+
+/// Tells the person, without waiting for an answer.
+fn tell_unkept(app: &AppHandle) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+    eprintln!("unlinked: the erase couldn't be kept as pending; it goes on, and the person is told");
+    app.dialog().message(UNKEPT_NOTICE).title("My Digital Well Being").kind(MessageDialogKind::Warning).show(|_| {});
 }
 
 /// At start: an erase that didn't finish runs again (only its page clear when the native erase was done).
@@ -163,10 +182,14 @@ fn erase(app: &AppHandle, native: bool) {
     if WIPING.swap(true, Ordering::SeqCst) {
         return;
     }
-    if let Some(v) = pending_vault() {
-        if let Err(e) = v.write(&pending_target(), if native { PENDING_ALL } else { PENDING_PAGE }) {
-            eprintln!("unlinked: keeping the erase as pending: {e}");
-        }
+    // kept as pending (again: the bridge kept it before the tokens went), tried PENDING_TRIES times; not kept, the erase
+    // goes on all the same and the person is told it may need repeating (issue #36 ruling 2)
+    let kept = match pending_vault() {
+        Some(v) => keep_pending(v.as_ref(), if native { PENDING_ALL } else { PENDING_PAGE }),
+        None => true,
+    };
+    if !kept {
+        tell_unkept(app);
     }
     let w = app.get_webview_window("main");
     let home = w.as_ref().and_then(start_page);
@@ -179,9 +202,10 @@ fn erase(app: &AppHandle, native: bool) {
         // (a lab build's open-file copies are in a folder of its own: lib.rs)
         let files = app.try_state::<crate::files::OpenFiles>().map(|f| f.root.clone());
         wipe_native(&app.state::<crate::bridge::Bridge>(), &app.state::<crate::tracking::Tracking>(), files.as_deref(), now, crate::bridge::base_override().is_some());
-        // the native erase is done: only the page's clear is left
+        // the native erase is done: only the page's clear is left (not kept: the mark still says all, and the next
+        // start's erase takes a sign-in made since too; logged by keep_pending)
         if let Some(v) = pending_vault() {
-            let _ = v.write(&pending_target(), PENDING_PAGE);
+            keep_pending(v.as_ref(), PENDING_PAGE);
         }
         crate::tray::refresh(app);
     }
@@ -489,6 +513,74 @@ mod tests {
         assert!(include_str!("lib.rs").contains("on_erase_pending(Box::new(revoke::keep_pending_before_erase))"));
     }
 
+    /// Credential Manager refusing every write (or taking it and reading back nothing), counting the tries.
+    #[derive(Clone, Default)]
+    struct Failing {
+        tries: Arc<Mutex<u32>>,
+        loses_it: bool,
+    }
+    impl Vault for Failing {
+        fn read(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn write(&self, _: &str, _: &str) -> Result<(), String> {
+            *self.tries.lock().unwrap() += 1;
+            if self.loses_it {
+                Ok(())
+            } else {
+                Err("Credential Manager is locked".into())
+            }
+        }
+        fn delete(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_pending_mark_that_cant_be_kept_is_tried_three_times_and_the_erase_goes_on() {
+        // issue #36 ruling 2 (review #6): never silent. Three tries, then false
+        for loses_it in [false, true] {
+            let v = Failing { loses_it, ..Default::default() };
+            assert!(!keep_pending(&v, PENDING_ALL));
+            assert_eq!(*v.tries.lock().unwrap(), PENDING_TRIES);
+        }
+        assert_eq!(PENDING_TRIES, 3);
+        // one refusal, then taken: kept
+        #[derive(Default)]
+        struct SecondTime(FakeVault, Mutex<bool>);
+        impl Vault for SecondTime {
+            fn read(&self, t: &str) -> Result<Option<String>, String> {
+                self.0.read(t)
+            }
+            fn write(&self, t: &str, s: &str) -> Result<(), String> {
+                let mut refused = self.1.lock().unwrap();
+                if !*refused {
+                    *refused = true;
+                    return Err("busy".into());
+                }
+                self.0.write(t, s)
+            }
+            fn delete(&self, t: &str) -> Result<(), String> {
+                self.0.delete(t)
+            }
+        }
+        let v = SecondTime::default();
+        assert!(keep_pending(&v, PENDING_ALL));
+        assert_eq!(found_at_start(&v), Found::All);
+        // not kept: the erase goes on (nothing returns before the native erase and the page's clear) and the person
+        // is told it may need repeating
+        let src = include_str!("revoke.rs");
+        let body = src.split("\nfn erase(app: &AppHandle, native: bool) {").nth(1).unwrap().split("\n}\n").next().unwrap();
+        let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("erase: {s}"));
+        assert!(at("let kept = match pending_vault()") < at("if !kept {\n        tell_unkept(app);\n    }"));
+        assert!(at("tell_unkept(app);") < at("wipe_native("));
+        let before_native = &body[..at("wipe_native(")];
+        assert_eq!(before_native.matches("return").count(), 1, "only the second erase at once returns early");
+        assert!(UNKEPT_NOTICE.contains("may need to be repeated"));
+        let tell = src.split("fn tell_unkept(").nth(1).unwrap().split("\n}\n").next().unwrap();
+        assert!(tell.contains(".message(UNKEPT_NOTICE)") && tell.contains(".show(|_| {})"), "told without waiting");
+    }
+
     #[test]
     fn a_debug_build_on_another_server_never_clears_the_real_apps_profile() {
         // the app's own server: always; the lab (another server) only in a scratch profile of its own
@@ -506,7 +598,8 @@ mod tests {
         let src = include_str!("revoke.rs");
         let body = src.split("pub fn revoke(").nth(1).unwrap().split("pub fn may_clear_profile").next().unwrap();
         let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("revoke: {s}"));
-        assert!(at("v.write(&pending_target()") < at("about:blank") && at("about:blank") < at("wipe_native("));
+        // (issue #36 ruling 2: the write is keep_pending's, tried PENDING_TRIES times)
+        assert!(at("keep_pending(v.as_ref(), if native") < at("about:blank") && at("about:blank") < at("wipe_native("));
         assert!(at("wipe_native(") < at("clear_page_data(&w"), "the native erase before the page's clear");
         // a clear that didn't finish runs again alone: a sign-in made since isn't taken by a second native erase
         assert!(at("wipe_native(") < at("PENDING_PAGE);") && at("PENDING_PAGE);") < at("clear_page_data(&w"));
