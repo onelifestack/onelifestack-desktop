@@ -62,9 +62,9 @@
 - **Not checked:** real accounts' `/oauth2/authorize` for `ols-desktop`; a browser sign-in.
 - #19 (earlier): lab scripts use `com.onelifestack.desktop.lab/`, delete (and FAIL on) any owner `settings/*` a run made.
 ## Checks
-- 2026-12-07, #29 with #791 (SPA 28d130ad): clippy clean; `npm run test:js` 43/43; `npm run contractcheck` 14/14.
-  **Not run:** cargo test, the lab build, accountcheck, `wincheck --lab`, the real server: this computer's rustc
-  1.100.1 panics (ICE decoding std's MIR) building `rustls-native-certs`, debug and release, also after `cargo clean`
+- 2026-12-07, #29 + #791 (SPA 28d130ad), at 2a939a1: clippy clean; `npm run test:js` 43/43; `contractcheck` 14/14.
+  **Not run:** cargo test, the lab build, accountcheck, `wincheck --lab`, the real server: rustc 1.100.1 panics (ICE,
+  std's MIR for `BufReader::read_exact`; a one-file crate outside the repo too: the installed std is broken), debug and release, also after `cargo clean`
   (reinstall the toolchain); rustup and WSL need approval here. Review: lab-prefix guard added; the rest above.
 - 2026-12-06: #29 before #791 tests 241 + 1 (no cargo result since); #28 225 + 1, 0.3.0 installer (handed to nobody).
 - Last update proof that ran: 0.1.0 → 0.1.1 (2026-12-02), 7/10, 0 failed, 3 not checked (toasts).
