@@ -3002,6 +3002,62 @@ mod tests {
     }
 
     #[test]
+    fn the_page_never_gets_device_unlinked() {
+        // the pinned web app (onelifestack-app #792/#793, at 3b364f21 on) erases its own data on any 401 device_unlinked
+        // it reads; here the native side owns the erase (the page would race it on the store, or erase after a Sign out
+        // here, which keeps everything). So whatever the bridge decides, no answer it hands the page says device_unlinked:
+        // an erase answers the call "network", every other case a plain 401 (issue #36 ruling 5)
+        let push = br#"{"deviceId":"dev-this","changes":[]}"#;
+        // what is held and how the call goes out: (what, mark set, sync token held, absolute URL with a stand-in, omit)
+        let cases: [(&str, bool, bool, bool, bool); 6] = [
+            ("the erase (this computer's sign-in)", false, true, false, false),
+            ("a Sign out here (marked)", true, true, false, false),
+            ("nothing of this computer's on the call", false, false, false, false),
+            ("a stand-in that matches no token held", false, false, true, false),
+            ("credentials omit", false, true, false, true),
+            ("a sync push after a Sign out here", true, true, false, false),
+        ];
+        for (n, (what, marked, held, absolute, omit)) in cases.into_iter().enumerate() {
+            let f = fake(vec![(401, UNLINKED.to_vec())]);
+            let s = Stores::paired("u-paired");
+            if marked {
+                s.mark.set(Some("dev-this".into()));
+            }
+            if !held {
+                s.disk.set(None);
+            }
+            let b = s.bridge(&f.base);
+            let erased = counting_unlinked(&b);
+            let mut r = if absolute {
+                req("GET", &format!("{}api/relay/batches", f.base), &[("Authorization", "Bearer held-by-the-app")], None)
+            } else if n == 5 {
+                req("POST", "/api/everyday/changes", &[], Some(push.as_slice()))
+            } else {
+                req("GET", "/api/everyday/changes?after=0", &[], None)
+            };
+            if omit {
+                r = omitting(r);
+            }
+            match run(b.send(r)) {
+                Err(e) => {
+                    assert_eq!(e, "network", "{what}");
+                    assert_eq!(erased.load(Ordering::SeqCst), 1, "{what}: no answer for the page, yet no erase either");
+                }
+                Ok(r) => {
+                    assert!(plain_401_for_the_page(&r), "{what}: the page got {}", String::from_utf8_lossy(&B64.decode(&r.body).unwrap()));
+                    assert!(!r.headers.iter().any(|(k, v)| k.contains("device_unlinked") || v.contains("device_unlinked")), "{what}: {:?}", r.headers);
+                    assert_eq!(erased.load(Ordering::SeqCst), 0, "{what}");
+                }
+            }
+        }
+        // the one place a device_unlinked becomes the page's plain 401: after every judgement, before the redaction
+        let code = include_str!("bridge.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
+        let tail = code.split("pub async fn send(&self").nth(1).unwrap();
+        let swap = tail.find("crate::signin::is_device_unlinked(401, &bytes) {\n            plain_401(headers)").expect("the plain 401 swap");
+        assert!(swap < tail.find("redact_values(&bytes, headers, &self.secrets())").unwrap());
+    }
+
+    #[test]
     fn a_sign_out_here_erases_nothing() {
         // issue #29: the page's own Sign out unlinks this computer's device (DELETE /api/devices/{id}), then signs out;
         // the next sign-in's list has no such device: nothing erased, the new registration is this computer's, and the
