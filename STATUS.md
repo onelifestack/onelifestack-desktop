@@ -1,4 +1,16 @@
 # Status (2026-12-07)
+## Issue #37: erase follow-ups (minor, from the PR #35 re-review)
+- (1) the bridge's pending mark tries 3 times with no wait on the call's thread; `revoke` shuts the bridge, then erases
+  on a thread of its own (an erase resumed at start stays in setup(), before the consent ask); (2) a reload while
+  "Finishing…" is shown puts the text back (`on_page_load` → `revoke::page_loaded`); (3) a failed switch to "page only"
+  whose mark can't be deleted keeps the app locked until either works (`settle_mark`, on the mark as read back).
+  **"Page only"** keeps the native sign-in (tokens) at the next start, but that start clears the WebView profile
+  again: page data of a sign-in made since that hasn't synced is lost.
+- Review of PR #38: the "Finishing…" flag is decided under one lock (only the erase's thread sets it); while the bridge
+  is shut the window refuses the app's pages and a load of one goes back to `about:blank`; an answer arriving during
+  an erase stores no token, pairing or device id. **Not seen on Windows.**
+- SPA → onelifestack-app develop 3b364f21 (#792/#793: the web app erases on `device_unlinked`; the page never gets
+  one from the bridge, test `the_page_never_gets_device_unlinked`).
 ## Issue #29: erase only on 401 `device_unlinked` (your rule, 2026-12-05; server signal onelifestack-app #791)
 - **Erases:** any call or refresh carrying this computer's sign-in (and the app's own `/api/auth/me`) answered 401
   `device_unlinked`, unless a Sign out here marked the device (`signed-out-here/<server>`) or a sign-out is on its way.
@@ -34,7 +46,7 @@
   OneLifeStack_0.1.2_x64-setup.exe --new "My Digital Well Being_0.3.0_x64-setup.exe" --lab-exe <0.1.2 lab exe>
   --signin-exe <0.3.0 lab exe>`. This worker runs as ompra, whose install is yours, and may not create a user.
   **Give nobody a 0.3.0 installer, and don't update your own copy, until that run passes.**
-- SPA pinned at onelifestack-app 28d130ad (#30; was 96ef6c23), wellbeing role (`VITE_OLS_WELLBEING_HOST=tauri.localhost`); plain everyday
+- SPA pinned at onelifestack-app 3b364f21 (#37; was 28d130ad), wellbeing role (`VITE_OLS_WELLBEING_HOST=tauri.localhost`); plain everyday
   store (`onelifestack-wellbeing-<userId>`), no vault, no recovery code, sync off until the page turns it on.
 - Name "My Digital Well Being", 0.3.0, Classic look. Identifier stays `com.onelifestack.desktop` (same WebView data,
   Credential Manager targets, tracking answer, toast id).
@@ -52,6 +64,9 @@
 - **Not checked:** real accounts' `/oauth2/authorize` for `ols-desktop`; a browser sign-in.
 - #19 (earlier): lab scripts use `com.onelifestack.desktop.lab/`, delete (and FAIL on) any owner `settings/*` a run made.
 ## Checks
+- 2026-12-07, #37 + PR #38 review fixes on the homelab (Linux, rustc 1.99.1; SPA 3b364f21): `cargo test --lib` 249 passed,
+  0 failed; clippy `--all-targets -D warnings` clean (Linux cfg only); `npm run test:js` 43: 41 pass, 2 skipped
+  (Windows only), 0 fail; contractcheck passed. **Not run:** Windows build/clippy, lab, wincheck, accountcheck.
 - 2026-12-07, #36 at 99b3585 (SPA 28d130ad, fetched fresh; as at e87c6fb): clippy `--all-targets -D warnings`
   clean; `npm run test:js` 43/43; `contractcheck` all passed. **Not run:** cargo test (the new and changed tests
   compile under clippy but never ran), the lab build, accountcheck and `wincheck --lab` (no exe), the real server.

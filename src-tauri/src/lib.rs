@@ -25,7 +25,7 @@ pub mod update;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use tauri::webview::NewWindowResponse;
+use tauri::webview::{NewWindowResponse, PageLoadEvent};
 use tauri::{AppHandle, Manager, RunEvent, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
@@ -225,7 +225,8 @@ pub fn run() {
                 .visible(!starts_hidden(std::env::args()))
                 // the window shows the app and nothing else: web links open in the system browser
                 .on_navigation(move |url| match nav::decide(url) {
-                    nav::Nav::Allow => true,
+                    // the app's own pages only while no erase has the bridge shut (review of PR #38, 2)
+                    nav::Nav::Allow => revoke::may_navigate(revoke::wiping(), url.as_str()),
                     nav::Nav::External => {
                         open_outside(&nav_app, url);
                         false
@@ -238,6 +239,12 @@ pub fn run() {
                         open_outside(&popup_app, &url);
                     }
                     NewWindowResponse::Deny
+                })
+                // an erase locked on "Finishing…": a reload of the window shows it again at once (issue #37 item 2)
+                .on_page_load(|w, p| {
+                    if p.event() == PageLoadEvent::Finished {
+                        revoke::page_loaded(&w, p.url());
+                    }
                 })
                 .build()?;
             // closing the window keeps My Digital Well Being in the tray; Quit there ends it

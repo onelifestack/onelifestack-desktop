@@ -58,7 +58,8 @@ Classic (white, blue `#1a73e8`, dark follows Windows). `desktop-pipeline` skill,
   **here** keeps all: the bridge marks the device id (`<prefix>signed-out-here/<origin>`) before its own unlink or
   sign-out, and a mark (or a sign-out on its way) turns `device_unlinked` into a plain sign-out (the page gets a plain
   401). The erase is kept as `<prefix>erase-pending` before any token goes (#36), until WebView2's clear is done, and
-  resumes at start; the bridge sends nothing meanwhile. Not cleared in 30 s: locked ("Finishing…", no sign-in), retried. Lab builds keep open-file copies in `lab/open-files`.
+  resumes at start; the bridge sends nothing meanwhile (the erase runs on its own thread, #37). Not cleared in 30 s,
+  or its mark stuck on "all": locked ("Finishing…", shown again on reload, no sign-in), retried. Lab builds keep open-file copies in `lab/open-files`.
 - Capabilities (app manifest in `build.rs`): the window gets only `allow-` `api-fetch`, `open-file`, `tracker-take`,
   `tracker-settings`, `tracker-status`, `tracker-ask-consent`, `reminder-toast`, `account-sign-in`; no `core:default` or plugin permissions.
 - `src-tauri/src/tray.rs`: today's total, Pause tracking for 1 hour / Resume (or Turn on tracking…), Apps to ignore…,

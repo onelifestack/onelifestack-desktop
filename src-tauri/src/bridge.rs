@@ -534,6 +534,9 @@ pub struct Bridge {
     /// called once that unlink is judged an erase, before any token goes: keeps the erase as pending (revoke.rs,
     /// issue #36 ruling 1), so a crash before the erase still erases at the next start
     erase_pending: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// tests only: this bridge reads as shut by an erase, without the process-wide flag every other test shares
+    #[cfg(test)]
+    shut_here: std::sync::atomic::AtomicBool,
     /// bumped by every sign-out of this computer that sets the mark (issue #29)
     marks: AtomicU64,
     /// how many of those are on their way now: a list answered meanwhile may predate the unlink
@@ -612,6 +615,8 @@ impl Bridge {
             signed_out_here,
             unlinked: std::sync::OnceLock::new(),
             erase_pending: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            shut_here: std::sync::atomic::AtomicBool::new(false),
             marks: AtomicU64::new(0),
             marking: AtomicU64::new(0),
             account: Mutex::new(None),
@@ -775,7 +780,20 @@ impl Bridge {
         self.device_id.get()
     }
 
+    /// An erase runs (revoke.rs): the bridge sends nothing, and an answer to a call already on its way when it started
+    /// stores nothing, since forget_all may have run already (review of PR #38, 4).
+    fn wiping(&self) -> bool {
+        #[cfg(test)]
+        if self.shut_here.load(Ordering::SeqCst) {
+            return true;
+        }
+        crate::revoke::wiping()
+    }
+
     fn learn_device_id(&self, id: &str) {
+        if self.wiping() {
+            return;
+        }
         if !id.is_empty() && self.device_id.get().as_deref() != Some(id) {
             self.device_id.set(Some(id.to_string()));
         }
@@ -788,6 +806,9 @@ impl Bridge {
     /// Registered (or re-bound): the device, and the account it now belongs to (a different account registering this
     /// computer, after the page's own sign-out and sign-in, replaces both). Nothing is erased.
     fn learn_registration(&self, id: &str) {
+        if self.wiping() {
+            return;
+        }
         self.learn_device_id(id);
         if let Some(a) = self.signed_in_account() {
             if self.paired_account.get().as_deref() != Some(a.as_str()) {
@@ -1017,6 +1038,9 @@ impl Bridge {
     /// refresh ended the session of the token it sent, so the device slot would otherwise hold an ended session.
     fn keep_pairing_token(&self, token: String, started: Option<u64>, sent: Option<&str>, sign_outs: u64) -> bool {
         let _g = self.signed_out.lock().unwrap_or_else(|p| p.into_inner());
+        if self.wiping() {
+            return false;
+        }
         if started.is_some_and(|s| self.pairing_ends.load(Ordering::SeqCst) != s) {
             let promoted = sent.is_some_and(|s| self.device.get().as_deref() == Some(s));
             if promoted && self.sign_outs.load(Ordering::SeqCst) == sign_outs {
@@ -1034,6 +1058,9 @@ impl Bridge {
     /// pairing slot no longer holds it). Counts as an end of the pairing slot, so a refresh of it on its way follows it.
     fn promote_pairing(&self, token: &str, started: u64) -> bool {
         let _g = self.signed_out.lock().unwrap_or_else(|p| p.into_inner());
+        if self.wiping() {
+            return false;
+        }
         if self.pairing.get().as_deref() != Some(token) || self.device.get().is_some() {
             return false;
         }
@@ -1050,6 +1077,9 @@ impl Bridge {
     /// Stores a device token unless a sign-out started after `started`; false when it did.
     fn keep_device_token(&self, token: String, started: u64) -> bool {
         let _g = self.signed_out.lock().unwrap_or_else(|p| p.into_inner());
+        if self.wiping() {
+            return false;
+        }
         if self.sign_outs.load(Ordering::SeqCst) != started {
             return false;
         }
@@ -3002,6 +3032,92 @@ mod tests {
     }
 
     #[test]
+    fn the_page_never_gets_device_unlinked() {
+        // the pinned web app (onelifestack-app #792/#793, at 3b364f21 on) erases its own data on any 401 device_unlinked
+        // it reads; here the native side owns the erase (the page would race it on the store, or erase after a Sign out
+        // here, which keeps everything). So whatever the bridge decides, no answer it hands the page says device_unlinked:
+        // an erase answers the call "network", every other case a plain 401 (issue #36 ruling 5)
+        let push = br#"{"deviceId":"dev-this","changes":[]}"#;
+        // what is held and how the call goes out: (what, mark set, sync token held, absolute URL with a stand-in, omit)
+        let cases: [(&str, bool, bool, bool, bool); 6] = [
+            ("the erase (this computer's sign-in)", false, true, false, false),
+            ("a Sign out here (marked)", true, true, false, false),
+            ("nothing of this computer's on the call", false, false, false, false),
+            ("a stand-in that matches no token held", false, false, true, false),
+            ("credentials omit", false, true, false, true),
+            ("a sync push after a Sign out here", true, true, false, false),
+        ];
+        for (n, (what, marked, held, absolute, omit)) in cases.into_iter().enumerate() {
+            let f = fake(vec![(401, UNLINKED.to_vec())]);
+            let s = Stores::paired("u-paired");
+            if marked {
+                s.mark.set(Some("dev-this".into()));
+            }
+            if !held {
+                s.disk.set(None);
+            }
+            let b = s.bridge(&f.base);
+            let erased = counting_unlinked(&b);
+            let mut r = if absolute {
+                req("GET", &format!("{}api/relay/batches", f.base), &[("Authorization", "Bearer held-by-the-app")], None)
+            } else if n == 5 {
+                req("POST", "/api/everyday/changes", &[], Some(push.as_slice()))
+            } else {
+                req("GET", "/api/everyday/changes?after=0", &[], None)
+            };
+            if omit {
+                r = omitting(r);
+            }
+            match run(b.send(r)) {
+                Err(e) => {
+                    assert_eq!(e, "network", "{what}");
+                    assert_eq!(erased.load(Ordering::SeqCst), 1, "{what}: no answer for the page, yet no erase either");
+                }
+                Ok(r) => {
+                    assert!(plain_401_for_the_page(&r), "{what}: the page got {}", String::from_utf8_lossy(&B64.decode(&r.body).unwrap()));
+                    assert!(!r.headers.iter().any(|(k, v)| k.contains("device_unlinked") || v.contains("device_unlinked")), "{what}: {:?}", r.headers);
+                    assert_eq!(erased.load(Ordering::SeqCst), 0, "{what}");
+                }
+            }
+        }
+        // the one place a device_unlinked becomes the page's plain 401: after every judgement, before the redaction
+        let code = include_str!("bridge.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
+        let tail = code.split("pub async fn send(&self").nth(1).unwrap();
+        let swap = tail.find("crate::signin::is_device_unlinked(401, &bytes) {\n            plain_401(headers)").expect("the plain 401 swap");
+        assert!(swap < tail.find("redact_values(&bytes, headers, &self.secrets())").unwrap());
+    }
+
+    #[test]
+    fn a_call_answered_while_an_erase_runs_stores_nothing() {
+        // review of PR #38 (4): a call already past send()'s wiping check when the erase starts can be answered after
+        // forget_all; its token, its pairing's promotion, a refreshed pairing token and a device id it names are dropped
+        let b = Bridge::new(parse_base("http://127.0.0.1:9").unwrap());
+        b.pairing.set(Some("pairing-P".into()));
+        let sign_outs = b.sign_outs.load(Ordering::SeqCst);
+        let ends = b.pairing_ends.load(Ordering::SeqCst);
+        b.shut_here.store(true, Ordering::SeqCst);
+        assert!(!b.keep_device_token("device-late".into(), sign_outs), "a token stored after the erase");
+        assert!(!b.keep_pairing_token("pairing-late".into(), Some(ends), Some("pairing-P"), sign_outs));
+        assert!(!b.promote_pairing("pairing-P", sign_outs), "a pairing promoted after the erase");
+        b.learn_device_id("dev-late");
+        b.learn_registration("dev-late");
+        assert_eq!((b.device.get(), b.pairing.get().as_deref(), b.device_id.get(), b.paired_account.get()), (None, Some("pairing-P"), None, None));
+        // the bridge open again: stored as before
+        b.shut_here.store(false, Ordering::SeqCst);
+        b.learn_device_id("dev-new");
+        assert_eq!(b.device_id.get().as_deref(), Some("dev-new"));
+        assert!(b.keep_device_token("device-new".into(), sign_outs));
+        // the app's own check is revoke::wiping() (the process-wide flag), read in each of them
+        let code = include_str!("bridge.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
+        for f in ["fn keep_device_token(", "fn keep_pairing_token(", "fn promote_pairing(", "fn learn_device_id(", "fn learn_registration("] {
+            let body = code.split(f).nth(1).unwrap().split("\n    }\n").next().unwrap();
+            assert!(body.contains("if self.wiping() {"), "{f} stores while an erase runs");
+        }
+        let w = code.split("fn wiping(&self) -> bool {").nth(1).unwrap().split("\n    }\n").next().unwrap();
+        assert!(w.contains("crate::revoke::wiping()"));
+    }
+
+    #[test]
     fn a_sign_out_here_erases_nothing() {
         // issue #29: the page's own Sign out unlinks this computer's device (DELETE /api/devices/{id}), then signs out;
         // the next sign-in's list has no such device: nothing erased, the new registration is this computer's, and the
@@ -3860,7 +3976,7 @@ mod tests {
             let (h, p, disk, r) = (held_then.clone(), pending.clone(), s.disk.clone(), refresh.clone());
             b.on_erase_pending(Box::new(move || {
                 h.lock().unwrap().push((disk.get().is_some(), r.get().is_some()));
-                assert!(crate::revoke::keep_pending(&p, "1"));
+                assert!(crate::revoke::keep_pending_now(&p, "1"));
             }));
             let erased = counting_unlinked(&b);
             let res = run(b.send(req("GET", "/api/everyday/changes?after=0", &[], None)));
