@@ -56,8 +56,8 @@ fn pending_vault() -> Option<Box<dyn crate::tokens::Vault>> {
     }
 }
 
-/// The pending mark's values: the whole erase is still to run, or only the page's clear (the native erase was done,
-/// so a sign-in made since is kept).
+/// The pending mark's values: the whole erase is still to run, or only the page's clear (the native erase was done, so
+/// a sign-in made since keeps its native tokens; the WebView profile is cleared again, and its unsynced page data goes).
 const PENDING_ALL: &str = "1";
 const PENDING_PAGE: &str = "page";
 
@@ -1047,7 +1047,8 @@ mod tests {
         assert!(at("keep_pending(v.as_ref(), if native") < at("about:blank") && at("about:blank") < at("wipe_native("));
         let clearing = at("clear_with_retries(|left| try_clear(&w, left)");
         assert!(at("wipe_native(") < clearing, "the native erase before the page's clear");
-        // a clear that didn't finish runs again alone: a sign-in made since isn't taken by a second native erase
+        // a clear that didn't finish runs again alone: a sign-in made since keeps its native tokens (not a second native
+        // erase), though its unsynced page data goes with the profile
         assert!(at("wipe_native(") < at("PENDING_PAGE, std::thread::sleep)") && at("PENDING_PAGE, std::thread::sleep)") < clearing);
         let resume = src.split("pub fn resume_pending(").nth(1).unwrap().split("\n}\n").next().unwrap();
         assert!(resume.contains("found_at_start(v.as_ref())") && resume.contains("Found::Page if begin() =>"));

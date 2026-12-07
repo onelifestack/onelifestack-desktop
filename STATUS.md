@@ -3,7 +3,12 @@
 - (1) the bridge's pending mark tries 3 times with no wait on the call's thread; `revoke` shuts the bridge, then erases
   on a thread of its own (an erase resumed at start stays in setup(), before the consent ask); (2) a reload while
   "Finishing…" is shown puts the text back (`on_page_load` → `revoke::page_loaded`); (3) a failed switch to "page only"
-  whose mark can't be deleted keeps the app locked until either works (`settle_mark`). **Not seen on Windows.**
+  whose mark can't be deleted keeps the app locked until either works (`settle_mark`, on the mark as read back).
+  **"Page only"** keeps the native sign-in (tokens) at the next start, but that start clears the WebView profile
+  again: page data of a sign-in made since that hasn't synced is lost.
+- Review of PR #38: the "Finishing…" flag is decided under one lock (only the erase's thread sets it); while the bridge
+  is shut the window refuses the app's pages and a load of one goes back to `about:blank`; an answer arriving during
+  an erase stores no token, pairing or device id. **Not seen on Windows.**
 - SPA → onelifestack-app develop 3b364f21 (#792/#793: the web app erases on `device_unlinked`; the page never gets
   one from the bridge, test `the_page_never_gets_device_unlinked`).
 ## Issue #29: erase only on 401 `device_unlinked` (your rule, 2026-12-05; server signal onelifestack-app #791)
