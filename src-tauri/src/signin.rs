@@ -339,6 +339,18 @@ struct TokenAnswer {
 #[derive(Deserialize)]
 struct ErrorAnswer {
     error: Option<String>,
+    /// a problem detail's code (`device_unlinked`, onelifestack-app #791)
+    code: Option<String>,
+}
+
+/// The problem code the server answers (401) to every call and refresh of a sign-in whose device was unlinked from
+/// another device (onelifestack-app #791, API.md Errors). A sign-out, a password change or "sign out everywhere" answer
+/// a plain 401 (a refresh: 400 `invalid_grant`), and this computer unlinking itself does too.
+pub const DEVICE_UNLINKED: &str = "device_unlinked";
+
+/// Whether an answer is the server's 401 `device_unlinked`.
+pub fn is_device_unlinked(status: u16, body: &[u8]) -> bool {
+    status == 401 && serde_json::from_slice::<ErrorAnswer>(body).ok().and_then(|e| e.code).as_deref() == Some(DEVICE_UNLINKED)
 }
 
 /// Why a call to the token endpoint gave no tokens.
@@ -346,6 +358,9 @@ struct ErrorAnswer {
 pub enum TokenError {
     /// accounts refused the grant itself (`invalid_grant`): the code or the refresh token is dead
     InvalidGrant,
+    /// this computer's device was unlinked from another device (401 `device_unlinked`): the sign-in is over, and this
+    /// computer's data is erased (revoke.rs) unless it signed out here
+    DeviceUnlinked,
     /// any other answer from accounts (with its `error`, or the status)
     Refused(String),
     /// accounts can't answer now (a 5xx with no error code): try again later
@@ -393,6 +408,9 @@ pub async fn token_request(client: &reqwest::Client, accounts: &Url, form: &[(&s
     let status = res.status();
     let body = res.bytes().await.map_err(|_| TokenError::NoAnswer)?;
     if !status.is_success() {
+        if is_device_unlinked(status.as_u16(), &body) {
+            return Err(TokenError::DeviceUnlinked);
+        }
         let e = serde_json::from_slice::<ErrorAnswer>(&body).ok().and_then(|e| e.error);
         return Err(match e.as_deref() {
             Some("invalid_grant") => TokenError::InvalidGrant,
@@ -440,6 +458,7 @@ pub async fn sign_in_with(
     ];
     token_request(client, accounts, &form, None, now_secs()).await.map_err(|e| match e {
         TokenError::InvalidGrant => SignInError::Refused("invalid_grant".into()),
+        TokenError::DeviceUnlinked => SignInError::Refused(DEVICE_UNLINKED.into()),
         TokenError::Refused(r) => SignInError::Refused(r),
         TokenError::Network | TokenError::NoAnswer => SignInError::Refused("network".into()),
     })
@@ -474,6 +493,10 @@ pub struct AccountStatus {
 #[tauri::command]
 pub async fn account_sign_in(app: tauri::AppHandle, bridge: tauri::State<'_, crate::bridge::Bridge>) -> Result<AccountStatus, String> {
     use tauri_plugin_opener::OpenerExt;
+    // no new sign-in until an erase is done (issue #36 ruling 4): its clear would take it, or the old store open again
+    if crate::revoke::wiping() {
+        return Err("refused".into());
+    }
     let account = bridge.signin().cloned().ok_or_else(|| "refused".to_string())?;
     let opener = app.clone();
     let tokens = sign_in(account.accounts(), move |u| opener.opener().open_url(u.as_str(), None::<&str>).map_err(|e| e.to_string()))
@@ -482,6 +505,11 @@ pub async fn account_sign_in(app: tauri::AppHandle, bridge: tauri::State<'_, cra
         eprintln!("sign-in: didn't finish ({e:?})");
         e.code().to_string()
     })?;
+    // an erase started while the browser was open: these tokens aren't kept (nobody holds them, so the session ends)
+    if crate::revoke::wiping() {
+        bridge.end_session_soon(tokens.access);
+        return Err("refused".into());
+    }
     // signed in before (a sign-in that still held a token): that session ends now, so it doesn't stay listed
     let before = account.held_access();
     if !account.signed_in_with(tokens) {

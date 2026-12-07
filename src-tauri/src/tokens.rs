@@ -331,8 +331,7 @@ pub fn device_store(base: &Url) -> Box<dyn TokenStore> {
 }
 
 /// The Credential Manager target of this computer's device id on a server (`com.onelifestack.desktop/device-id/<origin>`):
-/// not a secret, kept beside the token; no decision rests on it: a device no longer on the list erases nothing here
-/// (bridge.rs).
+/// not a secret, kept beside the token; an unlink is judged on it (bridge.rs, issue #29).
 pub fn device_id_target(base: &Url) -> String {
     format!("{}device-id/{}", prefix(), base.origin().ascii_serialization())
 }
@@ -351,9 +350,29 @@ pub fn device_id_store(base: &Url) -> Box<dyn TokenStore> {
 }
 
 /// The Credential Manager target of the account this computer's device was registered with
-/// (`com.onelifestack.desktop/device-account/<origin>`): not a secret; only kept, no decision rests on it.
+/// (`com.onelifestack.desktop/device-account/<origin>`): not a secret; an unlink is judged only when it is the account
+/// signed in.
 pub fn paired_account_target(base: &Url) -> String {
     format!("{}device-account/{}", prefix(), base.origin().ascii_serialization())
+}
+
+/// The Credential Manager target of the self sign-out mark (`com.onelifestack.desktop/signed-out-here/<origin>`): the
+/// device id this computer itself unlinked or signed out from (issue #29). Not a secret.
+pub fn signed_out_here_target(base: &Url) -> String {
+    format!("{}signed-out-here/{}", prefix(), base.origin().ascii_serialization())
+}
+
+/// The self sign-out mark's slot: Credential Manager on Windows (so it outlives a crash), memory elsewhere.
+pub fn signed_out_here_store(base: &Url) -> Box<dyn TokenStore> {
+    #[cfg(windows)]
+    {
+        Box::new(PersistentTokenStore::load(CredentialManager, signed_out_here_target(base)))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = base;
+        Box::new(MemoryTokenStore::default())
+    }
 }
 
 /// The Credential Manager target of the account's refresh token (`com.onelifestack.desktop/refresh/<accounts origin>`):
@@ -376,11 +395,11 @@ pub fn refresh_store(accounts: &Url) -> Box<dyn TokenStore> {
 }
 
 /// Whether a target is a leftover of an earlier lab run (issue #19): under the app's own [`TARGET_PREFIX`], a bare
-/// token, `device-id/`, `device-account/` or `refresh/` target whose server is `http://127.0.0.1:<port>` or
+/// token, `device-id/`, `device-account/`, `refresh/` or `signed-out-here/` target whose server is `http://127.0.0.1:<port>` or
 /// `http://localhost:<port>`. Settings and every other target are never leftovers.
 pub fn is_loopback_leftover(target: &str) -> bool {
     let Some(rest) = target.strip_prefix(TARGET_PREFIX) else { return false };
-    let origin = ["device-id/", "device-account/", "refresh/"].iter().find_map(|p| rest.strip_prefix(p)).unwrap_or(rest);
+    let origin = ["device-id/", "device-account/", "refresh/", "signed-out-here/"].iter().find_map(|p| rest.strip_prefix(p)).unwrap_or(rest);
     let Some(port) = origin.strip_prefix("http://127.0.0.1:").or_else(|| origin.strip_prefix("http://localhost:")) else {
         return false;
     };
@@ -399,7 +418,13 @@ pub fn sweep_leftovers(vault: &dyn Vault, run_prefix: &str, targets: &[String], 
         .iter()
         .flat_map(|k| {
             let origin = k.origin().ascii_serialization();
-            [origin.clone(), format!("device-id/{origin}"), format!("device-account/{origin}"), format!("refresh/{origin}")]
+            [
+                origin.clone(),
+                format!("device-id/{origin}"),
+                format!("device-account/{origin}"),
+                format!("refresh/{origin}"),
+                format!("signed-out-here/{origin}"),
+            ]
         })
         .collect();
     let ours = |t: &str| t.strip_prefix(TARGET_PREFIX).is_some_and(|rest| kept.iter().any(|k| k == rest));
@@ -635,6 +660,7 @@ mod tests {
             "com.onelifestack.desktop/http://localhost:8080",
             "com.onelifestack.desktop/device-id/http://localhost:1",
             "com.onelifestack.desktop/refresh/http://127.0.0.1:49677",
+            "com.onelifestack.desktop/signed-out-here/http://127.0.0.1:49676",
         ] {
             assert!(is_loopback_leftover(t), "{t}");
         }
@@ -642,6 +668,7 @@ mod tests {
             "com.onelifestack.desktop/https://homelab.tail38d2ad.ts.net:8445",
             "com.onelifestack.desktop/device-id/https://homelab.tail38d2ad.ts.net:8445",
             "com.onelifestack.desktop/refresh/https://homelab.tail38d2ad.ts.net:8447",
+            "com.onelifestack.desktop/signed-out-here/https://homelab.tail38d2ad.ts.net:8445",
             "com.onelifestack.desktop/settings/tracking",
             "com.onelifestack.desktop/settings/ignored-apps",
             "com.onelifestack.desktop/settings/paused-until",
@@ -672,8 +699,10 @@ mod tests {
             "com.onelifestack.desktop/http://127.0.0.1:5000",
             "com.onelifestack.desktop/device-id/http://127.0.0.1:5000",
             "com.onelifestack.desktop/refresh/http://127.0.0.1:5001",
+            "com.onelifestack.desktop/signed-out-here/http://127.0.0.1:5000",
         ];
         let gone = [
+            "com.onelifestack.desktop/signed-out-here/http://127.0.0.1:49676",
             "com.onelifestack.desktop/device-id/http://127.0.0.1:49676",
             "com.onelifestack.desktop/device-account/http://127.0.0.1:49676",
             "com.onelifestack.desktop/http://localhost:3000",

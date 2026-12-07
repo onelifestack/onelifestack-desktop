@@ -29,7 +29,8 @@ test("the fake accounts rotates the refresh token and refuses an old one", async
   }
 });
 
-test("an unlink from another device ends this computer's sign-in: its tokens get 401, its refresh invalid_grant", async () => {
+test("an unlink from another device ends this computer's sign-in: its tokens and its refresh get 401 device_unlinked", async () => {
+  // onelifestack-app #791 (API.md Errors): the exact problem detail, on every call and on the refresh
   const s = await signInServers();
   try {
     const { body } = await refresh(s, "lab-refresh-1");
@@ -37,10 +38,16 @@ test("an unlink from another device ends this computer's sign-in: its tokens get
     assert.equal(reg.current, true);
     s.unlink(reg.id);
     assert.deepEqual(s.devices, []);
-    assert.equal((await call(s, "GET", "/api/auth/me", body.access_token)).status, 401);
-    assert.equal((await call(s, "GET", "/api/devices", body.access_token)).status, 401);
-    assert.equal((await refresh(s, body.refresh_token)).body.error, "invalid_grant");
-    assert.equal(s.seen.invalidGrants, 1);
+    for (const path of ["/api/auth/me", "/api/devices", "/api/everyday/changes?after=0"]) {
+      const r = await call(s, "GET", path, body.access_token);
+      assert.equal(r.status, 401, path);
+      assert.equal(r.headers.get("content-type"), "application/problem+json", path);
+      assert.deepEqual(await r.json(), { status: 401, title: "Unauthorized", code: "device_unlinked", detail: "This device was unlinked from your account" }, path);
+    }
+    const again401 = await refresh(s, body.refresh_token);
+    assert.deepEqual([again401.status, again401.body.code], [401, "device_unlinked"]);
+    assert.equal(s.seen.invalidGrants, 0);
+    assert.ok(s.seen.unlinkedAnswers >= 4);
     // signed in again (a fresh refresh token): its access token works and it registers anew
     const fresh = await refresh(s, s.expectedRefresh());
     assert.equal(fresh.status, 200);
@@ -48,6 +55,32 @@ test("an unlink from another device ends this computer's sign-in: its tokens get
     const again = await (await call(s, "POST", "/api/devices", fresh.body.access_token, { kind: "desktop" })).json();
     assert.notEqual(again.id, reg.id);
     assert.deepEqual(s.registered, [reg.id, again.id]);
+  } finally {
+    s.close();
+  }
+});
+
+test("this computer's own unlink ends its sign-in with a plain 401 and invalid_grant, as the real server does", async () => {
+  // issue #29, #791: DELETE /api/devices/{id} from the device's own session (a self-delete) leaves no reason: a plain
+  // 401 with no body, and the refresh's invalid_grant; never device_unlinked
+  const s = await signInServers();
+  try {
+    const { body } = await refresh(s, "lab-refresh-1");
+    const reg = await (await call(s, "POST", "/api/devices", body.access_token, { kind: "desktop" })).json();
+    assert.equal((await call(s, "DELETE", `/api/devices/${reg.id}`, body.access_token)).status, 204);
+    assert.deepEqual([s.devices, s.seen.unlinks], [[], 1]);
+    const me = await call(s, "GET", "/api/auth/me", body.access_token);
+    assert.deepEqual([me.status, await me.text()], [401, ""]);
+    assert.equal((await refresh(s, body.refresh_token)).body.error, "invalid_grant");
+    assert.equal(s.seen.unlinkedAnswers, 0);
+    // the app's session end afterwards is counted as tried (its token is refused)
+    assert.equal((await call(s, "DELETE", "/api/auth/session", body.access_token)).status, 401);
+    assert.equal(s.seen.endTries, 1);
+    // an unknown id unlinks nothing and ends nothing
+    const fresh = await refresh(s, s.expectedRefresh());
+    assert.equal((await call(s, "DELETE", "/api/devices/lab-dev-none", fresh.body.access_token)).status, 204);
+    assert.equal((await call(s, "GET", "/api/auth/me", fresh.body.access_token)).status, 200);
+    assert.equal(s.seen.unlinks, 1);
   } finally {
     s.close();
   }
@@ -65,6 +98,27 @@ test("the page's session end makes accounts refuse the refresh token it had, and
   }
 });
 
+test("signed out everywhere: a plain 401 and invalid_grant; the device stays listed", async () => {
+  const s = await signInServers();
+  try {
+    const { body } = await refresh(s, "lab-refresh-1");
+    await call(s, "POST", "/api/devices", body.access_token, { kind: "desktop" });
+    s.endEverywhere();
+    const me = await call(s, "GET", "/api/auth/me", body.access_token);
+    assert.deepEqual([me.status, await me.text()], [401, ""]);
+    assert.equal((await refresh(s, body.refresh_token)).body.error, "invalid_grant");
+    assert.equal(s.devices.length, 1);
+    assert.equal(s.seen.unlinkedAnswers, 0);
+    // an unlink from elsewhere after that still answers the new sign-in's refresh with device_unlinked
+    const fresh = await refresh(s, s.expectedRefresh());
+    s.unlink(s.devices[0].id);
+    const r = await refresh(s, fresh.body.refresh_token);
+    assert.deepEqual([r.status, r.body.code], [401, "device_unlinked"]);
+  } finally {
+    s.close();
+  }
+});
+
 test("the three lab scripts run the shared journey, and wincheck no longer expects the unlink wipe", () => {
   for (const f of ["installcheck.mjs", "wincheck.mjs", "accountcheck.mjs"]) {
     assert.ok(readFileSync(join(lab, f), "utf8").includes("await signInJourney({"), f);
@@ -74,6 +128,13 @@ test("the three lab scripts run the shared journey, and wincheck no longer expec
   assert.ok(!w.includes("sync.unlink("));
   // the old journey runs only when asked by name
   assert.ok(w.includes("if (labExe && vaultEra && !only4)") && w.includes("if (labExe && vaultEra && existsSync(labExe))"));
+  // issue #29: a Sign out here and a plain 401 keep the data; device_unlinked erases it with no sign-in, and an erase
+  // cut short resumes at start
   const j = readFileSync(join(lab, "signinlab.mjs"), "utf8");
-  assert.ok(j.includes("unlinked from another device: asked to sign in again, nothing erased (no wipe, no Welcome)"));
+  assert.ok(j.includes("Sign out then sign in again erases nothing on this computer"));
+  assert.ok(j.includes("signed out everywhere (a plain 401, then invalid_grant): it asks to sign in again and erases nothing"));
+  assert.ok(j.includes("signed in and offline: nothing is erased"));
+  assert.ok(j.includes("device_unlinked erases this computer's data"));
+  assert.ok(j.includes("an erase cut short before its page clear resumes at start"));
+  assert.ok(!j.includes("its 401 asks to sign in again and erases nothing yet"), "the journey still waits for a sign-in to erase");
 });

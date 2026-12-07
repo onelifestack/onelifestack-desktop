@@ -24,8 +24,9 @@
 // (onelifestack-wellbeing-lab-user) and registers this computer once as a desktop; it then signs out as the page does
 // (DELETE /api/devices/<id>, POST /api/auth/logout); a fourth open with a fresh refresh token: signed in again, a second
 // registration, and the store and a marker in localStorage are still there (Sign out erases nothing on this computer);
-// then unlinked from another device: asked to sign in again, nothing erased, registered again after a sign-in (issue #28
-// M5; the journey lives in lab/signinlab.mjs, shared with wincheck --lab and accountcheck).
+// then signed out everywhere (a plain 401: nothing erased), offline (nothing erased), unlinked from another device while
+// away (back online, 401 device_unlinked erases this computer's data with no sign-in), and an erase cut short resumes
+// at start (issue #29; the journey lives in lab/signinlab.mjs, shared with wincheck --lab and accountcheck).
 // All of these use a scratch webview profile. Never the snapshot, never the app's own targets; nothing signs up anywhere.
 // It refuses to start when OneLifeStack or My Digital Well Being is installed for this Windows user already (the
 // owner's own install is never touched). The apps it opens use a scratch webview profile, except the copy the installer

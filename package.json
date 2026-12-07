@@ -13,6 +13,7 @@
     "installcheck": "node lab/installcheck.mjs",
     "test:js": "node --test lab/js/desktop.test.mjs lab/js/creds.test.mjs lab/js/bridge.test.mjs lab/js/signinlab.test.mjs",
     "accountcheck": "node lab/accountcheck.mjs",
+    "contractcheck": "node lab/contractcheck.mjs",
     "probe:hidden": "node lab/probe-hidden.mjs"
   },
   "devDependencies": { "@tauri-apps/cli": "2.13.0" }

@@ -3,8 +3,10 @@
 // prefix and a scratch webview profile:
 // 1. WebAssembly runs under the window's CSP (review fix 1: 'wasm-unsafe-eval', which sql.js needs);
 // 2. the sign-in journey of lab/signinlab.mjs: a planted (made-up) refresh token signs it in and outlives a restart; the
-//    page registers this computer; its Sign out erases nothing; unlinked from another device, it asks to sign in again,
-//    erases nothing and registers again.
+//    page registers this computer; its Sign out erases nothing; signed out everywhere (a plain 401) it asks to sign in
+//    and erases nothing; offline nothing is erased; unlinked from another device while away, its refresh answers 401
+//    device_unlinked (onelifestack-app #791) and this computer's data is erased with no sign-in (WebView2's real clear);
+//    an erase cut short before the clear resumes at start (issue #29, owner decision 2026-12-05).
 // Usage: npm run accountcheck -- <debug exe>   (default target/debug/onelifestack-desktop.exe)
 // Nothing signs in, signs up or calls anywhere real: the servers are on 127.0.0.1, and every target is under the lab's
 // prefix, deleted at the end. The vault-era journey this script once ran (password sign-up, recovery code) is gone

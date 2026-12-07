@@ -17,6 +17,11 @@ pub enum Nav {
     Block,
 }
 
+/// The app's start page, on its own origin (the only one the window shows).
+pub fn app_start() -> Url {
+    Url::parse(if cfg!(windows) { "http://tauri.localhost/" } else { "tauri://localhost/" }).expect("the app's start page")
+}
+
 /// The app's own origin: `http://tauri.localhost` on Windows (Tauri's default, no https scheme), `tauri://localhost`
 /// elsewhere. `about:blank` is the webview's own empty page.
 pub fn is_app(url: &Url) -> bool {
@@ -132,6 +137,8 @@ mod tests {
 
     #[test]
     fn the_app_itself_loads_in_the_window() {
+        // the erase's start page (revoke.rs) is the app's own
+        assert!(is_app(&app_start()) && app_start().path() == "/");
         let app: &[&str] = if cfg!(windows) { &["http://tauri.localhost/", "http://tauri.localhost/welcome?x=1"] } else { &["tauri://localhost/", "tauri://localhost/welcome"] };
         for s in app.iter().chain(&["about:blank"]) {
             assert_eq!(decide(&u(s)), Nav::Allow, "{s}");

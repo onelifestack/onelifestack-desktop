@@ -1,36 +1,32 @@
-# Status (2026-12-06)
+# Status (2026-12-07)
+## Issue #29: erase only on 401 `device_unlinked` (your rule, 2026-12-05; server signal onelifestack-app #791)
+- **Erases:** any call or refresh carrying this computer's sign-in (and the app's own `/api/auth/me`) answered 401
+  `device_unlinked`, unless a Sign out here marked the device (`signed-out-here/<server>`) or a sign-out is on its way.
+  Then: WebView2's `ClearBrowsingDataAll` (page off on `about:blank` first), every token, device id, `screen-time.bin`
+  and `.bin.unreadable`, tracking settings, open-file copies. That answer never reaches the page.
+- **Erases nothing:** a plain 401 (sign in again), a refresh's 400 `invalid_grant`, any 404, a device missing from the
+  list. **By contract (#36 ruling 6):** a plain 401 now and an unlink later erases only if a call or refresh carrying
+  this computer's sign-in then gets `device_unlinked`; signed out with nothing held, the computer never hears of it.
+- **#36 (review of PR #35):** (1) judged → `erase-pending` kept → tokens deleted → erase, on every path (the refresh no
+  longer deletes its token itself); (2) the mark is tried 3 times; not kept, the erase goes on and a dialog says it may
+  need repeating; (3) the clear asks the controller's CoreWebView2 and retries (0.5→8 s) within 30 s, on its own
+  thread; (4) not cleared in 30 s: locked, never the start page: the bridge stays shut, no sign-in, the window says
+  "Finishing removing this computer's data, try again shortly", retried every 60 s and at the next start; (5) a
+  `device_unlinked` that erases nothing (Sign out here) reaches the page as a plain 401 problem (also a token replaced
+  meanwhile, a little wider than the ruling). **Accepted (ruling 7):** the race the review named #7, kept as is (its
+  text wasn't readable from this worker). The "Finishing…" screen and the dialog: **not seen in a window**.
+- **Checked against the server's code** at the pin (`npm run contractcheck`). The real server itself was not run.
 ## Issue #30: the one-time import of the old screen time
-- SPA → onelifestack-app develop 28d130ad (import card #790, `device_unlinked` #791). The card reads the old vault
-  IndexedDB (same origin), unlocks it in the page, first pulls through `/api/devices` + `/api/everyday/` (bridged
-  already). Read, not run: the web diff between the pins adds no new API path, worker or native call.
-- **Not run, by hand on a clean Windows user** (installcheck has no vault journey): 0.1.2 with screen time → this
-  build → sign in → card → recovery code → history, no card after restart. WebAuthn PRF in WebView2: **not checked**.
-- `device_unlinked` (server only at this pin; the page doesn't act on it): native still signs out only on `invalid_grant`.
+- SPA → onelifestack-app develop 28d130ad (import card #790, `device_unlinked` #791); no new API path or native call.
+- **Not run, by hand on a clean Windows user:** 0.1.2 with screen time → this build → sign in → card → recovery code →
+  history, no card after restart. WebAuthn PRF in WebView2: **not checked**.
 ## Issue #28 (review fixes for PR #27; with it, closes #26)
-- **I1, signed-out usage kept:** the tracker's outbox waits in `screen-time.bin` in the app's local data folder,
-  encrypted for this Windows user (DPAPI); written once a minute when it changed, at a take, at Quit and at a Windows
-  shutdown, deleted when empty. The next start reads it back; a sign-in nudges the page again. Test: record, restart,
-  sign in, delivered. A lab build keeps its own file (`screen-time-com-onelifestack-desktop-lab.bin`), deleted with
-  the lab's targets. A write that fails removes the old copy (else hours the page took could come back as new); a copy
-  that can't be read is set aside (`.bin.unreadable`), never deleted. A batch the page took but didn't ack comes back
-  under its id, which the page skips (it keeps the last id it stored). **Limit:** what waited goes to whichever account
-  signs in next on this computer.
-- **I2, old copy still running:** the hook now also runs before install: it waits up to 10 s for 0.1.2's exe, then
-  (silent or `/P` update: at once; by hand: after an OK) closes it through Restart Manager, or stops the setup. If the
-  old exe still can't go after install, its shortcuts and autostart value go anyway. Both builds' exe is
-  `onelifestack-desktop.exe` (test). **The hook has passed its source test only; see Checks for the build.**
-- **M1:** `/api/everyday/` counts as sync. With the account's token, a 401 ends the sign-in only when accounts refuses
-  the refresh (`invalid_grant`); a fresh token refused again reaches the page and the sign-in stays (p1c's open item).
-- **M2:** a new device from the list takes the signed-in account. **M3/M4:** result pages in Classic; new name. 410
-  `claimer_gone` reaches the page untouched (test).
-- **M5:** `lab/signinlab.mjs` holds the sign-in journey (planted refresh token, restart, register, Sign out, then an
-  unlink from another device: asked to sign in again, nothing erased, registered again). installcheck
-  (`--signin-exe`), wincheck `--lab` and accountcheck all run it; `npm run test:js` tests its fake servers. **Not
-  ported** (no screens to check against): the old `--lab` journey's recovery file, toasts in Action Center, ended
-  session, another account, Quit's last take and relay checks; `--vault-era` keeps it, failing at the password step.
-- **Refresh reuse (accounts' 30 s window):** racing refreshes share one call; a lost reply (no answer, or a 5xx with
-  no code such as a proxy's 504) is sent again after 0.5 s, inside the window (10 s timeout). **Limit:** accounts unreachable for longer than ~30 s right after a
-  rotation it applied ends the sign-in (the retried old token is refused).
+- **I1:** signed-out usage waits in `screen-time.bin` (DPAPI, this Windows user), read back at start. **Limit:** it goes
+  to whichever account signs in next here. **I2:** the hook waits ≤ 10 s for 0.1.2's exe, then closes it (Restart
+  Manager) or stops the setup; source test only. **M1:** `/api/everyday/` is sync. **M2:** a new device from the list
+  takes the signed-in account. **M5:** `lab/signinlab.mjs` is the shared sign-in journey.
+- **Refresh reuse:** racing refreshes share one call; a lost reply is sent again after 0.5 s. **Limit:** accounts
+  unreachable for over ~30 s right after a rotation it applied ends the sign-in. **410 `claimer_gone`** reaches the page.
 ## Phase 2c (0.3.0): the desktop app becomes My Digital Well Being
 - **Not run, and it gates every 0.3.0 installer:** the update proof (0.1.2 → 0.3.0, `installcheck`). It needs a
   Windows user that has never had the app, signed in interactively (the app opens a window), with the 0.1.2 setup, the
@@ -45,30 +41,30 @@
 - **Renamed install:** `hooks.nsh` removes the old copy after install (exe, uninstaller file never run, shortcuts,
   uninstall entry, autostart value), never a folder tree or app data. A taskbar pin of the old app breaks.
 - The old vault's screen time is kept, never moved natively; the page's one-time import (#30) brings it over.
-- **Your call: no native wipe.** Nothing native erases; a lost computer is not wiped when you unlink it.
 - API base stays the homelab snapshot (`:8445`). Offline: `olsnetwork` → "Offline · showing what's on this computer".
 - **Known limits:** accounts down: not re-checked in a window. Toast press with the new name: not checked (Windows
   notifications are off for the app on this computer).
 ## Phase 1c (0.2.0): sign in once through accounts in the browser
 - PKCE S256 + loopback (`signin.rs`), refresh token in Credential Manager, access token in memory, one refresh at a
-  time (`account.rs`). Only `invalid_grant` signs out. Password sign-ins are refused (404 `sign_in_in_browser`).
+  time (`account.rs`). Only `invalid_grant` (and 401 `device_unlinked`) signs out. Password sign-ins are refused (404 `sign_in_in_browser`).
 - **Open:** a 401 retry resends a POST body; a 401 on a fresh token's retry still reaches the page; absolute-URL calls
   with no page bearer get no account token; the dead stand-in path is not checked against the SPA's real sync calls.
 - **Not checked:** real accounts' `/oauth2/authorize` for `ols-desktop`; a browser sign-in.
-## Issue #19 (0.1.2): the lab wrote the owner's tracking answer
-- Debug builds take `OLS_CRED_PREFIX`; lab scripts use `com.onelifestack.desktop.lab/` and delete it after, and delete
-  (and FAIL on) any `com.onelifestack.desktop/settings/*` a run created. **Your call:** that deletes under your prefix.
-- `wincheck/desk.ps1` (desktop-pipeline) still needs `OLS_CRED_PREFIX`.
+- #19 (earlier): lab scripts use `com.onelifestack.desktop.lab/`, delete (and FAIL on) any owner `settings/*` a run made.
 ## Checks
-- 2026-12-06, #30 (`fetch-spa:ps` built 28d130ad into `dist/`): `cargo test --workspace` 225 + 1 passed; clippy clean;
-  `npm run test:js` 41/41. No installer built; no install, update or window run as ompra.
+- 2026-12-07, #36 at 99b3585 (SPA 28d130ad, fetched fresh; as at e87c6fb): clippy `--all-targets -D warnings`
+  clean; `npm run test:js` 43/43; `contractcheck` all passed. **Not run:** cargo test (the new and changed tests
+  compile under clippy but never ran), the lab build, accountcheck and `wincheck --lab` (no exe), the real server.
+  `rustc 1.100.1 (20ddd0171 2026-11-25)`, the only toolchain here, panics building `rustls-native-certs` (cargo test
+  and the `custom-protocol` lab build, retried): `panicked at compiler/rustc_serialize/src/serialize.rs:136:9:
+  assertion failed: bytes[len] == STR_SENTINEL`, query `optimized_mir` for `BufReader<R>::read_exact::{closure#0}`.
+  The installed std is broken; reinstalling it, `rustup update` or a pinned `rust-toolchain.toml` all install under
+  ompra (not allowed): yours to do. Reruns at d8a4476, fa4b697 and 4917bfd (SPA 28d130ad fetched fresh): clippy
+  clean, test:js 43/43, contractcheck passed; cargo test and the `custom-protocol` lab build, same panic, same crate.
+  At 2e872c3 and 5f103f1: `cargo build -p rustls-native-certs` alone, same panic (code unchanged since 99b3585).
+- 2026-12-06: #29 before #791 tests 241 + 1 (no cargo result since); #28 225 + 1, 0.3.0 installer (handed to nobody).
 - Last update proof that ran: 0.1.0 → 0.1.1 (2026-12-02), 7/10, 0 failed, 3 not checked (toasts).
-- 2026-12-06, issue #28 (real SPA 96ef6c23 in `dist/`): `cargo test --workspace` 225 + 1 passed; clippy clean;
-  `npm run test:js` 41/41; `npm run tauri build --bundles nsis` built the 0.3.0 installer with the new hook (makensis
-  accepted it; unsigned, kept here, handed to nobody). Independent review of the diff: no blocking finding; its
-  failed-write, unreadable-copy and 504 points are fixed above.
-- Not run: update proof (above); `wincheck`, `--lab`, accountcheck, installcheck `--signin-exe` (each opens windows
-  beside your live install); `desk gate` (needs approval in worker sessions); CI: not seen from here.
+- Not run: update proof (above); installcheck `--signin-exe`; `desk gate` (needs approval); CI: not seen from here.
 ## Known limits
 - Notifications: Windows' settings decide (Settings > System > Notifications > My Digital Well Being; PR #14).
 - A native toast answered in the window stays in Action Center. Two reminders due at once with the same words: a
