@@ -8,9 +8,10 @@
   copies. The answer never reaches the page. With the mark set, `device_unlinked` only signs out.
 - **Erases nothing:** a plain 401 (sign-out, password change, sign out everywhere: sign in again), a refresh's 400
   `invalid_grant` (sign in again), any 404 (`not_found` is also a missing route), a device missing from the list.
-- **Crash-safe:** kept as `erase-pending` until WebView2's clear says done. A clear silent for 30 s opens the bridge
-  again but leaves the window on `about:blank` (no page writes into a half-cleared profile); a late completion still
-  brings the start page and drops the mark; none: the next start clears. Lab builds clear only their own profile.
+- **Crash-safe:** kept as `erase-pending` until WebView2's clear says done; a clear silent for 30 s ends the erase (the
+  bridge opens, the start page loads, the mark stays) and the next start clears again. Lab builds: own profile only.
+- **Your call (review):** after that timeout the page may load into a half-cleared profile and the next start's clear
+  takes what a sign-in since put there; the other way (blank until WebView2 answers) may stay blank. Kept as is.
 - **Limit (review, not fixed):** quit or crash between the refresh's `device_unlinked` (refresh token deleted) and the
   `erase-pending` write: nothing held will hear `device_unlinked` again, so that computer is not erased.
 - **Checked against the server's code** at the pin (`npm run contractcheck`: exact body, 401 problem+json, the refresh
@@ -61,11 +62,11 @@
 - **Not checked:** real accounts' `/oauth2/authorize` for `ols-desktop`; a browser sign-in.
 - #19 (earlier): lab scripts use `com.onelifestack.desktop.lab/`, delete (and FAIL on) any owner `settings/*` a run made.
 ## Checks
-- 2026-12-07, #29 final (SPA 28d130ad): `npm run test:js` 43/43; `npm run contractcheck` 14/14. **Not run:** cargo
-  test, clippy, the lab build, `wincheck --lab`, accountcheck: this computer's rustc 1.100.1 panics (ICE decoding std's
-  MIR) compiling `rustls-native-certs`, also after `cargo clean`; rustup needs approval here. The last commit's revoke.rs
-  change has not been compiled. Independent review of the #791 change: finding 1 and 3 fixed, 2 is the limit above.
-- 2026-12-06: #29 tests 241 + 1, clippy clean; #28 tests 225 + 1, 0.3.0 installer built (unsigned, handed to nobody).
+- 2026-12-07, #29 with #791 (SPA 28d130ad): clippy clean; `npm run test:js` 43/43; `npm run contractcheck` 14/14.
+  **Not run:** cargo test, the lab build, accountcheck, `wincheck --lab`, the real server: this computer's rustc
+  1.100.1 panics (ICE decoding std's MIR) building `rustls-native-certs`, debug and release, also after `cargo clean`
+  (reinstall the toolchain); rustup and WSL need approval here. Review: lab-prefix guard added; the rest above.
+- 2026-12-06: #29 before #791 tests 241 + 1 (no cargo result since); #28 225 + 1, 0.3.0 installer (handed to nobody).
 - Last update proof that ran: 0.1.0 → 0.1.1 (2026-12-02), 7/10, 0 failed, 3 not checked (toasts).
 - Not run: update proof (above); installcheck `--signin-exe`; `desk gate` (needs approval); CI: not seen from here.
 ## Known limits

@@ -19,9 +19,9 @@
 //!
 //! The lab's fake server (debug builds, `OLS_API_BASE`) erases only what is its own: its tokens, its outbox file and the
 //! page's data in its own scratch profile and its own open-file copies (`lab/open-files`), never the settings, which
-//! this Windows user shares with the real app. An erase whose WebView2 clear hasn't reported back after
-//! [`CLEAR_TIMEOUT`] opens the bridge again but keeps the window on `about:blank` until it does; kept as pending.
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+//! this Windows user shares with the real app. An erase whose WebView2 clear never reports back ends after
+//! [`CLEAR_TIMEOUT`], kept as pending.
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tauri::{AppHandle, Manager};
@@ -29,9 +29,6 @@ use tauri::{AppHandle, Manager};
 /// Set while an erase runs: more 401s and unlinks from calls already on their way change nothing, and the bridge sends
 /// nothing (a call answered now could store a device id or a token after they were forgotten).
 static WIPING: AtomicBool = AtomicBool::new(false);
-
-/// Counts the erases started: a clear's late completion finishes only the erase it belongs to.
-static ERASES: AtomicU64 = AtomicU64::new(0);
 
 /// Whether an erase runs now (the bridge refuses calls meanwhile).
 pub fn wiping() -> bool {
@@ -122,7 +119,6 @@ fn erase(app: &AppHandle, native: bool) {
     if WIPING.swap(true, Ordering::SeqCst) {
         return;
     }
-    let this_erase = ERASES.fetch_add(1, Ordering::SeqCst) + 1;
     if let Some(v) = pending_vault() {
         if let Err(e) = v.write(&pending_target(), if native { PENDING_ALL } else { PENDING_PAGE }) {
             eprintln!("unlinked: keeping the erase as pending: {e}");
@@ -164,27 +160,20 @@ fn erase(app: &AppHandle, native: bool) {
         // open the old store, and the clear must not take what the new page writes
         let back = w.clone();
         let then = move |cleared: bool| finish(Some(&back), home, cleared);
+        // a lab build: another server, or its Credential Manager targets under another prefix (review of #33)
         let lab = crate::bridge::base_override().is_some() || crate::tokens::prefix() != crate::tokens::TARGET_PREFIX;
         if !may_clear_profile(lab, std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_some()) {
             eprintln!("unlinked: a lab build with the app's own profile: its data is not cleared");
             return then(true);
         }
-        // run once: from the clear's completion, however late (unless another erase started since), or as not cleared
-        // when it can't start
-        let done = Once::new(Box::new(move |cleared: bool| {
-            if ERASES.load(Ordering::SeqCst) == this_erase {
-                then(cleared);
-            }
-        }));
-        // WebView2 never calls back (review of #32): the bridge opens again, but the window stays on about:blank, so no
-        // page loads or writes into a profile that may still be clearing (second review of #32); a late completion still
-        // brings the start page and deletes the pending mark; none at all: the next start clears again
+        // run once: from the clear's completion, or as not cleared when it can't start or WebView2 never calls back
+        // (review of #32: the erase would hold the bridge shut until Quit); the pending mark stays for the next start
+        let done = Once::new(Box::new(then));
         let timer = done.clone();
         std::thread::spawn(move || {
             std::thread::sleep(CLEAR_TIMEOUT);
-            if !timer.ran() && ERASES.load(Ordering::SeqCst) == this_erase {
-                WIPING.store(false, Ordering::SeqCst);
-                eprintln!("unlinked: WebView2 hasn't said the clear is done; the window waits on a blank page, the next start clears again");
+            if timer.run(false) {
+                eprintln!("unlinked: WebView2 never said the clear was done; back to the start page, tried again at the next start");
             }
         });
         let on_done = done.clone();
@@ -207,10 +196,6 @@ struct Once(std::sync::Arc<std::sync::Mutex<Option<Then>>>);
 impl Once {
     fn new(f: Then) -> Self {
         Once(std::sync::Arc::new(std::sync::Mutex::new(Some(f))))
-    }
-    /// Whether it ran already.
-    fn ran(&self) -> bool {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).is_none()
     }
     /// Runs it, unless it already ran: true when this call ran it.
     fn run(&self, cleared: bool) -> bool {
@@ -431,18 +416,16 @@ mod tests {
     }
 
     #[test]
-    fn a_late_completion_still_ends_the_erase_once() {
-        // second review of #32: the timeout only opens the bridge again (the window stays on about:blank); the clear's
-        // completion, however late, ends the erase (the start page; the pending mark goes when cleared), and only once
+    fn the_end_of_the_clear_runs_once_whoever_comes_first() {
+        // the completion and the timeout race: the first one ends the erase (clears WIPING, keeps or deletes the
+        // pending mark), the other does nothing
         let runs = Arc::new(Mutex::new(Vec::new()));
         let r = runs.clone();
         let done = Once::new(Box::new(move |cleared| r.lock().unwrap().push(cleared)));
         let timer = done.clone();
-        assert!(!timer.ran(), "the timeout finds the erase not ended");
-        assert!(done.run(true), "the late completion didn't end the erase");
-        assert!(timer.ran());
-        assert!(!done.run(false), "the end ran twice");
-        assert_eq!(*runs.lock().unwrap(), vec![true], "a late clear that is done must still delete the pending mark");
+        assert!(timer.run(false), "the timeout came first");
+        assert!(!done.run(true), "the late completion ran again");
+        assert_eq!(*runs.lock().unwrap(), vec![false], "the pending mark must stay: the clear isn't known done");
         assert!(CLEAR_TIMEOUT >= Duration::from_secs(10) && CLEAR_TIMEOUT <= Duration::from_secs(60));
     }
 
@@ -476,14 +459,10 @@ mod tests {
         let clear = src.split("#[cfg(windows)]\nfn clear_page_data").nth(1).unwrap();
         assert!(clear.contains("ClearBrowsingDataCompletedHandler::create") && clear.contains("run(&on_done, r.is_ok())"));
         assert!(clear.contains("run(&then, false)"), "a clear that can't start leaves the erase pending");
-        // review of #32: a completion that never comes opens the bridge again after CLEAR_TIMEOUT (WIPING no longer
-        // sticks); second review: it loads no page into a profile that may still be clearing and ends nothing, so a late
-        // completion still brings the start page and deletes the pending mark, unless another erase started since
-        let timer = body.split("let timer = done.clone();").nth(1).unwrap().split("});").next().unwrap();
-        assert!(timer.contains("std::thread::sleep(CLEAR_TIMEOUT)") && timer.contains("!timer.ran()") && timer.contains("WIPING.store(false"));
-        assert!(!timer.contains("navigate") && !timer.contains(".run("), "the timeout left about:blank or ended the erase");
-        assert!(body.matches("ERASES.load(Ordering::SeqCst) == this_erase").count() == 2 && body.contains("then(cleared);"));
-        assert!(body.contains("done.run(false);"), "a clear that can't start ends the erase as not cleared");
+        // review of #32: a completion that never comes ends the erase after CLEAR_TIMEOUT, as not cleared (pending kept)
+        let timer = body.split("let timer = done.clone();").nth(1).unwrap();
+        assert!(timer.contains("std::thread::sleep(CLEAR_TIMEOUT)") && timer.contains("timer.run(false)"));
+        assert!(body.contains("let done = Once::new(Box::new(then));") && body.contains("done.run(false);"));
         assert!(body.contains("base_override().is_some()"), "the lab keeps the user's settings");
         // a lab build by its Credential Manager prefix alone never clears the real app's profile either
         assert!(body.contains("crate::tokens::prefix() != crate::tokens::TARGET_PREFIX"));

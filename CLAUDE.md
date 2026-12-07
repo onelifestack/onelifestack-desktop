@@ -73,8 +73,7 @@ Classic (white, blue `#1a73e8`, dark follows Windows). `desktop-pipeline` skill,
   (`cargo build -p onelifestack-desktop --features custom-protocol`); `npm run installcheck -- ... --signin-exe <debug
   exe>` checks the sign-in outlives a restart (lab prefix, fake accounts); `npm run test:js` tests `desktop.js`.
   `--lab`, accountcheck and installcheck `--signin-exe` share `lab/signinlab.mjs` (fake accounts with #791's answers); wincheck
-  `--vault-era` is the old, unported password journey (STATUS.md). `npm run contractcheck` (after fetch-spa) checks the
-  `device_unlinked` answer the code and the lab fake use against the pinned server's source.
+  `--vault-era` is the old, unported password journey (STATUS.md); `npm run contractcheck`: #791's answer vs the pin.
 - `desk gate --no-build` from desktop-pipeline: the kit, app.json/tokens, commit-email and typecheck/vitest checks don't
   apply (no kit, no own React code, OneLifeStack identity); the rest do (drag and drop, per-user NSIS, one copy, pinned
   actions, read-only token, STATUS/CLAUDE length, no tracked secrets). Its "unsafe-eval" and `core:default` rules do
