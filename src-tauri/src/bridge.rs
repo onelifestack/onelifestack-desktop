@@ -31,8 +31,9 @@
 //! any sign-out call goes out, the bridge keeps that id as "signed out here" (the self sign-out mark, Credential
 //! Manager, so a crash between the unlink and the logout still counts); while the mark is set, or a sign-out of this
 //! computer is on its way, a `device_unlinked` only signs out. The answer that started the erase never reaches the page
-//! (it fails as "network"). The mark goes when another device id is learnt, when the device is seen still there after
-//! the sign-out, and with the erase.
+//! (it fails as "network"); one that started none reaches it as a plain 401 (issue #36 ruling 5: the web app erases on
+//! `device_unlinked`). An erase is kept as pending before any token goes (ruling 1). The mark goes when another device
+//! id is learnt, when the device is seen still there after the sign-out, and with the erase.
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -1475,9 +1476,25 @@ impl Bridge {
                 }
             }
         }
+        // a device_unlinked that started no erase (a Sign out here: the mark, or one on its way; or a token replaced
+        // meanwhile) reaches the page as a plain 401: the web app erases its own data on device_unlinked, and only the
+        // native side decides an erase here (issue #36 ruling 5, review #5)
+        let (bytes, headers) = if status == reqwest::StatusCode::UNAUTHORIZED && crate::signin::is_device_unlinked(401, &bytes) {
+            plain_401(headers)
+        } else {
+            (bytes, headers)
+        };
         let (bytes, headers) = redact_values(&bytes, headers, &self.secrets());
         Ok(ApiResponse { status: status.as_u16(), headers, body: B64.encode(&bytes) })
     }
+}
+
+/// The plain 401 the page gets for a `device_unlinked` the bridge didn't erase on: a problem detail with no code, the
+/// answer's other headers kept.
+fn plain_401(headers: Vec<(String, String)>) -> (Vec<u8>, Vec<(String, String)>) {
+    let mut headers: Vec<(String, String)> = headers.into_iter().filter(|(k, _)| k != "content-type").collect();
+    headers.push(("content-type".into(), "application/problem+json".into()));
+    (br#"{"status":401,"title":"Unauthorized"}"#.to_vec(), headers)
 }
 
 /// The old ways to sign in with a password through the page (plan p1c: this computer signs in through the browser):
@@ -2835,6 +2852,11 @@ mod tests {
     /// API.md Errors).
     const UNLINKED: &[u8] = br#"{"status":401,"title":"Unauthorized","code":"device_unlinked","detail":"This device was unlinked from your account"}"#;
 
+    /// A 401 the page reads as a plain sign-out: no `device_unlinked` in it (issue #36 ruling 5).
+    fn plain_401_for_the_page(r: &ApiResponse) -> bool {
+        r.status == 401 && !String::from_utf8_lossy(&B64.decode(&r.body).unwrap()).contains("device_unlinked")
+    }
+
     #[test]
     fn device_unlinked_on_a_call_erases() {
         // issue #29 (owner decision 2026-12-05, #791): any call carrying this computer's sign-in (sync's token, the page's
@@ -2893,6 +2915,9 @@ mod tests {
             let r = run(b.send(req("GET", "/api/devices", &[], None))).unwrap();
             assert_eq!(r.status, status, "{}", String::from_utf8_lossy(answer));
             assert_eq!(erased.load(Ordering::SeqCst), 0, "{status} {}", String::from_utf8_lossy(answer));
+            if answer == UNLINKED {
+                assert!(plain_401_for_the_page(&r), "device_unlinked on nothing of this computer's reached the page");
+            }
             assert_eq!(s.ids.get().as_deref(), Some("dev-this"));
         }
     }
@@ -2932,13 +2957,20 @@ mod tests {
     #[test]
     fn device_unlinked_after_a_sign_out_here_erases_nothing() {
         // the self sign-out mark is set (the page's Sign out unlinked this device): a device_unlinked only signs out, as
-        // a plain 401 does; the answer reaches the page
+        // a plain 401 does. Issue #36 ruling 5 (review #5; this replaces "the answer reaches the page"): the page gets a
+        // plain 401, never device_unlinked, which the web app on develop would take as its own erase
         let f = fake(vec![(401, UNLINKED.to_vec())]);
         let s = Stores::paired("u-paired");
         s.mark.set(Some("dev-this".into()));
         let b = s.bridge(&f.base);
         let (ended, erased) = (counting(&b), counting_unlinked(&b));
-        assert_eq!(run(b.send(req("GET", "/api/everyday/changes?after=0", &[], None))).unwrap().status, 401);
+        let r = run(b.send(req("GET", "/api/everyday/changes?after=0", &[], None))).unwrap();
+        assert_eq!(r.status, 401);
+        let body = B64.decode(&r.body).unwrap();
+        assert!(!crate::signin::is_device_unlinked(401, &body), "the page got device_unlinked: {}", String::from_utf8_lossy(&body));
+        assert!(!String::from_utf8_lossy(&body).contains("device_unlinked"));
+        assert_eq!(body, br#"{"status":401,"title":"Unauthorized"}"#);
+        assert_eq!(r.headers.iter().filter(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()).collect::<Vec<_>>(), vec!["application/problem+json"]);
         assert_eq!((erased.load(Ordering::SeqCst), ended.load(Ordering::SeqCst)), (0, 1));
         assert_eq!(s.disk.get(), None, "the sign-in stayed");
         assert_eq!(s.ids.get().as_deref(), Some("dev-this"));
@@ -2960,7 +2992,7 @@ mod tests {
             run(b.send(req("POST", "/api/auth/logout", &[], None))).unwrap();
             assert_eq!(s.mark.get(), None, "no device id, nothing to mark");
             drop(open);
-            assert_eq!(out.join().unwrap().unwrap().status, 401);
+            assert!(plain_401_for_the_page(&out.join().unwrap().unwrap()), "issue #36 ruling 5: a plain 401 for the page");
         });
         assert_eq!(erased.load(Ordering::SeqCst), 0);
         assert_eq!(s.disk.get(), None, "the device_unlinked still signed out");
@@ -3043,7 +3075,7 @@ mod tests {
         let erased = counting_unlinked(&b);
         run(b.send(req("GET", "/api/auth/me", &[], None))).unwrap();
         assert_eq!(run(b.send(req("GET", "/api/devices", &[], None))).unwrap().status, 200);
-        assert_eq!(run(b.send(req("GET", "/api/relay/batches", &[], None))).unwrap().status, 401);
+        assert!(plain_401_for_the_page(&run(b.send(req("GET", "/api/relay/batches", &[], None))).unwrap()));
         assert_eq!(erased.load(Ordering::SeqCst), 0, "a Sign out here cut short by a crash erased");
     }
 
@@ -3718,7 +3750,7 @@ mod tests {
             let seen = f.seen.lock().unwrap();
             assert!(header_of(seen.last().unwrap(), "authorization").is_some_and(|h| h.starts_with("Bearer access-29")), "the list went without the account's token");
             if sign_out_here {
-                assert_eq!(r.unwrap().status, 401);
+                assert!(plain_401_for_the_page(&r.unwrap()), "issue #36 ruling 5: a plain 401 for the page");
                 assert_eq!(erased.load(Ordering::SeqCst), 0, "a Sign out here erased");
             } else {
                 assert_eq!(r.err().as_deref(), Some("network"));
