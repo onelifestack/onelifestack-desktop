@@ -1,3 +1,10 @@
+# Resume here (2026-12-08)
+- **MVP code is merged into `develop`** (2b5e105: #35 erase on 401 `device_unlinked`; #38 its review fixes). Nothing is released.
+- **Left for the MVP: #33's Windows erase lab.** Run `wincheck --lab` and accountcheck, the "Finishing…" screen, and WebView2 going to `about:blank` on page load. It needs **a Windows test user or machine from the owner**: never install, update or uninstall anything under the `ompra` user.
+- **Follow-up:** #37 (minor).
+- Build and Rust tests run on the homelab with `CARGO_TARGET_DIR=~/.cache/desktop-target` (/tmp is a small tmpfs). Windows checks run on the Predator over SSH; keep runs short.
+- The Android side of the MVP is done (onelifestack-android STATUS.md "Resume here").
+
 # Status (2026-12-07)
 ## Issue #37: erase follow-ups (minor, from the PR #35 re-review)
 - (1) the bridge's pending mark tries 3 times with no wait on the call's thread; `revoke` shuts the bridge, then erases
