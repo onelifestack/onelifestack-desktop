@@ -230,8 +230,8 @@
   const PANEL = "ols-sign-in";
   const WORDS = {
     ready: {
-      title: "Sign in to My Digital Well Being",
-      body: "You sign in once, in your browser. This computer then stays signed in, also after updates. No account yet? You can create one there.",
+      title: "Sign in with your OneLifeStack account",
+      body: "Use the same account as on your phone and the web. You sign in once, in your browser, and this computer stays signed in, also after updates. No account yet? You can create one there.",
       button: "Sign in with your browser",
     },
     waiting: {
@@ -239,6 +239,8 @@
       body: "Your browser opened the sign-in page. Come back here once you're done.",
       button: "Open the browser again",
     },
+    about: "My Digital Well Being shows where your time goes on this computer. Your phone's screen time shows up here only once sync is on, on both devices. Until then each device keeps its own, and this computer shows only its own. You can turn sync on in Settings after you sign in.",
+    foot: "Sync is off until you turn it on. With it on, we keep your screen time and reminders for 13 months.",
     timed_out: "Your browser didn't come back within 5 minutes.",
     denied: "Sign-in was cancelled in the browser.",
     refused: "Something went wrong on the way back from the browser.",
@@ -288,6 +290,20 @@
     const bar = el("div", undefined, { display: "flex", gap: "10px", justifyContent: "center", flexWrap: "wrap" });
     bar.append(main, back);
     card.append(title, body, bar);
+    if (!failed) {
+      const small = { margin: "0", color: c.sub, fontSize: "14px" };
+      card.append(el("p", WORDS.about, small));
+      const links = el("p", undefined, small);
+      const link = (label, href) => {
+        const a = el("a", label, { color: c.accent });
+        a.href = href;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        return a;
+      };
+      links.append(el("span", "Also on the web: "), link("wellbeing.onelifestack.com", "https://wellbeing.onelifestack.com"), el("span", ". More about OneLifeStack: "), link("onelifestack.com", "https://onelifestack.com"), el("span", "."));
+      card.append(links, el("p", WORDS.foot, small));
+    }
     wrap.appendChild(card);
     document.body.appendChild(wrap);
     panel = wrap;

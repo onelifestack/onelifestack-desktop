@@ -384,13 +384,15 @@ test("the page's sign-in and sign-up routes show 'Sign in with your browser'; ot
     const p = page({ path });
     const panel = panelOf(p);
     assert.ok(panel, path);
-    assert.match(panel.textContent, /Sign in to My Digital Well Being/);
+    assert.match(panel.textContent, /Sign in with your OneLifeStack account/);
     assert.ok(
       panel.textContent.includes(
-        "You sign in once, in your browser. This computer then stays signed in, also after updates. No account yet? You can create one there.",
+        "Use the same account as on your phone and the web. You sign in once, in your browser, and this computer stays signed in, also after updates. No account yet? You can create one there.",
       ),
     );
     assert.deepEqual(buttonsOf(panel).map(labelOf), ["Sign in with your browser", "Back"]);
+    assert.ok(panel.textContent.includes("we keep your screen time and reminders for 13 months"), path);
+    assert.ok(panel.textContent.includes("only once sync is on, on both devices"), path);
     assert.equal(p.ctx.__olsSignInPanel().step, "ready");
   }
   for (const path of ["/", "/welcome", "/pair", "/settings"]) assert.equal(panelOf(page({ path })), undefined, path);
