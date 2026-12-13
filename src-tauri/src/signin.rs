@@ -190,17 +190,16 @@ fn judge(request_line: &str, state: &str) -> Callback {
     }
 }
 
-/// The Classic look of desktop.js and bridge.js (white, blue `#1a73e8`; dark follows the system), inline: the page
+/// The Classic look of desktop.js and bridge.js (white, blue `#1a73e8`; this page is always light, desktop.js's dark follows the SPA's chosen theme), inline: the page
 /// loads nothing.
 macro_rules! result_page {
     ($title:literal, $words:literal) => {
         concat!(
-            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"color-scheme\" content=\"light dark\">",
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"color-scheme\" content=\"light\">",
             "<title>My Digital Well Being</title><style>",
             "body{margin:0;font:16px/1.5 \"Google Sans\",Roboto,\"Segoe UI\",system-ui,sans-serif;background:#ffffff;color:#202124;",
             "display:grid;place-items:center;min-height:90vh}main{max-width:28rem;text-align:center;padding:24px}",
             "h1{margin:0 0 8px;font:600 24px/1.2 \"Google Sans\",Roboto,\"Segoe UI\",system-ui,sans-serif;color:#1a73e8}p{margin:0;color:#5f6368}",
-            "@media (prefers-color-scheme:dark){body{background:#202124;color:#e8eaed}h1{color:#8ab4f8}p{color:#9aa0a6}}",
             "</style></head><body><main><h1>",
             $title,
             "</h1><p>",
@@ -623,11 +622,16 @@ pub(crate) mod tests {
         // issue #28 M3: the palette desktop.js and bridge.js use, light and dark
         let desktop = include_str!("desktop.js");
         for page in [DONE_PAGE, STOPPED_PAGE] {
-            for colour in ["#ffffff", "#202124", "#1a73e8", "#5f6368", "#e8eaed", "#8ab4f8", "#9aa0a6"] {
+            for colour in ["#ffffff", "#202124", "#1a73e8", "#5f6368"] {
                 assert!(page.contains(colour), "{colour}");
                 assert!(desktop.contains(colour), "{colour} is not desktop.js's");
             }
-            assert!(page.contains("@media (prefers-color-scheme:dark)") && page.contains("\"Google Sans\""));
+            // light by default (owner, 13 Dec 2026): the native page never follows the OS's dark mode
+            assert!(!page.contains("prefers-color-scheme") && !page.contains("light dark"));
+            for night in ["#e8eaed", "#8ab4f8", "#9aa0a6"] {
+                assert!(!page.contains(night), "{night}");
+            }
+            assert!(page.contains("\"Google Sans\""));
             for old in ["#f2f7f1", "#1b2b21", "#2f6b4a", "Newsreader", "Figtree"] {
                 assert!(!page.contains(old), "{old}");
             }

@@ -188,7 +188,12 @@
   // ---- the Classic look for what this script draws (bridge.js has the same palette for its viewer) ----
   const FONT = '"Google Sans", Roboto, "Segoe UI", system-ui, sans-serif';
   function palette() {
-    const dark = !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+    // light unless the page's own chosen theme is dark (<html data-theme>, else the remembered ols.theme); never the OS
+    let dark = false;
+    try {
+      const t = document.documentElement.getAttribute("data-theme");
+      dark = t ? t === "dark" : localStorage.getItem("ols.theme") === "dark";
+    } catch (e) {}
     return dark
       ? { bg: "#202124", text: "#e8eaed", sub: "#9aa0a6", line: "#5f6368", accent: "#8ab4f8", onAccent: "#202124" }
       : { bg: "#ffffff", text: "#202124", sub: "#5f6368", line: "#dadce0", accent: "#1a73e8", onAccent: "#ffffff" };
