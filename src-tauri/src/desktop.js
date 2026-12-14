@@ -186,17 +186,20 @@
   };
 
   // ---- the Classic look for what this script draws (bridge.js has the same palette for its viewer) ----
-  const FONT = '"Google Sans", Roboto, "Segoe UI", system-ui, sans-serif';
+  const FONT = 'Roboto, "Google Sans", "Segoe UI", system-ui, sans-serif';
   function palette() {
     // light unless the page's own chosen theme is dark (<html data-theme>, else the remembered ols.theme); never the OS
     let dark = false;
     try {
-      const t = document.documentElement.getAttribute("data-theme");
+      const t = document.documentElement ? document.documentElement.getAttribute("data-theme") : null;
       dark = t ? t === "dark" : localStorage.getItem("ols.theme") === "dark";
     } catch (e) {}
+    // the Material 3 tokens of the web app (onelifestack-app apps/web/src/styles/wellbeing-m3.css), brand blue
     return dark
-      ? { bg: "#202124", text: "#e8eaed", sub: "#9aa0a6", line: "#5f6368", accent: "#8ab4f8", onAccent: "#202124" }
-      : { bg: "#ffffff", text: "#202124", sub: "#5f6368", line: "#dadce0", accent: "#1a73e8", onAccent: "#ffffff" };
+      ? { bg: "#121318", text: "#e3e2e9", sub: "#c4c6d0", line: "#44474f", accent: "#adc6ff", onAccent: "#002e69",
+          hero: "#2a3344", heroText: "#dae2f9", card: "#1e1f25", chip: "#121318", outline: "#8e9099", link: "#adc6ff" }
+      : { bg: "#f9f9ff", text: "#1a1b20", sub: "#44474f", line: "#c4c6d0", accent: "#1a73e8", onAccent: "#ffffff",
+          hero: "#dae2f9", heroText: "#131c2b", card: "#ededf4", chip: "#f9f9ff", outline: "#74777f", link: "#0b57d0" };
   }
 
   // ---- the offline note: a quiet pill while the server can't be reached ----
@@ -244,6 +247,7 @@
       body: "Your browser opened the sign-in page. Come back here once you're done.",
       button: "Open the browser again",
     },
+    steps: ["Sign in once, in your browser", "Turn on sync in Settings, here and on your phone", "Your phone and this computer show up together"],
     about: "My Digital Well Being shows where your time goes on this computer. Your phone's screen time shows up here only once sync is on, on both devices. Until then each device keeps its own, and this computer shows only its own. You can turn sync on in Settings after you sign in.",
     foot: "Sync is off until you turn it on. With it on, we keep your screen time and reminders for 13 months.",
     timed_out: "Your browser didn't come back within 5 minutes.",
@@ -264,9 +268,10 @@
   }
   function button(label, primary, onClick) {
     const c = palette();
+    // M3 buttons: filled (the step's own) and outlined (Back), 40px high, label large
     const b = el("button", label, {
-      border: primary ? "0" : "1px solid " + c.accent, background: primary ? c.accent : "transparent", color: primary ? c.onAccent : c.accent,
-      borderRadius: "999px", padding: "10px 22px", font: "inherit", cursor: "pointer",
+      border: primary ? "0" : "1px solid " + c.outline, background: primary ? c.accent : "transparent", color: primary ? c.onAccent : c.accent,
+      borderRadius: "999px", height: "40px", padding: "0 24px", font: "500 14px/20px " + FONT, letterSpacing: "0.1px", cursor: "pointer",
     });
     b.type = "button";
     b.addEventListener("click", onClick);
@@ -276,40 +281,63 @@
     if (panel) panel.remove();
     const c = palette();
     const wrap = el("div", undefined, {
-      position: "fixed", inset: "0", zIndex: "2147483645", display: "flex", alignItems: "center", justifyContent: "center",
-      background: c.bg, color: c.text, font: "16px/1.5 " + FONT, padding: "24px",
+      position: "fixed", inset: "0", zIndex: "2147483645", overflowY: "auto", display: "flex", alignItems: "center",
+      justifyContent: "center", background: c.bg, color: c.text, font: "16px/24px " + FONT, padding: "32px 24px", boxSizing: "border-box",
     });
     wrap.id = PANEL;
     wrap.setAttribute("role", "dialog");
     wrap.setAttribute("aria-modal", "true");
     wrap.setAttribute("aria-labelledby", PANEL + "-title");
-    const card = el("div", undefined, { maxWidth: "26rem", display: "flex", flexDirection: "column", gap: "14px", textAlign: "center" });
+    const column = el("div", undefined, { width: "100%", maxWidth: "40rem", display: "flex", flexDirection: "column", gap: "16px", margin: "auto 0" });
+    // the product's mark and name, as in the web app's top row
+    const brand = el("div", undefined, { display: "flex", alignItems: "center", gap: "12px", marginBottom: "8px" });
+    const mark = el("img", undefined, { width: "40px", height: "40px", flex: "none" });
+    mark.src = "/wellbeing-icon.svg";
+    mark.alt = "";
+    brand.append(mark, el("span", "My Digital Well Being", { font: "500 22px/28px " + FONT }));
+    // the step itself: a tinted hero card (the web Home's "Get started" card)
     const failed = state.step === "failed";
     const words = failed ? null : WORDS[state.step];
-    const title = el("h1", failed ? "Sign-in didn't finish" : words.title, { margin: "0", font: "600 26px/1.2 " + FONT, color: c.accent });
+    const hero = el("div", undefined, { background: c.hero, color: c.heroText, borderRadius: "28px", padding: "32px", display: "flex", flexDirection: "column", gap: "16px" });
+    const over = el("div", failed ? "Signing in" : state.step === "waiting" ? "One more step" : "Get started", { font: "500 14px/20px " + FONT, letterSpacing: "0.1px" });
+    const title = el("h1", failed ? "Sign-in didn't finish" : words.title, { margin: "0", font: "400 32px/40px " + FONT, color: c.text });
     title.id = PANEL + "-title";
-    const body = el("p", failed ? WORDS[["timed_out", "denied"].includes(state.why) ? state.why : "refused"] : words.body, { margin: "0", color: c.sub });
+    const body = el("p", failed ? WORDS[["timed_out", "denied"].includes(state.why) ? state.why : "refused"] : words.body, { margin: "0", color: c.sub, maxWidth: "34rem" });
     if (failed) body.setAttribute("role", "alert");
     const main = button(failed ? "Try again" : words.button, true, signIn);
     const back = button("Back", false, () => history.back());
-    const bar = el("div", undefined, { display: "flex", gap: "10px", justifyContent: "center", flexWrap: "wrap" });
+    const bar = el("div", undefined, { display: "flex", gap: "12px", flexWrap: "wrap", marginTop: "8px" });
     bar.append(main, back);
-    card.append(title, body, bar);
+    hero.append(over, title, body, bar);
+    column.append(brand, hero);
     if (!failed) {
-      const small = { margin: "0", color: c.sub, fontSize: "14px" };
-      card.append(el("p", WORDS.about, small));
+      // how it works: three numbered steps, then what it shows (the web Home's "Three steps" card)
+      const how = el("div", undefined, { background: c.card, borderRadius: "24px", padding: "24px", display: "flex", flexDirection: "column", gap: "14px" });
+      how.append(el("div", "How it works", { font: "500 14px/20px " + FONT, letterSpacing: "0.1px" }));
+      WORDS.steps.forEach((step, i) => {
+        const row = el("div", undefined, { display: "flex", alignItems: "center", gap: "16px" });
+        const n = el("span", String(i + 1), {
+          width: "36px", height: "36px", flex: "none", borderRadius: "50%", display: "flex", alignItems: "center", justifyContent: "center",
+          background: c.chip, font: "500 16px/24px " + FONT,
+        });
+        row.append(n, el("span", step));
+        how.append(row);
+      });
+      how.append(el("p", WORDS.about, { margin: "4px 0 0", color: c.sub, font: "14px/20px " + FONT }));
+      column.append(how);
+      const small = { margin: "0", color: c.sub, font: "14px/20px " + FONT, padding: "0 8px" };
       const links = el("p", undefined, small);
       const link = (label, href) => {
-        const a = el("a", label, { color: c.accent });
+        const a = el("a", label, { color: c.link });
         a.href = href;
         a.target = "_blank";
         a.rel = "noopener noreferrer";
         return a;
       };
       links.append(el("span", "Also on the web: "), link("wellbeing.onelifestack.com", "https://wellbeing.onelifestack.com"), el("span", ". More about OneLifeStack: "), link("onelifestack.com", "https://onelifestack.com"), el("span", "."));
-      card.append(links, el("p", WORDS.foot, small));
+      column.append(links, el("p", WORDS.foot, small));
     }
-    wrap.appendChild(card);
+    wrap.appendChild(column);
     document.body.appendChild(wrap);
     panel = wrap;
     main.focus();

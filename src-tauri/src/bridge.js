@@ -91,7 +91,7 @@
     // light unless the page's own chosen theme is dark (<html data-theme>, else the remembered ols.theme); never the OS
     let dark = false;
     try {
-      const t = document.documentElement.getAttribute("data-theme");
+      const t = document.documentElement ? document.documentElement.getAttribute("data-theme") : null;
       dark = t ? t === "dark" : localStorage.getItem("ols.theme") === "dark";
     } catch (e) {}
     return dark
