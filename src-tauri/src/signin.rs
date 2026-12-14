@@ -191,17 +191,19 @@ fn judge(request_line: &str, state: &str) -> Callback {
     }
 }
 
-/// The Classic look of desktop.js and bridge.js (white, blue `#1a73e8`; this page is always light, desktop.js's dark follows the SPA's chosen theme), inline: the page
-/// loads nothing.
+/// The Material 3 look of desktop.js (the web app's tokens: surface `#f9f9ff`, brand blue `#1a73e8`, a tinted card; this
+/// page is always light, desktop.js's dark follows the SPA's chosen theme), inline: the page loads nothing.
 macro_rules! result_page {
     ($title:literal, $words:literal) => {
         concat!(
             "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"color-scheme\" content=\"light\">",
             "<title>My Digital Well Being</title><style>",
-            "body{margin:0;font:16px/1.5 \"Google Sans\",Roboto,\"Segoe UI\",system-ui,sans-serif;background:#ffffff;color:#202124;",
-            "display:grid;place-items:center;min-height:90vh}main{max-width:28rem;text-align:center;padding:24px}",
-            "h1{margin:0 0 8px;font:600 24px/1.2 \"Google Sans\",Roboto,\"Segoe UI\",system-ui,sans-serif;color:#1a73e8}p{margin:0;color:#5f6368}",
-            "</style></head><body><main><h1>",
+            "body{margin:0;font:16px/24px Roboto,\"Google Sans\",\"Segoe UI\",system-ui,sans-serif;background:#f9f9ff;color:#1a1b20;",
+            "display:grid;place-items:center;min-height:90vh}",
+            "main{max-width:30rem;margin:24px;padding:32px;border-radius:28px;background:#dae2f9}",
+            "b{display:block;font:500 14px/20px Roboto,\"Google Sans\",\"Segoe UI\",system-ui,sans-serif;color:#1a73e8;margin-bottom:12px}",
+            "h1{margin:0 0 12px;font:400 28px/36px Roboto,\"Google Sans\",\"Segoe UI\",system-ui,sans-serif;color:#1a1b20}p{margin:0;color:#44474f}",
+            "</style></head><body><main><b>My Digital Well Being</b><h1>",
             $title,
             "</h1><p>",
             $words,
@@ -619,20 +621,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_browser_result_pages_use_the_classic_look() {
+    fn the_browser_result_pages_use_the_material_3_look() {
         // issue #28 M3: the palette desktop.js and bridge.js use, light and dark
         let desktop = include_str!("desktop.js");
         for page in [DONE_PAGE, STOPPED_PAGE] {
-            for colour in ["#ffffff", "#202124", "#1a73e8", "#5f6368"] {
+            for colour in ["#f9f9ff", "#1a1b20", "#1a73e8", "#44474f", "#dae2f9"] {
                 assert!(page.contains(colour), "{colour}");
                 assert!(desktop.contains(colour), "{colour} is not desktop.js's");
             }
             // light by default (owner, 13 Dec 2026): the native page never follows the OS's dark mode
             assert!(!page.contains("prefers-color-scheme") && !page.contains("light dark"));
-            for night in ["#e8eaed", "#8ab4f8", "#9aa0a6"] {
+            for night in ["#e3e2e9", "#adc6ff", "#121318"] {
                 assert!(!page.contains(night), "{night}");
             }
-            assert!(page.contains("\"Google Sans\""));
+            assert!(page.contains("font:16px/24px Roboto"));
             for old in ["#f2f7f1", "#1b2b21", "#2f6b4a", "Newsreader", "Figtree"] {
                 assert!(!page.contains(old), "{old}");
             }
