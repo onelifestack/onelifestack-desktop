@@ -185,7 +185,7 @@ async function run(label, child) {
     const bin = await evaluate(cdp, "fetch('/api/auth/me', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: new Uint8Array([255, 0, 128]) }).then(r => r.arrayBuffer().then(b => r.status + ' ' + b.byteLength + 'B'), e => 'rejected: ' + e)");
     record(`${label}: binary body through the bridge`, typeof bin === "string" && !bin.startsWith("rejected"), String(bin));
     // a sync-style call: absolute server URL with the page's own bearer; the bridge strips it (no token stored yet: 401)
-    const server = await evaluate(cdp, "fetch('https://homelab.tail38d2ad.ts.net:8445/api/auth/me', { headers: { Authorization: 'Bearer page-supplied' } }).then(r => r.status, e => 'rejected: ' + e)");
+    const server = await evaluate(cdp, "fetch('https://wellbeing.onelifestack.com/api/auth/me', { headers: { Authorization: 'Bearer page-supplied' } }).then(r => r.status, e => 'rejected: ' + e)");
     record(`${label}: absolute server URL goes through the bridge`, server === 401, String(server));
     const other = await evaluate(cdp, "fetch('https://example.com/api/x').then(r => 'answered ' + r.status, e => 'refused')");
     record(`${label}: any other origin is refused (CSP)`, other === "refused", String(other));
