@@ -505,10 +505,33 @@ mod tests {
     }
 
     #[test]
-    fn installer_is_per_user_nsis() {
+    fn installer_is_nsis_for_all_users_in_program_files_onelifestack() {
+        // owner, 14 Dec 2026: C:\Program Files\OneLifeStack\MyDigitalWellBeing by default (so setup asks for admin)
         let b = &conf()["bundle"];
         assert_eq!(b["targets"], serde_json::json!(["nsis"]));
-        assert_eq!(b["windows"]["nsis"]["installMode"], "currentUser");
+        assert_eq!(b["windows"]["nsis"]["installMode"], "perMachine");
+        let hook = include_str!("../windows/hooks.nsh");
+        // only Tauri's own default is swapped (a picked, /D= or remembered folder stays), on the folder page and for
+        // a silent setup before the files go in
+        assert!(hook.contains(r#"StrCmp $INSTDIR "$PROGRAMFILES64\${PRODUCTNAME}" 0 +3"#));
+        assert!(hook.contains(r#"StrCpy $INSTDIR "$PROGRAMFILES64\OneLifeStack\MyDigitalWellBeing""#));
+        assert!(hook.contains("!define MUI_CUSTOMFUNCTION_GUIINIT OlsGuiInit"));
+        let pre = hook.split("!macro NSIS_HOOK_PREINSTALL").nth(1).unwrap().split("!macroend").next().unwrap();
+        assert!(pre.contains("!insertmacro OLS_DEFAULT_DIR") && pre.contains("SetOutPath $INSTDIR"));
+        // the per-user copy of 0.3.x and before goes after install: files by name, never run, never the data; its
+        // per-user shortcuts and registration go in the person's own profile, then back to all users
+        let post = hook.split("!macro NSIS_HOOK_POSTINSTALL").nth(1).unwrap().split("!macroend").next().unwrap();
+        assert!(post.trim_end().ends_with("!insertmacro OLS_REMOVE_PER_USER_COPY"));
+        assert!(pre.contains("!insertmacro OLS_CLOSE_PER_USER_COPY"));
+        let pu = hook.split("!macro OLS_REMOVE_PER_USER_COPY").nth(1).unwrap().split("!macroend").next().unwrap();
+        let at = |s: &str| pu.find(s).unwrap_or_else(|| panic!("per-user: {s}"));
+        assert!(at(r#"CreateShortcut "$SMPROGRAMS\${PRODUCTNAME}.lnk""#) < at(r#"Delete "$R0\onelifestack-desktop.exe""#));
+        assert!(at("IfErrors 0 ols_pu_exe_gone") < at("DeleteRegKey"));
+        assert!(at("ols_pu_registration:\n  SetShellVarContext current") < at(r#"Delete "$SMPROGRAMS\${PRODUCTNAME}.lnk""#));
+        let give_up = pu.split("ols_pu_give_up:").nth(1).unwrap();
+        assert!(!give_up.contains("DeleteRegKey") && !give_up.contains(r#"Delete "$R0"#));
+        // the empty OneLifeStack folder goes after uninstall (RMDir without /r only removes an empty one)
+        assert!(hook.contains("!macro NSIS_HOOK_POSTUNINSTALL\n  RMDir \"$PROGRAMFILES64\\OneLifeStack\"\n!macroend"));
     }
 
     #[test]

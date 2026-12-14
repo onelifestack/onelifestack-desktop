@@ -50,6 +50,9 @@ Classic (white, blue `#1a73e8`, light by default; dark only when the SPA's chose
 - `src-tauri/src/desktop.js` (after bridge.js, before the SPA): `Notification` becomes a Windows toast (`toast.rs`)
   with the page pop-up's buttons, and a press presses that button; Windows input reaches the SPA's activity as a
   window `mousemove` (`presence.rs`); `olsnetwork` from bridge.js shows the "Offline" note. Tested by `npm run test:js`.
+- Installs for all users (`perMachine`, admin prompt) in `C:\Program Files\OneLifeStack\MyDigitalWellBeing` (owner,
+  14 Dec 2026; `hooks.nsh` swaps Tauri's default folder; a picked, `/D=` or remembered one stays) and removes the per-user
+  copy of 0.3.x and before the same way as the old "OneLifeStack" one.
 - `src-tauri/windows/hooks.nsh`: before install, waits for (then closes) a running old copy; after install, removes the old "OneLifeStack" copy (exe, uninstaller file (never run),
   shortcuts, uninstall entry, Run value; never app data) once the new shortcut exists. installcheck: not run yet (STATUS).
 - `src-tauri/src/revoke.rs`: a plain sync 401 on this computer's sign-in forgets it and reloads, erasing nothing. Issue
@@ -76,7 +79,7 @@ Classic (white, blue `#1a73e8`, light by default; dark only when the SPA's chose
   `--lab`, accountcheck and installcheck `--signin-exe` share `lab/signinlab.mjs` (fake accounts with #791's answers); wincheck
   `--vault-era` is the old, unported password journey (STATUS.md); `npm run contractcheck`: #791's answer vs the pin.
 - `desk gate --no-build` from desktop-pipeline: the kit, app.json/tokens, commit-email and typecheck/vitest checks don't
-  apply (no kit, no own React code, OneLifeStack identity); the rest do (drag and drop, per-user NSIS, one copy, pinned
+  apply (no kit, no own React code, OneLifeStack identity, per-user NSIS: this app is per-machine by the owner's choice); the rest do (drag and drop, one copy, pinned
   actions, read-only token, STATUS/CLAUDE length, no tracked secrets). Its "unsafe-eval" and `core:default` rules do
   not fit this app: the CSP needs `'wasm-unsafe-eval'` (sql.js) and the window has no `core:default` (issue #3); the
   cargo tests check both instead (no plain `'unsafe-eval'`, only `allow-api-fetch`).
