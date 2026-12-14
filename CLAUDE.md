@@ -2,7 +2,7 @@
 
 My Digital Well Being for desktop (was OneLifeStack; Tauri 2, Windows first; identifier still `com.onelifestack.desktop`).
 Plans: onelifestack-app `docs/superpowers/plans/2026-11-30-p5-desktop.md`, `2026-12-04-p2c-desktop-wellbeing.md`. Look:
-Classic (white, blue `#1a73e8`, dark follows Windows). `desktop-pipeline` skill, but **not** on the OG Crafts kit.
+Classic (white, blue `#1a73e8`, light by default; dark only when the SPA's chosen theme is dark, never the OS). `desktop-pipeline` skill, but **not** on the OG Crafts kit.
 
 ## Layout
 - `SPA_COMMIT`: the one pin of onelifestack-app (full commit id). `scripts/fetch-spa.ps1` / `.sh` fetch that commit into

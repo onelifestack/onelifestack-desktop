@@ -464,7 +464,7 @@ fn show_finishing(w: &tauri::WebviewWindow) {
 /// Writes the "Finishing…" text on the page the window is on.
 fn write_finishing(w: &tauri::WebviewWindow) {
     let js = format!(
-        "document.title='My Digital Well Being';document.documentElement.innerHTML='<body style=\"margin:0;height:100vh;display:flex;align-items:center;justify-content:center;font:15px Segoe UI,system-ui,sans-serif;background:Canvas;color:CanvasText;color-scheme:light dark\"><p>{}</p></body>'",
+        "document.title='My Digital Well Being';document.documentElement.innerHTML='<body style=\"margin:0;height:100vh;display:flex;align-items:center;justify-content:center;font:15px Segoe UI,system-ui,sans-serif;background:#ffffff;color:#202124;color-scheme:light\"><p>{}</p></body>'",
         FINISHING_TEXT.replace('\'', "\\'")
     );
     let _ = w.eval(js);

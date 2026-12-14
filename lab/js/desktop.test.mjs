@@ -507,25 +507,31 @@ test("the offline note comes back when the page's re-render took it away", () =>
   assert.equal(p.ctx.__olsOffline(), true);
 });
 
-test("the Classic look: light and dark palettes, Google Sans, no Newsreader or Figtree", () => {
+test("the Material 3 look: light and dark palettes (the web app's tokens), Roboto, no Newsreader or Figtree", () => {
   const light = page({ path: "/login" });
   const lp = panelOf(light);
-  assert.equal(lp.style.background, "#ffffff");
-  assert.equal(lp.style.color, "#202124");
-  assert.match(lp.style.font, /Google Sans/);
+  assert.equal(lp.style.background, "#f9f9ff");
+  assert.equal(lp.style.color, "#1a1b20");
+  assert.match(lp.style.font, /Roboto/);
   const title = lp.querySelectorAll("h1")[0];
-  assert.equal(title.style.color, "#1a73e8");
-  assert.match(title.style.font, /Google Sans/);
+  assert.equal(title.style.color, "#1a1b20");
+  assert.match(title.style.font, /^400 32px/);
   assert.equal(buttonsOf(lp)[0].style.background, "#1a73e8");
   assert.equal(buttonsOf(lp)[0].style.color, "#ffffff");
-  const dark = page({ path: "/login", dark: true });
+  // the clock, the hero card and the three steps
+  assert.equal(lp.querySelectorAll("img")[0].src, "/wellbeing-icon.svg");
+  assert.ok(lp.textContent.includes("How it works"));
+  assert.ok(lp.textContent.includes("Turn on sync in Settings, here and on your phone"));
+  // Windows in dark mode alone keeps it light (light by default); the app's own chosen theme makes it dark
+  assert.equal(panelOf(page({ path: "/login", dark: true })).style.background, "#f9f9ff");
+  const dark = page({ path: "/login", stored: { "ols.theme": "dark" } });
   const dp = panelOf(dark);
-  assert.equal(dp.style.background, "#202124");
-  assert.equal(dp.style.color, "#e8eaed");
-  assert.equal(dp.querySelectorAll("h1")[0].style.color, "#8ab4f8");
-  assert.equal(buttonsOf(dp)[0].style.color, "#202124");
+  assert.equal(dp.style.background, "#121318");
+  assert.equal(dp.style.color, "#e3e2e9");
+  assert.equal(dp.querySelectorAll("h1")[0].style.color, "#e3e2e9");
+  assert.equal(buttonsOf(dp)[0].style.color, "#002e69");
   network(dark, false);
-  assert.equal(pillOf(dark).style.background, "#202124");
+  assert.equal(pillOf(dark).style.background, "#121318");
   for (const file of ["desktop.js", "bridge.js"]) {
     const src = readFileSync(resolve(import.meta.dirname, "../../src-tauri/src", file), "utf8");
     assert.ok(!/Newsreader|Figtree|#2f6b4a|#f2f7f1/.test(src), file);
