@@ -22,8 +22,9 @@ use url::Url;
 pub const CLIENT_ID: &str = "ols-desktop";
 /// What the desktop asks for (the client's registered scopes).
 pub const SCOPE: &str = "openid profile";
-/// Preview builds sign in at the homelab snapshot's accounts (debug builds: unless `OLS_ACCOUNTS_BASE` says otherwise).
-pub const DEFAULT_ACCOUNTS_BASE: &str = "https://homelab.tail38d2ad.ts.net:8447";
+/// Builds sign in at production accounts (owner, 14 Dec 2026; debug builds: unless `OLS_ACCOUNTS_BASE` says otherwise,
+/// e.g. the homelab snapshot https://accounts.dev.onelifestack.com).
+pub const DEFAULT_ACCOUNTS_BASE: &str = "https://accounts.onelifestack.com";
 /// How long the browser has to come back (Review Focus 1).
 pub const WAIT: Duration = Duration::from_secs(5 * 60);
 /// How long one connection to the listener may take to say what it wants (browsers open sockets that say nothing).
@@ -653,7 +654,7 @@ pub(crate) mod tests {
     #[test]
     fn the_authorize_url_asks_for_the_desktop_client_with_pkce() {
         let a = resolve_accounts(None);
-        assert_eq!(a.as_str(), "https://homelab.tail38d2ad.ts.net:8447/");
+        assert_eq!(a.as_str(), "https://accounts.onelifestack.com/");
         let u = authorize_url(&a, "http://127.0.0.1:5123/callback", "st", "ch", "My Digital Well Being on PC");
         assert_eq!(u.origin(), a.origin());
         assert_eq!(u.path(), "/oauth2/authorize");

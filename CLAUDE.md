@@ -12,7 +12,7 @@ Classic (white, blue `#1a73e8`, light by default; dark only when the SPA's chose
   instead (enough for `cargo test`). Never copy a build in by hand; change the pin.
 - `src-tauri/src/bridge.rs` + `bridge.js`: the pinned SPA calls `fetch("/api/...")` on its own origin (accounts) and
   `fetch(server + "/api/...")` with a bearer (sync). The script (injected before the SPA) hands both to the `api_fetch`
-  command, which sends them to the server base (default the homelab snapshot `https://homelab.tail38d2ad.ts.net:8445`;
+  command, which sends them to the server base (default production `https://wellbeing.onelifestack.com` since 14 Dec 2026; snapshot `https://wellbeing.dev.onelifestack.com`;
   `OLS_API_BASE` in debug builds only). Only `/api/` paths, only that origin; never widen `connect-src`. Cookies stay in
   the native jar, the XSRF header and the bearer token are added natively; a page-supplied `Authorization` is always
   dropped (the page holds stand-ins). `credentials: "omit"` sends no jar cookies. Every answer is searched for every
@@ -26,7 +26,7 @@ Classic (white, blue `#1a73e8`, light by default; dark only when the SPA's chose
   `OLS_CRED_PREFIX` (the lab sets `com.onelifestack.desktop.lab/`, `lab/creds.mjs`, and deletes it after); at start,
   loopback leftovers (`127.0.0.1:*`/`localhost:*` token, device-id, device-account, refresh, signed-out-here) under the
   app's own prefix go.
-- `src-tauri/src/signin.rs` + `account.rs` (plan p1c): sign-in through accounts (`https://homelab.tail38d2ad.ts.net:8447`,
+- `src-tauri/src/signin.rs` + `account.rs` (plan p1c): sign-in through accounts (`https://accounts.onelifestack.com`; snapshot `https://accounts.dev.onelifestack.com`,
   `OLS_ACCOUNTS_BASE` in debug builds only), public client `ols-desktop`, PKCE S256 + loopback `127.0.0.1:0/callback`,
   5 min wait; the page calls `account_sign_in` (desktop.js draws "Sign in with your browser" over `/login`, `/register`;
   the bridge refuses password sign-ins with 404 `sign_in_in_browser`). Refresh token in Credential Manager

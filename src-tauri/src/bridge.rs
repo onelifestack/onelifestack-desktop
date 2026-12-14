@@ -48,9 +48,9 @@ use url::Url;
 
 pub use crate::tokens::{page_token, MemoryTokenStore, Slot, TokenStore, HELD};
 
-/// Preview builds talk to My Digital Well Being's address on the homelab snapshot of `develop` (debug builds: unless
-/// `OLS_API_BASE` says otherwise).
-pub const DEFAULT_API_BASE: &str = "https://homelab.tail38d2ad.ts.net:8445";
+/// Builds talk to My Digital Well Being's production address (owner, 14 Dec 2026; debug builds: unless `OLS_API_BASE`
+/// says otherwise, e.g. the homelab snapshot https://wellbeing.dev.onelifestack.com).
+pub const DEFAULT_API_BASE: &str = "https://wellbeing.onelifestack.com";
 /// The script the window runs before the SPA; [`bridge_script`] fills in the server's origin.
 const BRIDGE_JS: &str = include_str!("bridge.js");
 const ORIGIN_SLOT: &str = "__OLS_SERVER_ORIGIN__";
@@ -1734,9 +1734,9 @@ mod tests {
 
     #[test]
     fn default_base_is_wellbeing_host() {
-        // My Digital Well Being's address on the snapshot
-        assert_eq!(DEFAULT_API_BASE, "https://homelab.tail38d2ad.ts.net:8445");
-        assert_eq!(resolve_base(None).as_str(), "https://homelab.tail38d2ad.ts.net:8445/");
+        // My Digital Well Being's production address
+        assert_eq!(DEFAULT_API_BASE, "https://wellbeing.onelifestack.com");
+        assert_eq!(resolve_base(None).as_str(), "https://wellbeing.onelifestack.com/");
     }
 
     #[test]
@@ -1766,8 +1766,8 @@ mod tests {
 
     #[test]
     fn api_paths_go_to_the_base() {
-        assert_eq!(target_url(&base(), "/api/auth/me").unwrap().as_str(), "https://homelab.tail38d2ad.ts.net:8445/api/auth/me");
-        assert_eq!(target_url(&base(), "/api/x?a=1&b=2").unwrap().as_str(), "https://homelab.tail38d2ad.ts.net:8445/api/x?a=1&b=2");
+        assert_eq!(target_url(&base(), "/api/auth/me").unwrap().as_str(), "https://wellbeing.onelifestack.com/api/auth/me");
+        assert_eq!(target_url(&base(), "/api/x?a=1&b=2").unwrap().as_str(), "https://wellbeing.onelifestack.com/api/x?a=1&b=2");
         assert_eq!(target_url(&base(), "/api").unwrap().path(), "/api");
     }
 
@@ -1785,10 +1785,10 @@ mod tests {
     fn absolute_urls_on_the_configured_origin_are_accepted() {
         let b = base();
         assert_eq!(
-            resolve_target(&b, "https://homelab.tail38d2ad.ts.net:8445/api/sync/pull?limit=500").unwrap().as_str(),
-            "https://homelab.tail38d2ad.ts.net:8445/api/sync/pull?limit=500"
+            resolve_target(&b, "https://wellbeing.onelifestack.com/api/sync/pull?limit=500").unwrap().as_str(),
+            "https://wellbeing.onelifestack.com/api/sync/pull?limit=500"
         );
-        assert_eq!(resolve_target(&b, "https://homelab.tail38d2ad.ts.net:8445/api").unwrap().path(), "/api");
+        assert_eq!(resolve_target(&b, "https://wellbeing.onelifestack.com/api").unwrap().path(), "/api");
         let plain = parse_base("https://example.test").unwrap();
         assert_eq!(resolve_target(&plain, "https://example.test/api/auth/token").unwrap().as_str(), "https://example.test/api/auth/token");
     }
@@ -1797,20 +1797,20 @@ mod tests {
     fn absolute_urls_on_any_other_origin_are_refused() {
         for u in [
             "https://evil.test/api/sync/pull",
-            "https://homelab.tail38d2ad.ts.net/api/x",                 // other port
-            "https://homelab.tail38d2ad.ts.net:8446/api/x",            // other port
-            "http://homelab.tail38d2ad.ts.net:8445/api/x",             // http, not https
-            "https://homelab.tail38d2ad.ts.net:8445.evil.test/api/x",  // a longer host
-            "https://homelab.tail38d2ad.ts.net:8445@evil.test/api/x",  // user info
-            "https://user@homelab.tail38d2ad.ts.net:8445/api/x",       // user info
-            "https://HOMELAB.tail38d2ad.ts.net:8445/api/x",            // not the browser's canonical form
-            "https://homelab.tail38d2ad.ts.net:8445//evil.test/api/x",
-            "https://homelab.tail38d2ad.ts.net:8445/index.html",
-            "https://homelab.tail38d2ad.ts.net:8445/api/../admin",
-            "https://homelab.tail38d2ad.ts.net:8445/api/%2e%2e/admin",
-            "https://homelab.tail38d2ad.ts.net:8445/api/x#frag",
-            "https://homelab.tail38d2ad.ts.net:8445",
-            "ws://homelab.tail38d2ad.ts.net:8445/api/x",
+            "https://wellbeing.onelifestack.com:8445/api/x",           // other port
+            "https://wellbeing.onelifestack.com:444/api/x",            // other port
+            "http://wellbeing.onelifestack.com/api/x",             // http, not https
+            "https://wellbeing.onelifestack.com.evil.test/api/x",      // a longer host
+            "https://wellbeing.onelifestack.com@evil.test/api/x",      // user info
+            "https://user@wellbeing.onelifestack.com/api/x",       // user info
+            "https://WELLBEING.onelifestack.com/api/x",            // not the browser's canonical form
+            "https://wellbeing.onelifestack.com//evil.test/api/x",
+            "https://wellbeing.onelifestack.com/index.html",
+            "https://wellbeing.onelifestack.com/api/../admin",
+            "https://wellbeing.onelifestack.com/api/%2e%2e/admin",
+            "https://wellbeing.onelifestack.com/api/x#frag",
+            "https://wellbeing.onelifestack.com",
+            "ws://wellbeing.onelifestack.com/api/x",
             "http://tauri.localhost/api/x",
         ] {
             assert!(resolve_target(&base(), u).is_err(), "{u}");
@@ -1866,7 +1866,7 @@ mod tests {
         let s = bridge_script(&base());
         assert!(s.contains("api_fetch"));
         assert!(s.contains("location.origin"));
-        assert!(s.contains(r#"const SERVER = "https://homelab.tail38d2ad.ts.net:8445";"#));
+        assert!(s.contains(r#"const SERVER = "https://wellbeing.onelifestack.com";"#));
         assert!(!s.contains(ORIGIN_SLOT));
     }
 
