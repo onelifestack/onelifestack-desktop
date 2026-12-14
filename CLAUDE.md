@@ -2,7 +2,7 @@
 
 My Digital Well Being for desktop (was OneLifeStack; Tauri 2, Windows first; identifier still `com.onelifestack.desktop`).
 Plans: onelifestack-app `docs/superpowers/plans/2026-11-30-p5-desktop.md`, `2026-12-04-p2c-desktop-wellbeing.md`. Look:
-Classic (white, blue `#1a73e8`, light by default; dark only when the SPA's chosen theme is dark, never the OS). `desktop-pipeline` skill, but **not** on the OG Crafts kit.
+Classic (white, blue `#1a73e8`, light by default; the OneLifeStack bar and sprout in the platform blue `#0b57d0`; dark only when the SPA's chosen theme is dark, never the OS). `desktop-pipeline` skill, but **not** on the OG Crafts kit.
 
 ## Layout
 - `SPA_COMMIT`: the one pin of onelifestack-app (full commit id). `scripts/fetch-spa.ps1` / `.sh` fetch that commit into
@@ -64,10 +64,12 @@ Classic (white, blue `#1a73e8`, light by default; dark only when the SPA's chose
   resumes at start; the bridge sends nothing meanwhile (the erase runs on its own thread, #37). Not cleared in 30 s,
   or its mark stuck on "all": locked ("Finishing…", shown again on reload, no sign-in), retried. Lab builds keep open-file copies in `lab/open-files`.
 - Capabilities (app manifest in `build.rs`): the window gets only `allow-` `api-fetch`, `open-file`, `tracker-take`,
-  `tracker-settings`, `tracker-status`, `tracker-ask-consent`, `reminder-toast`, `account-sign-in`; no `core:default` or plugin permissions.
+  `tracker-settings`, `tracker-status`, `tracker-ask-consent`, `reminder-toast`, `account-sign-in`, `tracker-pause` (Home's Pause for 1 hour,
+  only while allowed), `startup-status`, `startup-set` (Open when Windows starts, `startup.rs`); no `core:default` or plugin permissions.
 - `src-tauri/src/tray.rs`: today's total, Pause tracking for 1 hour / Resume (or Turn on tracking…), Apps to ignore…,
-  Open, Quit. Closing the window hides it to the tray; tracking, sync, presence and reminders go on until Quit.
-- `tauri-plugin-autostart`: registered with `--minimized`, never enabled, no permission (onboarding, phase 2). One
+  Open, Quit, then the line "Part of OneLifeStack". Closing the window hides it to the tray; tracking, sync, presence and reminders go on until Quit.
+- `tauri-plugin-autostart`: registered with `--minimized`; turned on or off only by the person's switch (onboarding's last
+  step, Settings → This computer) through `startup_set`; the window has no plugin permission. One
   running copy (single-instance). The window is `"create": false`, built in `setup()` so the bridge script is attached.
 
 ## Checks
