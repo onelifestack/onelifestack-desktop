@@ -197,9 +197,11 @@
     // the Material 3 tokens of the web app (onelifestack-app apps/web/src/styles/wellbeing-m3.css), brand blue
     return dark
       ? { bg: "#121318", text: "#e3e2e9", sub: "#c4c6d0", line: "#44474f", accent: "#adc6ff", onAccent: "#002e69",
-          hero: "#2a3344", heroText: "#dae2f9", card: "#1e1f25", chip: "#121318", outline: "#8e9099", link: "#adc6ff" }
+          hero: "#2a3344", heroText: "#dae2f9", card: "#1e1f25", chip: "#121318", outline: "#8e9099", link: "#adc6ff",
+          bar: "#1b1b21", platform: "#adc6ff", phone: "#ffb870", inner: "rgba(0,0,0,0.22)" }
       : { bg: "#f9f9ff", text: "#1a1b20", sub: "#44474f", line: "#c4c6d0", accent: "#1a73e8", onAccent: "#ffffff",
-          hero: "#dae2f9", heroText: "#131c2b", card: "#ededf4", chip: "#f9f9ff", outline: "#74777f", link: "#0b57d0" };
+          hero: "#d8e2ff", heroText: "#001a41", card: "#ededf4", chip: "#f9f9ff", outline: "#74777f", link: "#0b57d0",
+          bar: "#ffffff", platform: "#0b57d0", phone: "#8a4f00", inner: "rgba(255,255,255,0.65)" };
   }
 
   // ---- the offline note: a quiet pill while the server can't be reached ----
@@ -277,55 +279,93 @@
     b.addEventListener("click", onClick);
     return b;
   }
+  // an example day on the panel's right (owner, 14 Dec 2026): [this computer, phone] per hour from 8 am, in % of the
+  // chart's height; drawn, never real data, and labelled "Example"
+  const EXAMPLE_DAY = [[0, 10], [22, 14], [62, 6], [74, 8], [12, 30], [70, 6], [48, 10], [8, 36], [0, 52], [0, 20]];
+  function insight(c) {
+    const box = el("div", undefined, { background: c.hero, color: c.heroText, borderRadius: "28px", padding: "28px", display: "flex", flexDirection: "column", gap: "18px", minWidth: "0" });
+    const head = el("div", undefined, { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "12px" });
+    head.append(el("span", "Your day, across screens", { font: "500 16px/24px " + FONT }), el("span", "Example", { font: "500 12px/16px " + FONT, background: c.inner, borderRadius: "12px", padding: "4px 10px" }));
+    const total = el("div", undefined, { display: "flex", alignItems: "baseline", gap: "12px", flexWrap: "wrap" });
+    total.append(el("span", "5h 20m", { font: "400 36px/44px " + FONT }), el("span", "today, phone and computer", { font: "14px/20px " + FONT }));
+    const chart = el("div", undefined, { background: c.inner, borderRadius: "20px", padding: "18px 18px 10px" });
+    chart.setAttribute("aria-hidden", "true");
+    const cols = el("div", undefined, { display: "flex", alignItems: "flex-end", gap: "6px", height: "130px" });
+    for (const [pc, phone] of EXAMPLE_DAY) {
+      const col = el("div", undefined, { flex: "1", height: "100%", display: "flex", flexDirection: "column", justifyContent: "flex-end", gap: "2px" });
+      if (phone) col.append(el("i", undefined, { display: "block", height: phone + "%", background: c.phone, borderRadius: "4px" }));
+      if (pc) col.append(el("i", undefined, { display: "block", height: pc + "%", background: c.accent, borderRadius: "4px" }));
+      cols.append(col);
+    }
+    const hours = el("div", undefined, { display: "flex", justifyContent: "space-between", marginTop: "8px", font: "500 12px/16px " + FONT });
+    for (const h of ["8 am", "12 pm", "4 pm", "8 pm"]) hours.append(el("span", h));
+    chart.append(cols, hours);
+    const key = el("div", undefined, { display: "flex", gap: "20px", font: "14px/20px " + FONT });
+    for (const [label, colour] of [["This computer", c.accent], ["Phone", c.phone]]) {
+      const k = el("span", undefined, { display: "flex", alignItems: "center", gap: "8px" });
+      k.append(el("span", undefined, { width: "10px", height: "10px", borderRadius: "50%", background: colour, flex: "none" }), el("span", label));
+      key.append(k);
+    }
+    box.append(head, total, chart, key);
+    // how it works: three numbered steps
+    const how = el("div", undefined, { background: c.inner, borderRadius: "20px", padding: "16px 18px", display: "flex", flexDirection: "column", gap: "10px" });
+    how.append(el("div", "How it works", { font: "500 14px/20px " + FONT, letterSpacing: "0.1px" }));
+    WORDS.steps.forEach((step, i) => {
+      const row = el("div", undefined, { display: "flex", alignItems: "center", gap: "12px", font: "14px/20px " + FONT });
+      row.append(el("span", String(i + 1), {
+        width: "28px", height: "28px", flex: "none", borderRadius: "50%", display: "flex", alignItems: "center", justifyContent: "center",
+        background: c.accent, color: c.onAccent, font: "500 14px/20px " + FONT,
+      }), el("span", step));
+      how.append(row);
+    });
+    box.append(how);
+    return box;
+  }
   function render() {
     if (panel) panel.remove();
     const c = palette();
     const wrap = el("div", undefined, {
-      position: "fixed", inset: "0", zIndex: "2147483645", overflowY: "auto", display: "flex", alignItems: "center",
-      justifyContent: "center", background: c.bg, color: c.text, font: "16px/24px " + FONT, padding: "32px 24px", boxSizing: "border-box",
+      position: "fixed", inset: "0", zIndex: "2147483645", overflowY: "auto", display: "flex", flexDirection: "column",
+      background: c.bg, color: c.text, font: "16px/24px " + FONT, boxSizing: "border-box",
     });
     wrap.id = PANEL;
     wrap.setAttribute("role", "dialog");
     wrap.setAttribute("aria-modal", "true");
     wrap.setAttribute("aria-labelledby", PANEL + "-title");
-    const column = el("div", undefined, { width: "100%", maxWidth: "40rem", display: "flex", flexDirection: "column", gap: "16px", margin: "auto 0" });
-    // the product's mark and name, as in the web app's top row
-    const brand = el("div", undefined, { display: "flex", alignItems: "center", gap: "12px", marginBottom: "8px" });
+    // the platform's top bar (owner, 14 Dec 2026): the OneLifeStack sprout and name, in the platform blue
+    const top = el("div", undefined, { height: "56px", flex: "none", display: "flex", alignItems: "center", gap: "12px", padding: "0 24px", background: c.bar, borderBottom: "1px solid " + c.line });
+    const sprout = el("img", undefined, { width: "32px", height: "32px", flex: "none" });
+    sprout.src = "/favicon.svg";
+    sprout.alt = "";
+    top.append(sprout, el("span", "OneLifeStack", { font: "500 18px/24px " + FONT, color: c.platform, letterSpacing: "0.2px" }));
+    const grid = el("div", undefined, {
+      flex: "1", display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(360px, 100%), 1fr))", gap: "32px", alignItems: "center",
+      padding: "32px 40px 32px 48px", boxSizing: "border-box", width: "100%", maxWidth: "1240px", margin: "0 auto",
+    });
+    const column = el("div", undefined, { display: "flex", flexDirection: "column", gap: "18px", maxWidth: "34rem", minWidth: "0" });
+    // the app: its clock and name, above the step
+    const brand = el("div", undefined, { display: "flex", alignItems: "center", gap: "12px" });
     const mark = el("img", undefined, { width: "40px", height: "40px", flex: "none" });
     mark.src = "/wellbeing-icon.svg";
     mark.alt = "";
-    brand.append(mark, el("span", "My Digital Well Being", { font: "500 22px/28px " + FONT }));
-    // the step itself: a tinted hero card (the web Home's "Get started" card)
+    const names = el("div", undefined, { display: "flex", flexDirection: "column" });
+    names.append(el("span", "My Digital Well Being", { font: "400 22px/28px " + FONT }), el("span", "for Windows · beta", { font: "14px/20px " + FONT, color: c.sub }));
+    brand.append(mark, names);
     const failed = state.step === "failed";
     const words = failed ? null : WORDS[state.step];
-    const hero = el("div", undefined, { background: c.hero, color: c.heroText, borderRadius: "28px", padding: "32px", display: "flex", flexDirection: "column", gap: "16px" });
-    const over = el("div", failed ? "Signing in" : state.step === "waiting" ? "One more step" : "Get started", { font: "500 14px/20px " + FONT, letterSpacing: "0.1px" });
+    const over = el("div", failed ? "Signing in" : state.step === "waiting" ? "One more step" : "Get started", { font: "500 14px/20px " + FONT, letterSpacing: "0.1px", color: c.link, marginTop: "8px" });
     const title = el("h1", failed ? "Sign-in didn't finish" : words.title, { margin: "0", font: "400 32px/40px " + FONT, color: c.text });
     title.id = PANEL + "-title";
-    const body = el("p", failed ? WORDS[["timed_out", "denied"].includes(state.why) ? state.why : "refused"] : words.body, { margin: "0", color: c.sub, maxWidth: "34rem" });
+    const body = el("p", failed ? WORDS[["timed_out", "denied"].includes(state.why) ? state.why : "refused"] : words.body, { margin: "0", color: c.sub });
     if (failed) body.setAttribute("role", "alert");
     const main = button(failed ? "Try again" : words.button, true, signIn);
     const back = button("Back", false, () => history.back());
-    const bar = el("div", undefined, { display: "flex", gap: "12px", flexWrap: "wrap", marginTop: "8px" });
+    const bar = el("div", undefined, { display: "flex", gap: "12px", flexWrap: "wrap", marginTop: "4px" });
     bar.append(main, back);
-    hero.append(over, title, body, bar);
-    column.append(brand, hero);
+    column.append(brand, over, title, body, bar);
     if (!failed) {
-      // how it works: three numbered steps, then what it shows (the web Home's "Three steps" card)
-      const how = el("div", undefined, { background: c.card, borderRadius: "24px", padding: "24px", display: "flex", flexDirection: "column", gap: "14px" });
-      how.append(el("div", "How it works", { font: "500 14px/20px " + FONT, letterSpacing: "0.1px" }));
-      WORDS.steps.forEach((step, i) => {
-        const row = el("div", undefined, { display: "flex", alignItems: "center", gap: "16px" });
-        const n = el("span", String(i + 1), {
-          width: "36px", height: "36px", flex: "none", borderRadius: "50%", display: "flex", alignItems: "center", justifyContent: "center",
-          background: c.chip, font: "500 16px/24px " + FONT,
-        });
-        row.append(n, el("span", step));
-        how.append(row);
-      });
-      how.append(el("p", WORDS.about, { margin: "4px 0 0", color: c.sub, font: "14px/20px " + FONT }));
-      column.append(how);
-      const small = { margin: "0", color: c.sub, font: "14px/20px " + FONT, padding: "0 8px" };
+      const small = { margin: "0", color: c.sub, font: "14px/20px " + FONT };
+      column.append(el("p", WORDS.about, small));
       const links = el("p", undefined, small);
       const link = (label, href) => {
         const a = el("a", label, { color: c.link });
@@ -337,7 +377,8 @@
       links.append(el("span", "Also on the web: "), link("wellbeing.onelifestack.com", "https://wellbeing.onelifestack.com"), el("span", ". More about OneLifeStack: "), link("onelifestack.com", "https://onelifestack.com"), el("span", "."));
       column.append(links, el("p", WORDS.foot, small));
     }
-    wrap.appendChild(column);
+    grid.append(column, insight(c));
+    wrap.append(top, grid);
     document.body.appendChild(wrap);
     panel = wrap;
     main.focus();

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-tracker-pause"
+description = "Enables the tracker_pause command without any pre-configured scope."
+commands.allow = ["tracker_pause"]
+
+[[permission]]
+identifier = "deny-tracker-pause"
+description = "Denies the tracker_pause command without any pre-configured scope."
+commands.deny = ["tracker_pause"]

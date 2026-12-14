@@ -13,6 +13,7 @@ pub mod nav;
 pub mod presence;
 pub mod revoke;
 pub mod signin;
+pub mod startup;
 pub mod toast;
 pub mod tokens;
 pub mod tracker;
@@ -150,7 +151,7 @@ pub fn run() {
                 focus_main(app)
             }
         }))
-        // registered only: nothing turns it on until onboarding asks (phase 2); the window has no permission for it
+        // turned on only by the person (onboarding's last step, Settings: startup.rs); the window has no plugin permission
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec![MINIMIZED])))
         // used from Rust only (the navigation guard below); the window has no opener permission
         .plugin(tauri_plugin_opener::init())
@@ -168,6 +169,9 @@ pub fn run() {
             tracking::tracker_settings,
             tracking::tracker_status,
             tracking::tracker_ask_consent,
+            tracking::tracker_pause,
+            startup::startup_status,
+            startup::startup_set,
             toast::reminder_toast
         ])
         .setup(|app| {
@@ -435,12 +439,15 @@ mod tests {
                 "allow-tracker-status",
                 "allow-tracker-ask-consent",
                 "allow-reminder-toast",
-                "allow-account-sign-in"
+                "allow-account-sign-in",
+                "allow-tracker-pause",
+                "allow-startup-status",
+                "allow-startup-set"
             ])
         );
         let build: String = include_str!("../build.rs").split_whitespace().collect();
         assert!(
-            build.contains(r#".commands(&["api_fetch","open_file","tracker_take","tracker_settings","tracker_status","tracker_ask_consent","reminder_toast","account_sign_in",])"#),
+            build.contains(r#".commands(&["api_fetch","open_file","tracker_take","tracker_settings","tracker_status","tracker_ask_consent","reminder_toast","account_sign_in","tracker_pause","startup_status","startup_set",])"#),
             "the app manifest declares exactly these"
         );
         for p in cap["permissions"].as_array().unwrap() {

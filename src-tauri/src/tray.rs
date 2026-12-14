@@ -1,6 +1,6 @@
 //! The tray icon: today's total (a line, not a button), "Pause tracking for 1 hour" / "Resume tracking", "Apps to
 //! ignore…", "Check for updates…" (it says "Update to <version>…" once a check found one), "About My Digital Well Being…" (the
-//! version and "Unsigned preview build"), Open and Quit. A left click opens too. The tracker's loop keeps the first two
+//! version and "Unsigned preview build"), Open and Quit, then "Part of OneLifeStack" (a line). A left click opens too. The tracker's loop keeps the first two
 //! current (`show_state`).
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -25,6 +25,8 @@ pub const TURN_ON: &str = "Turn on tracking…";
 pub const IGNORE: &str = "Apps to ignore…";
 pub const CHECK: &str = "Check for updates…";
 pub const ABOUT: &str = "About My Digital Well Being…";
+/// The last line (owner, 14 Dec 2026): the app is part of the OneLifeStack platform. Not clickable.
+pub const PLATFORM: &str = "Part of OneLifeStack";
 /// One hour, in ms.
 pub const PAUSE_MS: i64 = 3_600_000;
 
@@ -37,6 +39,7 @@ pub const ITEMS: &[(&str, &str)] = &[
     ("about", ABOUT),
     ("open", "Open"),
     ("quit", "Quit"),
+    ("platform", PLATFORM),
 ];
 
 pub fn action(id: &str) -> Option<Action> {
@@ -163,7 +166,9 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
     let line = PredefinedMenuItem::separator(app)?;
     let line2 = PredefinedMenuItem::separator(app)?;
     let line3 = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&today, &line, &pause, &ignore, &line2, &update, &about, &line3, &open, &quit])?;
+    let line4 = PredefinedMenuItem::separator(app)?;
+    let platform = MenuItem::with_id(app, "platform", PLATFORM, false, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&today, &line, &pause, &ignore, &line2, &update, &about, &line3, &open, &quit, &line4, &platform])?;
     app.manage(TrayItems { today, pause, update });
     let mut tray = TrayIconBuilder::with_id("main")
         .tooltip("My Digital Well Being")
@@ -198,7 +203,7 @@ mod tests {
     fn menu_is_today_pause_ignore_update_about_open_quit() {
         assert_eq!(
             ITEMS.iter().map(|(_, l)| *l).collect::<Vec<_>>(),
-            ["Today: 0 min", "Pause tracking for 1 hour", "Apps to ignore…", "Check for updates…", "About My Digital Well Being…", "Open", "Quit"]
+            ["Today: 0 min", "Pause tracking for 1 hour", "Apps to ignore…", "Check for updates…", "About My Digital Well Being…", "Open", "Quit", "Part of OneLifeStack"]
         );
         // phase 5: the update check and About (version, "Unsigned preview build")
         assert_eq!(action("update"), Some(Action::Update));
@@ -210,6 +215,7 @@ mod tests {
         assert_eq!(action("pause"), Some(Action::PauseOrResume));
         assert_eq!(action("ignore"), Some(Action::IgnoreApps));
         assert_eq!(action("today"), None, "today's total is a line, not a button");
+        assert_eq!(action("platform"), None, "the platform line is not a button");
         assert_eq!(action("other"), None);
         assert_eq!(PAUSE_MS, 60 * 60 * 1000);
         assert_eq!(RESUME, "Resume tracking");

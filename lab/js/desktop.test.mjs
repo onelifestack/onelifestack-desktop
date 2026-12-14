@@ -518,8 +518,11 @@ test("the Material 3 look: light and dark palettes (the web app's tokens), Robot
   assert.match(title.style.font, /^400 32px/);
   assert.equal(buttonsOf(lp)[0].style.background, "#1a73e8");
   assert.equal(buttonsOf(lp)[0].style.color, "#ffffff");
-  // the clock, the hero card and the three steps
-  assert.equal(lp.querySelectorAll("img")[0].src, "/wellbeing-icon.svg");
+  // the platform's sprout on top (owner, 14 Dec 2026), then the app's clock; the example day and the three steps
+  assert.equal(lp.querySelectorAll("img")[0].src, "/favicon.svg");
+  assert.equal(lp.querySelectorAll("img")[1].src, "/wellbeing-icon.svg");
+  assert.ok(lp.textContent.includes("OneLifeStack"));
+  assert.ok(lp.textContent.includes("Your day, across screens") && lp.textContent.includes("Example"));
   assert.ok(lp.textContent.includes("How it works"));
   assert.ok(lp.textContent.includes("Turn on sync in Settings, here and on your phone"));
   // Windows in dark mode alone keeps it light (light by default); the app's own chosen theme makes it dark

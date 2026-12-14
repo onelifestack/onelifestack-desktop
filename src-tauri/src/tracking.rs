@@ -573,6 +573,25 @@ pub fn tracker_ask_consent(app: tauri::AppHandle, state: tauri::State<'_, Tracki
     state.status(now_and_offset().0)
 }
 
+/// The page's "Pause for 1 hour" / "Resume" (owner, 14 Dec 2026: Home): the tray's item, from the page. Pauses for
+/// [`crate::tray::PAUSE_MS`] when `pause`, else resumes; only while tracking is allowed (otherwise nothing changes: the
+/// page's Turn on asks first). Answers with the status as it is now.
+#[tauri::command]
+pub fn tracker_pause(app: tauri::AppHandle, state: tauri::State<'_, Tracking>, pause: bool) -> TrackerStatus {
+    let (now, offset) = now_and_offset();
+    if state.consent() == Consent::Allowed {
+        let paused = state.lock().is_paused(now);
+        if pause && !paused {
+            state.pause_until(now, now + crate::tray::PAUSE_MS, offset);
+        } else if !pause && paused {
+            state.resume();
+        }
+        crate::tray::refresh(&app);
+        tell_page(&app);
+    }
+    state.status(now)
+}
+
 /// When the confirm was last answered (any way: at start, the tray, the page).
 static LAST_ANSWER: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 /// How long after an answer the page's Turn on shows no confirm.
