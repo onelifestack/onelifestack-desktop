@@ -86,6 +86,11 @@ Classic (white, blue `#1a73e8`, light by default; the OneLifeStack bar and sprou
   not fit this app: the CSP needs `'wasm-unsafe-eval'` (sql.js) and the window has no `core:default` (issue #3); the
   cargo tests check both instead (no plain `'unsafe-eval'`, only `allow-api-fetch`).
 
+- **Clean machine** (`.github/workflows/clean-windows.yml`, by hand or on PRs touching setup, updates, the erase or the lab):
+  `lab/cleancheck.mjs` installs, opens, updates and uninstalls the all-users build on a throwaway GitHub Windows, then
+  accountcheck runs. Never run cleancheck on a person's computer. installcheck still looks for per-user installs.
+- `update.rs` starts the setup through `ShellExecuteExW`: it asks for administrator rights, which CreateProcess can't (740).
+
 ## Rules
 - PRs into `develop`; never `main`. Unsigned preview builds until the owner sets up signing; never sign or upload.
 - The tracker records exe and product names only: never window titles, screen contents or keystrokes (a test checks
