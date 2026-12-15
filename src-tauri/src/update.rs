@@ -18,6 +18,8 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 /// Where release builds look for updates.
 pub const RELEASES_API: &str = "https://api.github.com/repos/onelifestack/onelifestack-desktop/releases";
+/// Passive, start the app again, an update (Tauri's NSIS template).
+const INSTALLER_ARGS: &str = "/P /R /UPDATE";
 /// The only place a release build downloads an installer from (GitHub then redirects to its file storage).
 pub const DOWNLOAD_PREFIX: &str = "https://github.com/onelifestack/onelifestack-desktop/releases/download/";
 /// What About says about this build.
@@ -295,14 +297,52 @@ pub fn install(app: &AppHandle, u: Update) {
     });
 }
 
-/// At the very end of Quit (after the page's last take): starts the installer waiting, if any.
-pub fn run_pending() {
-    if let Some((path, sha256)) = PENDING.lock().unwrap_or_else(|p| p.into_inner()).take() {
-        match run_checked(&path, &sha256, |p| std::process::Command::new(p).args(["/P", "/R", "/UPDATE"]).spawn().map(drop)) {
-            Ok(()) => eprintln!("update: installer started"),
-            Err(e) => eprintln!("update: {e}"),
+/// At the very end of Quit (after the page's last take): starts the installer waiting, if any. False when there was one
+/// and it didn't start (the person answered No to Windows, for one): the app then starts again instead of staying gone.
+pub fn run_pending() -> bool {
+    let Some((path, sha256)) = PENDING.lock().unwrap_or_else(|p| p.into_inner()).take() else { return true };
+    match run_checked(&path, &sha256, start_installer) {
+        Ok(()) => {
+            eprintln!("update: installer started");
+            true
+        }
+        Err(e) => {
+            eprintln!("update: {e}");
+            false
         }
     }
+}
+
+/// Starts the installer through the Windows shell. It installs for all users, so its manifest asks for administrator
+/// rights, and only the shell shows that question: CreateProcess (`std::process::Command`) from this unelevated app fails
+/// with ERROR_ELEVATION_REQUIRED (740). Returns once the person has answered; a No is an error (1223).
+#[cfg(windows)]
+fn start_installer(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let file: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let args: Vec<u16> = INSTALLER_ARGS.encode_utf16().chain([0]).collect();
+    // SAFETY: a zeroed SHELLEXECUTEINFOW is valid (all optional); both strings end in 0 and outlive the call
+    unsafe {
+        let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        // NOASYNC: this thread has no message loop and the app quits right after. NO_UI: no error box (the administrator
+        // question is not one and still shows)
+        info.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+        info.lpFile = file.as_ptr();
+        info.lpParameters = args.as_ptr();
+        info.nShow = SW_SHOWNORMAL;
+        if ShellExecuteExW(&mut info) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn start_installer(_: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::other(format!("only Windows has an installer ({INSTALLER_ARGS})")))
 }
 
 /// About: the version and "Unsigned preview build", with Check for updates.
@@ -420,9 +460,22 @@ mod tests {
         assert_eq!(ran, 1);
         assert!(run_checked(&dir.join("missing.exe"), &sha, |_| Ok(())).is_err());
         let src = include_str!("update.rs");
-        let pending = src.split("pub fn run_pending()").nth(1).unwrap().split("\n}\n").next().unwrap();
+        let pending = src.split("pub fn run_pending() -> bool").nth(1).unwrap().split("\n}\n").next().unwrap();
         assert!(pending.contains("run_checked(&path, &sha256,"), "run_pending starts the installer only through the check");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_installer_is_started_through_the_shell_and_a_no_brings_the_app_back() {
+        let conf = include_str!("../tauri.conf.json");
+        assert!(conf.contains(r#""installMode": "perMachine""#));
+        // everything before this module: this test's own words don't count
+        let src = include_str!("update.rs").split("mod tests").next().unwrap();
+        assert!(!src.contains("Command::new"), "CreateProcess can't start an installer that asks for administrator rights");
+        assert!(src.contains("ShellExecuteExW(&mut info)"));
+        let lib = include_str!("lib.rs");
+        assert!(lib.contains("if update::run_pending() {"));
+        assert!(lib.contains("app.request_restart();"));
     }
 
     #[test]

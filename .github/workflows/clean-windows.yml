@@ -1,0 +1,72 @@
+# The installer on a Windows machine that has never had the app (a throwaway GitHub one): install, open, update, uninstall
+# (lab/cleancheck.mjs), then sign-in and the erase after an unlink against local fakes (lab/accountcheck.mjs, issue #33).
+# By hand, and on pull requests that touch what it checks. Publishes nothing.
+name: Clean Windows check
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/clean-windows.yml
+      - lab/**
+      - src-tauri/windows/**
+      - src-tauri/tauri.conf.json
+      - src-tauri/src/update.rs
+      - src-tauri/src/revoke.rs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clean-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  clean:
+    # never the self-hosted runner: it installs for the whole computer
+    if: github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with: { node-version: 22, cache: npm }
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with: { key: clean, cache-bin: "false", save-if: "false" }
+      - name: SPA at the pin
+        shell: powershell
+        env: { OLS_SPA_TOKEN: '${{ secrets.OLS_SPA_TOKEN }}' }
+        run: ./scripts/fetch-spa.ps1
+      - run: npm ci
+      - name: This version's setup, a higher version's setup and the lab build
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p setups
+          npm run tauri build -- --bundles nsis
+          mv target/release/bundle/nsis/*-setup.exe setups/
+          v=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          next=$(node -p "const a='$v'.split('.'); a[2]=+a[2]+1; a.join('.')")
+          echo "{\"version\":\"$next\"}" > next.json
+          npm run tauri build -- --bundles nsis --config next.json
+          mv target/release/bundle/nsis/*-setup.exe setups/
+          npm run build:lab
+          ls -l setups
+          echo "SETUP=$(ls setups/*_"$v"_*)" >> "$GITHUB_ENV"
+          echo "NEXT=$(ls setups/*_"$next"_*)" >> "$GITHUB_ENV"
+      # WebView2 158 takes the debugging port from neither the environment nor HKCU, only from this machine-wide policy
+      - name: Let the checks see the app's page
+        shell: powershell
+        run: |
+          $k = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+          New-Item $k -Force | Out-Null
+          New-ItemProperty $k -Name 'onelifestack-desktop.exe' -Value '--remote-debugging-port=9334' -Force | Out-Null
+      - name: Install, open, update, uninstall
+        shell: bash
+        env: { CLEAN_MACHINE: "yes" }
+        run: node lab/cleancheck.mjs --setup "$SETUP" --next "$NEXT" --lab-exe target/debug/onelifestack-desktop.exe
+      - name: Sign in, sign out, erase after an unlink (issue 33)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: npm run accountcheck

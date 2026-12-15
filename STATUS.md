@@ -1,4 +1,12 @@
-# Resume here (2026-12-08)
+# Resume here (2026-12-15)
+- **0.3.0 is ready to publish as the Windows beta once the owner says so** (PR #50). On a clean GitHub Windows
+  (`clean-windows.yml`): cleancheck 14/14 and accountcheck 11/11, the erase after an unlink (#33) included.
+- **Fixed in PR #50:** an update closed the app and never installed (the all-users setup needs administrator rights, which
+  CreateProcess can't ask for). Builds before it can't update themselves: install the next one by hand.
+- **Not checked:** a person answering Windows' administrator question; a real browser sign-in on a clean machine.
+- **Dropped as a gate:** 0.1.2 → 0.3.0 (0.1.2 was never released). **Then:** onelifestack-app PR #839 (download links).
+
+# Before (2026-12-08)
 - **MVP code is merged into `develop`** (2b5e105: #35 erase on 401 `device_unlinked`; #38 its review fixes). Nothing is released.
 - **Left for the MVP: #33's Windows erase lab.** Run `wincheck --lab` and accountcheck, the "Finishing…" screen, and WebView2 going to `about:blank` on page load. It needs **a Windows test user or machine from the owner**: never install, update or uninstall anything under the `ompra` user.
 - **Follow-up:** #37 (minor).

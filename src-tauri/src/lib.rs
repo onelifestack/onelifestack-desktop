@@ -299,8 +299,12 @@ pub fn run() {
                         // what the page didn't take is kept for the next start (issue #28); taken, the file goes
                         tracking::persist(&app);
                         // an update to install (update.rs): its installer starts now, after the last take
-                        update::run_pending();
-                        app.exit(0);
+                        if update::run_pending() {
+                            app.exit(0);
+                        } else {
+                            // the installer didn't start (No to Windows' question): this version goes on
+                            app.request_restart();
+                        }
                     });
                 }
             }
