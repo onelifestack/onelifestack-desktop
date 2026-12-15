@@ -29,7 +29,7 @@ const DIR = join(process.env.ProgramFiles ?? "C:\\Program Files", "OneLifeStack"
 const MENU = join(process.env.ProgramData ?? "C:\\ProgramData", "Microsoft", "Windows", "Start Menu", "Programs", `${NAME}.lnk`);
 const scratch = resolve(import.meta.dirname, "../.desk/cleancheck");
 const profile = join(scratch, "profile");
-const port = 9373;
+const port = 9334; // accountcheck's too: the workflow's policy names one port
 const results = [];
 function record(name, ok, detail = "") {
   results.push({ name, ok });

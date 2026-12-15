@@ -55,6 +55,13 @@ jobs:
           ls -l setups
           echo "SETUP=$(ls setups/*_"$v"_*)" >> "$GITHUB_ENV"
           echo "NEXT=$(ls setups/*_"$next"_*)" >> "$GITHUB_ENV"
+      # WebView2 158 takes the debugging port from neither the environment nor HKCU, only from this machine-wide policy
+      - name: Let the checks see the app's page
+        shell: powershell
+        run: |
+          $k = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+          New-Item $k -Force | Out-Null
+          New-ItemProperty $k -Name 'onelifestack-desktop.exe' -Value '--remote-debugging-port=9334' -Force | Out-Null
       - name: Install, open, update, uninstall
         shell: bash
         env: { CLEAN_MACHINE: "yes" }
