@@ -3644,6 +3644,34 @@ mod tests {
     }
 
     #[test]
+    fn family_and_sites_calls_are_account_calls_with_every_method() {
+        // the pinned web app's Family page (/api/family...) and Sites list (/api/sites...) use POST, PUT, PATCH and
+        // DELETE as well as GET, with query strings and ids in the path: all reach the server with the access token
+        let calls: [(&str, &str, Option<&[u8]>); 6] = [
+            ("GET", "/api/family", None),
+            ("POST", "/api/family/join/preview", Some(b"{}")),
+            ("PATCH", "/api/family/reminders/r%201", Some(b"{}")),
+            ("PUT", "/api/family/sharing", Some(b"{}")),
+            ("DELETE", "/api/family/invites/i1", None),
+            ("GET", "/api/sites?from=2026-12-01&to=2026-12-07", None),
+        ];
+        let f = fake(vec![(200, b"{}".to_vec()); 7]);
+        let acc = fake_accounts(vec![], Duration::ZERO);
+        let (b, a) = signed_in_through(f.base.clone(), &acc.base, "access-fs77", "refresh-fs77", later());
+        for (m, path, body) in calls {
+            assert_eq!(run(b.send(req(m, path, &[], body))).unwrap().status, 200, "{m} {path}");
+        }
+        run(b.send(req("DELETE", "/api/sites/browsers/b1", &[], None))).unwrap();
+        let seen = f.seen.lock().unwrap();
+        assert_eq!(seen.len(), 7);
+        for s in seen.iter() {
+            assert_eq!(header_of(s, "authorization").as_deref(), Some("Bearer access-fs77"));
+        }
+        assert!(a.signed_in());
+        assert!(acc.forms.lock().unwrap().is_empty(), "a fresh token needs no refresh");
+    }
+
+    #[test]
     fn api_fetch_adds_bearer_and_retries_once_on_401() {
         let f = fake(vec![(401, b"{}".to_vec()), (200, br#"{"id":"u1","email":"a@b.c"}"#.to_vec())]);
         let acc = fake_accounts(vec![(200, token_json("access-new-bb22", "refresh-new-bb22"))], Duration::ZERO);
