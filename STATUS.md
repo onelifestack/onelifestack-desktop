@@ -54,16 +54,16 @@
   takes the signed-in account. **M5:** `lab/signinlab.mjs` is the shared sign-in journey.
 - **Refresh reuse:** racing refreshes share one call; a lost reply is sent again after 0.5 s. **Limit:** accounts
   unreachable for over ~30 s right after a rotation it applied ends the sign-in. **410 `claimer_gone`** reaches the page.
-## Phase 2c (0.3.0): the desktop app becomes My Digital Well Being
+## Phase 2c (0.3.0): the desktop app becomes My Digital Wellbeing
 - **Not run, and it gates every 0.3.0 installer:** the update proof (0.1.2 → 0.3.0, `installcheck`). It needs a
   Windows user that has never had the app, signed in interactively (the app opens a window), with the 0.1.2 setup, the
   0.3.0 setup, a 0.1.2 lab exe (`npm run build:lab` at e408e48) and a 0.3.0 lab exe: `npm run installcheck -- --old
-  OneLifeStack_0.1.2_x64-setup.exe --new "My Digital Well Being_0.3.0_x64-setup.exe" --lab-exe <0.1.2 lab exe>
+  OneLifeStack_0.1.2_x64-setup.exe --new "My Digital Wellbeing_0.3.0_x64-setup.exe" --lab-exe <0.1.2 lab exe>
   --signin-exe <0.3.0 lab exe>`. This worker runs as ompra, whose install is yours, and may not create a user.
   **Give nobody a 0.3.0 installer, and don't update your own copy, until that run passes.**
 - SPA pinned at onelifestack-app 3b364f21 (#37; was 28d130ad), wellbeing role (`VITE_OLS_WELLBEING_HOST=tauri.localhost`); plain everyday
   store (`onelifestack-wellbeing-<userId>`), no vault, no recovery code, sync off until the page turns it on.
-- Name "My Digital Well Being", 0.3.0, Classic look. Identifier stays `com.onelifestack.desktop` (same WebView data,
+- Name "My Digital Wellbeing", 0.3.0, Classic look. Identifier stays `com.onelifestack.desktop` (same WebView data,
   Credential Manager targets, tracking answer, toast id).
 - **Renamed install:** `hooks.nsh` removes the old copy after install (exe, uninstaller file never run, shortcuts,
   uninstall entry, autostart value), never a folder tree or app data. A taskbar pin of the old app breaks.
@@ -96,7 +96,7 @@
 - Last update proof that ran: 0.1.0 → 0.1.1 (2026-12-02), 7/10, 0 failed, 3 not checked (toasts).
 - Not run: update proof (above); installcheck `--signin-exe`; `desk gate` (needs approval); CI: not seen from here.
 ## Known limits
-- Notifications: Windows' settings decide (Settings > System > Notifications > My Digital Well Being; PR #14).
+- Notifications: Windows' settings decide (Settings > System > Notifications > My Digital Wellbeing; PR #14).
 - A native toast answered in the window stays in Action Center. Two reminders due at once with the same words: a
   toast's press goes to the first pop-up.
 - Bridge: `fetch` only, 30 s timeout, abort doesn't cancel, no body cap; its fake-server tests run one at a time.

@@ -250,7 +250,7 @@
       button: "Open the browser again",
     },
     steps: ["Sign in once, in your browser", "Turn on sync in Settings, here and on your phone", "Your phone and this computer show up together"],
-    about: "My Digital Well Being shows where your time goes on this computer. Your phone's screen time shows up here only once sync is on, on both devices. Until then each device keeps its own, and this computer shows only its own. You can turn sync on in Settings after you sign in.",
+    about: "My Digital Wellbeing shows where your time goes on this computer. Your phone's screen time shows up here only once sync is on, on both devices. Until then each device keeps its own, and this computer shows only its own. You can turn sync on in Settings after you sign in.",
     foot: "Sync is off until you turn it on. With it on, we keep your screen time and reminders for 13 months.",
     timed_out: "Your browser didn't come back within 5 minutes.",
     denied: "Sign-in was cancelled in the browser.",
@@ -349,7 +349,7 @@
     mark.src = "/wellbeing-icon.svg";
     mark.alt = "";
     const names = el("div", undefined, { display: "flex", flexDirection: "column" });
-    names.append(el("span", "My Digital Well Being", { font: "400 22px/28px " + FONT }), el("span", "for Windows · beta", { font: "14px/20px " + FONT, color: c.sub }));
+    names.append(el("span", "My Digital Wellbeing", { font: "400 22px/28px " + FONT }), el("span", "for Windows · beta", { font: "14px/20px " + FONT, color: c.sub }));
     brand.append(mark, names);
     const failed = state.step === "failed";
     const words = failed ? null : WORDS[state.step];

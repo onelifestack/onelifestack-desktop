@@ -1,5 +1,5 @@
 // Clean-machine check of the all-users installer (14 Dec 2026: perMachine, C:\Program Files\OneLifeStack\
-// MyDigitalWellBeing). Made for a Windows machine that has never had the app: .github/workflows/clean-windows.yml runs
+// MyDigitalWellbeing). Made for a Windows machine that has never had the app: .github/workflows/clean-windows.yml runs
 // it on a throwaway GitHub one. It installs for the whole computer, so it needs administrator rights and never runs on
 // the owner's: it refuses without CLEAN_MACHINE=yes, and when any copy of the app is there.
 //   node lab/cleancheck.mjs --setup <this>-setup.exe --next <a higher version>-setup.exe --lab-exe <debug exe, this version>
@@ -22,10 +22,10 @@ import { PAGE_TEXT, evaluateIn, kill, plantExpression, readMarkerExpression, sle
 const args = process.argv.slice(2);
 const opt = (name) => { const i = args.indexOf(name); return i >= 0 && args[i + 1] ? resolve(args[i + 1]) : null; };
 const [setup, next, labExe] = [opt("--setup"), opt("--next"), opt("--lab-exe")];
-const NAME = "My Digital Well Being";
+const NAME = "My Digital Wellbeing";
 const EXE = "onelifestack-desktop.exe";
 const UNINSTALL = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
-const DIR = join(process.env.ProgramFiles ?? "C:\\Program Files", "OneLifeStack", "MyDigitalWellBeing");
+const DIR = join(process.env.ProgramFiles ?? "C:\\Program Files", "OneLifeStack", "MyDigitalWellbeing");
 const MENU = join(process.env.ProgramData ?? "C:\\ProgramData", "Microsoft", "Windows", "Start Menu", "Programs", `${NAME}.lnk`);
 const scratch = resolve(import.meta.dirname, "../.desk/cleancheck");
 const profile = join(scratch, "profile");

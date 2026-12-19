@@ -129,7 +129,7 @@ pub fn device_name() -> String {
     if n.is_empty() {
         "Desktop app".into()
     } else {
-        format!("My Digital Well Being on {n}")
+        format!("My Digital Wellbeing on {n}")
     }
 }
 
@@ -197,13 +197,13 @@ macro_rules! result_page {
     ($title:literal, $words:literal) => {
         concat!(
             "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"color-scheme\" content=\"light\">",
-            "<title>My Digital Well Being</title><style>",
+            "<title>My Digital Wellbeing</title><style>",
             "body{margin:0;font:16px/24px Roboto,\"Google Sans\",\"Segoe UI\",system-ui,sans-serif;background:#f9f9ff;color:#1a1b20;",
             "display:grid;place-items:center;min-height:90vh}",
             "main{max-width:30rem;margin:24px;padding:32px;border-radius:28px;background:#dae2f9}",
             "b{display:block;font:500 14px/20px Roboto,\"Google Sans\",\"Segoe UI\",system-ui,sans-serif;color:#1a73e8;margin-bottom:12px}",
             "h1{margin:0 0 12px;font:400 28px/36px Roboto,\"Google Sans\",\"Segoe UI\",system-ui,sans-serif;color:#1a1b20}p{margin:0;color:#44474f}",
-            "</style></head><body><main><b>My Digital Well Being</b><h1>",
+            "</style></head><body><main><b>My Digital Wellbeing</b><h1>",
             $title,
             "</h1><p>",
             $words,
@@ -211,8 +211,8 @@ macro_rules! result_page {
         )
     };
 }
-const DONE_PAGE: &str = result_page!("You're signed in", "You can close this tab and go back to My Digital Well Being.");
-const STOPPED_PAGE: &str = result_page!("Sign-in didn't finish", "Close this tab and try again in My Digital Well Being.");
+const DONE_PAGE: &str = result_page!("You're signed in", "You can close this tab and go back to My Digital Wellbeing.");
+const STOPPED_PAGE: &str = result_page!("Sign-in didn't finish", "Close this tab and try again in My Digital Wellbeing.");
 
 fn answer(s: &mut TcpStream, status: &str, page: &str) {
     let head = format!(
@@ -657,7 +657,7 @@ pub(crate) mod tests {
     fn the_authorize_url_asks_for_the_desktop_client_with_pkce() {
         let a = resolve_accounts(None);
         assert_eq!(a.as_str(), "https://accounts.onelifestack.com/");
-        let u = authorize_url(&a, "http://127.0.0.1:5123/callback", "st", "ch", "My Digital Well Being on PC");
+        let u = authorize_url(&a, "http://127.0.0.1:5123/callback", "st", "ch", "My Digital Wellbeing on PC");
         assert_eq!(u.origin(), a.origin());
         assert_eq!(u.path(), "/oauth2/authorize");
         for (k, v) in [
@@ -668,7 +668,7 @@ pub(crate) mod tests {
             ("state", "st"),
             ("code_challenge", "ch"),
             ("code_challenge_method", "S256"),
-            ("device_name", "My Digital Well Being on PC"),
+            ("device_name", "My Digital Wellbeing on PC"),
         ] {
             assert_eq!(query(&u, k), v, "{k}");
         }

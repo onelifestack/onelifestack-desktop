@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "My Digital Well Being",
+  "productName": "My Digital Wellbeing",
   "version": "0.3.0",
   "identifier": "com.onelifestack.desktop",
   "build": { "frontendDist": "../dist" },
@@ -8,7 +8,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "My Digital Well Being",
+        "title": "My Digital Wellbeing",
         "width": 1200,
         "height": 800,
         "minWidth": 720,

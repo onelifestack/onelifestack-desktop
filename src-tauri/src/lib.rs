@@ -57,7 +57,7 @@ fn open_outside(app: &AppHandle, url: &url::Url) {
     let target = url.to_string();
     app.dialog()
         .message(nav::prompt_text(url))
-        .title("My Digital Well Being")
+        .title("My Digital Wellbeing")
         .kind(MessageDialogKind::Info)
         .buttons(MessageDialogButtons::OkCancelCustom("Open".to_string(), "Cancel".to_string()))
         .show(move |open| {
@@ -251,7 +251,7 @@ pub fn run() {
                     }
                 })
                 .build()?;
-            // closing the window keeps My Digital Well Being in the tray; Quit there ends it
+            // closing the window keeps My Digital Wellbeing in the tray; Quit there ends it
             let w = window.clone();
             window.on_window_event(move |e| {
                 if let WindowEvent::CloseRequested { api, .. } = e {
@@ -278,7 +278,7 @@ pub fn run() {
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("error while building My Digital Well Being")
+        .expect("error while building My Digital Wellbeing")
         .run(|app, event| match event {
             // Quit: first the tracker's open session ends and the page gets a last take (it nudges, then waits for the
             // ack, at most LAST_TAKE_WAIT, on another thread so the page's take is still answered); then the real exit
@@ -333,7 +333,7 @@ mod tests {
     fn identity() {
         let c = conf();
         assert_eq!(c["identifier"], "com.onelifestack.desktop");
-        assert_eq!(c["productName"], "My Digital Well Being");
+        assert_eq!(c["productName"], "My Digital Wellbeing");
     }
 
     #[test]
@@ -430,7 +430,7 @@ mod tests {
         assert_eq!(cap["windows"], serde_json::json!(["main"]));
         // issue #28 M4: the app's name now
         let about = cap["description"].as_str().unwrap();
-        assert!(about.contains("My Digital Well Being") && !about.contains("OneLifeStack"), "{about}");
+        assert!(about.contains("My Digital Wellbeing") && !about.contains("OneLifeStack"), "{about}");
         // phase 4 added allow-reminder-toast (a reminder as a Windows toast); issue #19 the tracking status and the
         // page's Turn on (which only shows the confirm); plan p1c the browser sign-in; nothing else
         assert_eq!(
@@ -517,29 +517,36 @@ mod tests {
 
     #[test]
     fn installer_is_nsis_for_all_users_in_program_files_onelifestack() {
-        // owner, 14 Dec 2026: C:\Program Files\OneLifeStack\MyDigitalWellBeing by default (so setup asks for admin)
+        // owner, 14 Dec 2026: C:\Program Files\OneLifeStack\MyDigitalWellbeing by default (so setup asks for admin)
         let b = &conf()["bundle"];
         assert_eq!(b["targets"], serde_json::json!(["nsis"]));
         assert_eq!(b["windows"]["nsis"]["installMode"], "perMachine");
         let hook = include_str!("../windows/hooks.nsh");
         // only Tauri's own default is swapped (a picked, /D= or remembered folder stays), on the folder page and for
         // a silent setup before the files go in
-        assert!(hook.contains(r#"StrCmp $INSTDIR "$PROGRAMFILES64\${PRODUCTNAME}" 0 +3"#));
-        assert!(hook.contains(r#"StrCpy $INSTDIR "$PROGRAMFILES64\OneLifeStack\MyDigitalWellBeing""#));
+        assert!(hook.contains(r#"StrCmp $INSTDIR "$PROGRAMFILES64\${PRODUCTNAME}" 0 ols_dir_done"#));
+        assert!(hook.contains(r#"StrCpy $INSTDIR "$PROGRAMFILES64\OneLifeStack\MyDigitalWellbeing""#));
         assert!(hook.contains("!define MUI_CUSTOMFUNCTION_GUIINIT OlsGuiInit"));
         let pre = hook.split("!macro NSIS_HOOK_PREINSTALL").nth(1).unwrap().split("!macroend").next().unwrap();
         assert!(pre.contains("!insertmacro OLS_DEFAULT_DIR") && pre.contains("SetOutPath $INSTDIR"));
-        // the per-user copy of 0.3.x and before goes after install: files by name, never run, never the data; its
-        // per-user shortcuts and registration go in the person's own profile, then back to all users
+        // the rename (owner, 19 Dec 2026): 0.3.0 registered itself as "My Digital Well Being", for all users, and older
+        // builds for one user. Both are looked for by that name, never by the new one, and go after install: files by
+        // name, never run, never the data
+        assert!(hook.contains("!define OLS_PREVIOUS_NAME \"My Digital Well\u{20}Being\""));
+        assert_ne!(conf()["productName"], "My Digital Well\u{20}Being");
         let post = hook.split("!macro NSIS_HOOK_POSTINSTALL").nth(1).unwrap().split("!macroend").next().unwrap();
-        assert!(post.trim_end().ends_with("!insertmacro OLS_REMOVE_PER_USER_COPY"));
-        assert!(pre.contains("!insertmacro OLS_CLOSE_PER_USER_COPY"));
-        let pu = hook.split("!macro OLS_REMOVE_PER_USER_COPY").nth(1).unwrap().split("!macroend").next().unwrap();
-        let at = |s: &str| pu.find(s).unwrap_or_else(|| panic!("per-user: {s}"));
-        assert!(at(r#"CreateShortcut "$SMPROGRAMS\${PRODUCTNAME}.lnk""#) < at(r#"Delete "$R0\onelifestack-desktop.exe""#));
-        assert!(at("IfErrors 0 ols_pu_exe_gone") < at("DeleteRegKey"));
-        assert!(at("ols_pu_registration:\n  SetShellVarContext current") < at(r#"Delete "$SMPROGRAMS\${PRODUCTNAME}.lnk""#));
-        let give_up = pu.split("ols_pu_give_up:").nth(1).unwrap();
+        assert!(post.trim_end().ends_with("!insertmacro OLS_REMOVE_PREVIOUS_COPY HKLM all\n  !insertmacro OLS_REMOVE_PREVIOUS_COPY HKCU current\n  !insertmacro OLS_KEEP_START_AT_LOGIN"));
+        // the folder is settled first: a copy in the same one is Tauri's own check's to close
+        let close = pre.find("!insertmacro OLS_CLOSE_PREVIOUS_COPY HKLM").expect("closes the all-users one");
+        assert!(pre.find("!insertmacro OLS_DEFAULT_DIR").unwrap() < close && pre.contains("!insertmacro OLS_CLOSE_PREVIOUS_COPY HKCU"));
+        let prev = hook.split("!macro OLS_REMOVE_PREVIOUS_COPY").nth(1).unwrap().split("!macroend").next().unwrap();
+        let at = |s: &str| prev.find(s).unwrap_or_else(|| panic!("previous copy: {s}"));
+        assert!(!prev.contains(r#"Delete "$SMPROGRAMS\${PRODUCTNAME}"#) && !prev.contains(r#"Delete "$DESKTOP\${PRODUCTNAME}"#));
+        assert!(at(r#"CreateShortcut "$SMPROGRAMS\${PRODUCTNAME}.lnk""#) < at("StrCmp $R0 $R3 ols_prev_registration_${HIVE}"));
+        assert!(at("StrCmp $R0 $R3 ols_prev_registration_${HIVE}") < at(r#"Delete "$R0\onelifestack-desktop.exe""#));
+        assert!(at("IfErrors 0 ols_prev_exe_gone_${HIVE}") < at("DeleteRegKey"));
+        assert!(at("ols_prev_registration_${HIVE}:\n  SetShellVarContext ${CTX}") < at(r#"Delete "$SMPROGRAMS\${OLS_PREVIOUS_NAME}.lnk""#));
+        let give_up = prev.split("ols_prev_give_up_${HIVE}:").nth(1).unwrap();
         assert!(!give_up.contains("DeleteRegKey") && !give_up.contains(r#"Delete "$R0"#));
         // the empty OneLifeStack folder goes after uninstall (RMDir without /r only removes an empty one)
         assert!(hook.contains("!macro NSIS_HOOK_POSTUNINSTALL\n  RMDir \"$PROGRAMFILES64\\OneLifeStack\"\n!macroend"));

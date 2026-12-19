@@ -48,7 +48,7 @@ use url::Url;
 
 pub use crate::tokens::{page_token, MemoryTokenStore, Slot, TokenStore, HELD};
 
-/// Builds talk to My Digital Well Being's production address (owner, 14 Dec 2026; debug builds: unless `OLS_API_BASE`
+/// Builds talk to My Digital Wellbeing's production address (owner, 14 Dec 2026; debug builds: unless `OLS_API_BASE`
 /// says otherwise, e.g. the homelab snapshot https://wellbeing.dev.onelifestack.com).
 pub const DEFAULT_API_BASE: &str = "https://wellbeing.onelifestack.com";
 /// The script the window runs before the SPA; [`bridge_script`] fills in the server's origin.
@@ -1734,7 +1734,7 @@ mod tests {
 
     #[test]
     fn default_base_is_wellbeing_host() {
-        // My Digital Well Being's production address
+        // My Digital Wellbeing's production address
         assert_eq!(DEFAULT_API_BASE, "https://wellbeing.onelifestack.com");
         assert_eq!(resolve_base(None).as_str(), "https://wellbeing.onelifestack.com/");
     }

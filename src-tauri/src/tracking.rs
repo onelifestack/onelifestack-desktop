@@ -77,7 +77,7 @@ pub fn paused_target() -> String {
     format!("{}settings/paused-until", prefix())
 }
 
-/// The Credential Manager target of the person's answer to "may My Digital Well Being track?" ("on" / "off").
+/// The Credential Manager target of the person's answer to "may My Digital Wellbeing track?" ("on" / "off").
 pub fn consent_target() -> String {
     format!("{}settings/tracking", prefix())
 }
@@ -516,7 +516,7 @@ impl Nudger {
     }
 }
 
-/// Asks "may My Digital Well Being track?" with exactly the tracker's notice (Allow / Not now), and keeps the answer. One confirm
+/// Asks "may My Digital Wellbeing track?" with exactly the tracker's notice (Allow / Not now), and keeps the answer. One confirm
 /// at a time. Shown from Rust: the window needs no dialog permission. (Until the SPA has its own permission screen.)
 pub fn ask_consent(app: &tauri::AppHandle) {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -529,7 +529,7 @@ pub fn ask_consent(app: &tauri::AppHandle) {
     let answer = app.clone();
     app.dialog()
         .message(NOTICE)
-        .title("My Digital Well Being")
+        .title("My Digital Wellbeing")
         .kind(MessageDialogKind::Info)
         .buttons(MessageDialogButtons::OkCancelCustom("Allow".to_string(), "Not now".to_string()))
         .show(move |allow| {

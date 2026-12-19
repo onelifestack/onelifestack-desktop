@@ -1,6 +1,6 @@
-# My Digital Well Being for desktop
+# My Digital Wellbeing for desktop
 
-My Digital Well Being for Windows (Tauri 2; this repo was the OneLifeStack desktop app). Sign in with your OneLifeStack
+My Digital Wellbeing for Windows (Tauri 2; this repo was the OneLifeStack desktop app). Sign in with your OneLifeStack
 account to see where your time goes on this computer, and, with sync on, on your phone too. Plan: onelifestack-app
 `docs/superpowers/plans/2026-11-30-p5-desktop.md`.
 

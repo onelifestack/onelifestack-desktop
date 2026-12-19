@@ -1,7 +1,7 @@
 // Install, update and uninstall check on Windows (plan 5 phase 5; desktop-pipeline docs/WINDOWS-CHECK.md, update
 // proof). Run on the Predator itself, never in CI:
 //   npm run installcheck -- --old <previous>-setup.exe --new <this>-setup.exe [--lab-exe <debug exe at the previous version>]
-// Phase 2c: the previous build is OneLifeStack 0.1.2, the new one My Digital Well Being 0.3.0 (same identifier
+// Phase 2c: the previous build is OneLifeStack 0.1.2, the new one My Digital Wellbeing 0.3.0 (same identifier
 // com.onelifestack.desktop, another product name, uninstall key and shortcut).
 // 1. installs the previous build (per-user NSIS, silent) and opens it: Welcome (its own server; nothing is signed in).
 //    That open uses the run's one scratch webview profile and plants markers in it: a localStorage value and an
@@ -10,7 +10,7 @@
 //    reads OLS_UPDATE_FEED) checks a local feed that lists the new installer as a release with its SHA-256, as GitHub
 //    does; it downloads it, checks it, quits and runs it (/P /R /UPDATE), which installs over the previous one and
 //    starts the app again. Without --lab-exe: the new installer over the old one, as that path runs it;
-// 3. after the update: one uninstall entry (My Digital Well Being 0.3.0, the old key gone), the old copy's files gone,
+// 3. after the update: one uninstall entry (My Digital Wellbeing 0.3.0, the old key gone), the old copy's files gone,
 //    one Start menu shortcut (the old one gone, also from the desktop), no autostart entry under the old name, and the
 //    tracking answer (Credential Manager) kept when there was one; then the updated app opens on the same profile: it
 //    shows the sign-in panel (never a recovery code screen), the markers planted by the old app are all still there, and
@@ -28,7 +28,7 @@
 // away (back online, 401 device_unlinked erases this computer's data with no sign-in), and an erase cut short resumes
 // at start (issue #29; the journey lives in lab/signinlab.mjs, shared with wincheck --lab and accountcheck).
 // All of these use a scratch webview profile. Never the snapshot, never the app's own targets; nothing signs up anywhere.
-// It refuses to start when OneLifeStack or My Digital Well Being is installed for this Windows user already (the
+// It refuses to start when OneLifeStack or My Digital Wellbeing is installed for this Windows user already (the
 // owner's own install is never touched). The apps it opens use a scratch webview profile, except the copy the installer
 // starts again (/R), which is stopped (by its process id) as soon as it is seen running. Nothing signs in to a real server.
 import { execFileSync, spawn } from "node:child_process";
@@ -48,7 +48,7 @@ const labExe = opt("--lab-exe");
 const signinExe = opt("--signin-exe");
 const port = Number(opt("--port") ? args[args.indexOf("--port") + 1] : 9353);
 const OLD_NAME = "OneLifeStack";
-const NEW_NAME = "My Digital Well Being";
+const NEW_NAME = "My Digital Wellbeing";
 const UNINSTALL = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\";
 const OLD_KEY = `${UNINSTALL}${OLD_NAME}`;
 const NEW_KEY = `${UNINSTALL}${NEW_NAME}`;

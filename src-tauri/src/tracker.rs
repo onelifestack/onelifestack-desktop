@@ -37,7 +37,7 @@ pub const DAY_MS: i64 = 86_400_000;
 /// At most this many sessions wait for the page; older ones go first (their hours stay counted).
 pub const MAX_PENDING_SESSIONS: usize = 5_000;
 /// What the person is told the tracker records (the permission screen says exactly this).
-pub const NOTICE: &str = "My Digital Well Being notes which app is in front and for how long: the program's file name and its \
+pub const NOTICE: &str = "My Digital Wellbeing notes which app is in front and for how long: the program's file name and its \
 product name. It never records window titles, what is on your screen or what you type. \
 What it notes stays on this computer unless you turn on sync. With sync on, it goes to your OneLifeStack account and is kept for 13 months; you can delete it all at any time.";
 
