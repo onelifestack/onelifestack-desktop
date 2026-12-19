@@ -12,7 +12,7 @@
 //!   background; sync's token, a pairing's, the cookie jar), the device id, its account and the self sign-out mark;
 //! - the tracker's records waiting for the page and their kept copy (`screen-time.bin`, issue #28, and a copy set aside
 //!   as unreadable), and the settings in
-//!   Credential Manager (apps to ignore, a pause, the answer to "may My Digital Well Being track?");
+//!   Credential Manager (apps to ignore, a pause, the answer to "may My Digital Wellbeing track?");
 //! - the temporary copies of files opened in their own app;
 //! - the page's own data: its store (IndexedDB), its storage and cookies (WebView2 clears them all, with the page off
 //!   them on `about:blank` first, so it can't write anything back).
@@ -121,13 +121,13 @@ pub fn keep_pending_before_erase() {
 }
 
 /// What the person is told when the erase couldn't be kept as pending (issue #36 ruling 2).
-pub const UNKEPT_NOTICE: &str = "This computer was unlinked from your account, so My Digital Well Being is removing its data now. Windows didn't let the app note that this is under way: if the app closes before it's done, the removal may need to be repeated.";
+pub const UNKEPT_NOTICE: &str = "This computer was unlinked from your account, so My Digital Wellbeing is removing its data now. Windows didn't let the app note that this is under way: if the app closes before it's done, the removal may need to be repeated.";
 
 /// Tells the person, without waiting for an answer.
 fn tell_unkept(app: &AppHandle) {
     use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
     eprintln!("unlinked: the erase couldn't be kept as pending; it goes on, and the person is told");
-    app.dialog().message(UNKEPT_NOTICE).title("My Digital Well Being").kind(MessageDialogKind::Warning).show(|_| {});
+    app.dialog().message(UNKEPT_NOTICE).title("My Digital Wellbeing").kind(MessageDialogKind::Warning).show(|_| {});
 }
 
 /// At start: an erase that didn't finish runs again (only its page clear when the native erase was done).
@@ -464,7 +464,7 @@ fn show_finishing(w: &tauri::WebviewWindow) {
 /// Writes the "Finishing…" text on the page the window is on.
 fn write_finishing(w: &tauri::WebviewWindow) {
     let js = format!(
-        "document.title='My Digital Well Being';document.documentElement.innerHTML='<body style=\"margin:0;height:100vh;display:flex;align-items:center;justify-content:center;font:15px Segoe UI,system-ui,sans-serif;background:#ffffff;color:#202124;color-scheme:light\"><p>{}</p></body>'",
+        "document.title='My Digital Wellbeing';document.documentElement.innerHTML='<body style=\"margin:0;height:100vh;display:flex;align-items:center;justify-content:center;font:15px Segoe UI,system-ui,sans-serif;background:#ffffff;color:#202124;color-scheme:light\"><p>{}</p></body>'",
         FINISHING_TEXT.replace('\'', "\\'")
     );
     let _ = w.eval(js);

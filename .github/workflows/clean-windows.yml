@@ -62,7 +62,16 @@ jobs:
           $k = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
           New-Item $k -Force | Out-Null
           New-ItemProperty $k -Name 'onelifestack-desktop.exe' -Value '--remote-debugging-port=9334' -Force | Out-Null
+      - name: The public 0.3.0, under the app's old name, is replaced by this version
+        shell: bash
+        env: { CLEAN_MACHINE: "yes" }
+        run: |
+          set -euo pipefail
+          curl -fsSL -o setups/public-0.3.0.exe "https://github.com/onelifestack/onelifestack-desktop/releases/download/v0.3.0/My.Digital.Well.Being_0.3.0_x64-setup.exe"
+          echo "567cd5a57437babcae6220a424eb45213a9215cc01671db2a82ad0ffa41038d3  setups/public-0.3.0.exe" | sha256sum -c -
+          node lab/renamecheck.mjs --old setups/public-0.3.0.exe --setup "$SETUP"
       - name: Install, open, update, uninstall
+        if: ${{ !cancelled() }}
         shell: bash
         env: { CLEAN_MACHINE: "yes" }
         run: node lab/cleancheck.mjs --setup "$SETUP" --next "$NEXT" --lab-exe target/debug/onelifestack-desktop.exe

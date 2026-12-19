@@ -134,7 +134,7 @@ pub fn verified(bytes: &[u8], u: &Update) -> bool {
 /// What About says.
 pub fn about_text(version: &str) -> String {
     format!(
-        "My Digital Well Being {version}\n{PREVIEW}: it isn't code-signed yet, so Windows may warn you when you install or update it."
+        "My Digital Wellbeing {version}\n{PREVIEW}: it isn't code-signed yet, so Windows may warn you when you install or update it."
     )
 }
 
@@ -230,7 +230,7 @@ fn tell(app: &AppHandle, text: &str) {
     if lab_answer() {
         return;
     }
-    app.dialog().message(text).title("My Digital Well Being").kind(MessageDialogKind::Info).show(|_| {});
+    app.dialog().message(text).title("My Digital Wellbeing").kind(MessageDialogKind::Info).show(|_| {});
 }
 
 /// Asks whether to install `u` now.
@@ -239,14 +239,14 @@ pub fn offer(app: &AppHandle, u: Update) {
         return install(app, u);
     }
     let text = format!(
-        "My Digital Well Being {} is ready to install. My Digital Well Being closes, updates and starts again; your data stays.\n\nIt's an {}: Windows may warn you about it.",
+        "My Digital Wellbeing {} is ready to install. My Digital Wellbeing closes, updates and starts again; your data stays.\n\nIt's an {}: Windows may warn you about it.",
         u.version,
         PREVIEW.to_lowercase()
     );
     let answer = app.clone();
     app.dialog()
         .message(text)
-        .title("Update My Digital Well Being")
+        .title("Update My Digital Wellbeing")
         .kind(MessageDialogKind::Info)
         .buttons(MessageDialogButtons::OkCancelCustom("Install".into(), "Not now".into()))
         .show(move |yes| {
@@ -276,7 +276,7 @@ pub fn install(app: &AppHandle, u: Update) {
             if !verified(&bytes, &u) {
                 return Err("the download isn't the release's installer (SHA-256 differs)".into());
             }
-            let dir = std::env::temp_dir().join("My Digital Well Being-update");
+            let dir = std::env::temp_dir().join("My Digital Wellbeing-update");
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             let path = dir.join(&u.name);
             std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
@@ -351,7 +351,7 @@ pub fn about(app: &AppHandle) {
     let answer = app.clone();
     app.dialog()
         .message(about_text(&version))
-        .title("About My Digital Well Being")
+        .title("About My Digital Wellbeing")
         .kind(MessageDialogKind::Info)
         .buttons(MessageDialogButtons::OkCancelCustom("Check for updates".into(), "Close".into()))
         .show(move |check_now| {
@@ -497,6 +497,6 @@ mod tests {
     #[test]
     fn about_says_the_version_and_unsigned_preview_build() {
         let t = about_text("0.2.0");
-        assert!(t.starts_with("My Digital Well Being 0.2.0\nUnsigned preview build"));
+        assert!(t.starts_with("My Digital Wellbeing 0.2.0\nUnsigned preview build"));
     }
 }

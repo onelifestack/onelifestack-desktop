@@ -1,4 +1,4 @@
-# Builds the My Digital Well Being web app (onelifestack-app apps/web, device mode, wellbeing role) at the commit in SPA_COMMIT and puts it in dist\,
+# Builds the My Digital Wellbeing web app (onelifestack-app apps/web, device mode, wellbeing role) at the commit in SPA_COMMIT and puts it in dist\,
 # which the Tauri build embeds. Never copy a build in by hand: the pin is the only source.
 #   scripts\fetch-spa.ps1                the real SPA
 #   scripts\fetch-spa.ps1 -Placeholder   the small page from placeholder\ (enough to compile and run cargo test)

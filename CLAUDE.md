@@ -1,6 +1,6 @@
 # CLAUDE.md — onelifestack-desktop
 
-My Digital Well Being for desktop (was OneLifeStack; Tauri 2, Windows first; identifier still `com.onelifestack.desktop`).
+My Digital Wellbeing for desktop (was OneLifeStack; Tauri 2, Windows first; identifier still `com.onelifestack.desktop`).
 Plans: onelifestack-app `docs/superpowers/plans/2026-11-30-p5-desktop.md`, `2026-12-04-p2c-desktop-wellbeing.md`. Look:
 Classic (white, blue `#1a73e8`, light by default; the OneLifeStack bar and sprout in the platform blue `#0b57d0`; dark only when the SPA's chosen theme is dark, never the OS). `desktop-pipeline` skill, but **not** on the OG Crafts kit.
 
