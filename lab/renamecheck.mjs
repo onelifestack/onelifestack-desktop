@@ -54,6 +54,8 @@ async function uninstall(dir, what) {
   const code = existsSync(un) ? await run(un, ["/S"]) : "no uninstall.exe";
   const gone = await until(() => !entry("HKLM", NEW) && !existsSync(join(dir, EXE)), 60000);
   record(`${what}: uninstalls, with nothing left under either name`, gone && nothingThere() && ![OLD, NEW].some((n) => existsSync(allMenu(n)) || existsSync(allDesk(n)) || value(RUN, n)), `exit ${code}`);
+  // setup remembers its folder even after an uninstall; the next case is a computer that never had the new name
+  try { reg("delete", `HKLM\\Software\\OneLifeStack\\${NEW}`, "/f"); } catch {}
 }
 function oneCopy(what, dir, code) {
   const links = { start: [existsSync(allMenu(NEW)), existsSync(allMenu(OLD)), existsSync(myMenu(OLD))], desktop: [existsSync(allDesk(NEW)), existsSync(allDesk(OLD))] };
