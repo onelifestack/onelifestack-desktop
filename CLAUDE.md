@@ -53,6 +53,9 @@ Classic (white, blue `#1a73e8`, light by default; the OneLifeStack bar and sprou
 - Installs for all users (`perMachine`, admin prompt) in `C:\Program Files\OneLifeStack\MyDigitalWellBeing` (owner,
   14 Dec 2026; `hooks.nsh` swaps Tauri's default folder; a picked, `/D=` or remembered one stays) and removes the per-user
   copy of 0.3.x and before the same way as the old "OneLifeStack" one.
+- Setup: `src-tauri/installer/installer.nsi` = Tauri CLI 2.13.0's NSIS template + five `MDW:` blocks (one click, as
+  Dispatch's; `/WIZARD` for the full one); re-copy it on a CLI bump (`lab/js/installer.test.mjs`). Versions only go up
+  from 0.2.1 (owner reset 21 Dec; v0.3.0/v0.4.0 are hidden drafts: never publish them).
 - `src-tauri/windows/hooks.nsh`: before install, waits for (then closes) a running old copy; after install, removes the old "OneLifeStack" copy (exe, uninstaller file (never run),
   shortcuts, uninstall entry, Run value; never app data) once the new shortcut exists. installcheck: not run yet (STATUS).
 - `src-tauri/src/revoke.rs`: a plain sync 401 on this computer's sign-in forgets it and reloads, erasing nothing. Issue
