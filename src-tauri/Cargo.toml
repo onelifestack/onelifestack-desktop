@@ -1,6 +1,6 @@
 [package]
 name = "onelifestack-desktop"
-version = "0.4.1"
+version = "0.2.1"
 description = "My Digital Wellbeing for desktop"
 license = "LicenseRef-Proprietary"
 publish = false
