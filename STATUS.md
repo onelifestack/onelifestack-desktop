@@ -1,10 +1,19 @@
-# Resume here (2026-12-15)
-- **0.3.0 is ready to publish as the Windows beta once the owner says so** (PR #50). On a clean GitHub Windows
-  (`clean-windows.yml`): cleancheck 14/14 and accountcheck 11/11, the erase after an unlink (#33) included.
-- **Fixed in PR #50:** an update closed the app and never installed (the all-users setup needs administrator rights, which
-  CreateProcess can't ask for). Builds before it can't update themselves: install the next one by hand.
-- **Not checked:** a person answering Windows' administrator question; a real browser sign-in on a clean machine.
-- **Dropped as a gate:** 0.1.2 → 0.3.0 (0.1.2 was never released). **Then:** onelifestack-app PR #839 (download links).
+# Resume here (2026-12-21)
+- **0.2.1 is the public Windows preview** (pre-release, 21 Dec; SHA-256 `b4190a23…f9c6`), linked from
+  wellbeing.onelifestack.com/about. The owner set the number back from 0.4.x to match the Chrome extension (nobody had
+  0.3.0/0.4.0 installed): **v0.3.0 and v0.4.0 are drafts now (hidden, not deleted); never publish them again**, or the
+  update check offers them to 0.2.1. A computer with either must uninstall it first (the setup stops on a downgrade).
+- **One-click setup (#54):** `src-tauri/installer/installer.nsi` is Tauri CLI 2.13.0's template with five `MDW:` blocks
+  (as OGCrafts' Dispatch): a plain double-click shows a 400×240 white card, installs, opens the app; `/WIZARD` gives the
+  full setup; `/S`, `/P` and updates are untouched. **Bumping `@tauri-apps/cli` means re-copying the template** and
+  re-applying the blocks (`lab/js/installer.test.mjs` fails until then). Pictures: `scripts/make-installer-art.mjs`.
+  Checked on clean Windows (`lab/oneclickcheck.mjs`, 6/6, screen pictures as an artifact); the 0.3.0 rename check left
+  the workflow with #55 (`lab/renamecheck.mjs` kept).
+- **Not checked:** a person answering Windows' administrator question; a real browser sign-in on a clean machine;
+  issue #33's erase lab (needs a Windows test user). **Signing / Microsoft Store:** researched 21 Dec, owner: not now.
+
+# Before (2026-12-15)
+- 0.3.0 published 15 Dec after PR #50 (updates need administrator rights: ShellExecuteExW, not CreateProcess).
 
 # Before (2026-12-08)
 - **MVP code is merged into `develop`** (2b5e105: #35 erase on 401 `device_unlinked`; #38 its review fixes). Nothing is released.
