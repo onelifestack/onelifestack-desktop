@@ -168,6 +168,7 @@
   ; still running after 10 s: closed through the Restart Manager (asked first in a setup run by hand)
   ols_pre_close:
   IfSilent ols_pre_shut 0
+  StrCmp $OneClick 1 +2 0 ; a one-click install (installer.nsi) is a setup run by hand: ask
   StrCmp $PassiveMode 1 ols_pre_shut 0
   MessageBox MB_OKCANCEL|MB_ICONINFORMATION "OneLifeStack is still running. Choose OK to close it, so My Digital Wellbeing can take its place." IDOK ols_pre_shut
     Abort "OneLifeStack is still running. Quit it from the tray, then run this setup again."
@@ -251,6 +252,7 @@ FunctionEnd
   Goto ols_prev_pre_wait_${HIVE}
   ols_prev_pre_close_${HIVE}:
   IfSilent ols_prev_pre_shut_${HIVE} 0
+  StrCmp $OneClick 1 +2 0 ; a one-click install (installer.nsi) is a setup run by hand: ask
   StrCmp $PassiveMode 1 ols_prev_pre_shut_${HIVE} 0
   MessageBox MB_OKCANCEL|MB_ICONINFORMATION "${OLS_PREVIOUS_NAME} is still running. Choose OK to close it, so the new version can take its place." IDOK ols_prev_pre_shut_${HIVE}
     Abort "${OLS_PREVIOUS_NAME} is still running. Quit it from the tray, then run this setup again."

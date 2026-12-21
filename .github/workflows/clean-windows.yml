@@ -10,6 +10,7 @@ on:
       - .github/workflows/clean-windows.yml
       - lab/**
       - src-tauri/windows/**
+      - src-tauri/installer/**
       - src-tauri/tauri.conf.json
       - src-tauri/src/update.rs
       - src-tauri/src/revoke.rs
@@ -62,6 +63,14 @@ jobs:
           $k = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
           New-Item $k -Force | Out-Null
           New-ItemProperty $k -Name 'onelifestack-desktop.exe' -Value '--remote-debugging-port=9334' -Force | Out-Null
+      - name: A plain double-click installs in one window and opens the app, then uninstalls
+        shell: bash
+        env: { CLEAN_MACHINE: "yes", SHOTS: "${{ runner.temp }}/one-click" }
+        run: node lab/oneclickcheck.mjs --setup "$SETUP"
+      - name: Pictures of the one-click window
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: one-click-window, path: "${{ runner.temp }}/one-click", if-no-files-found: ignore }
       - name: The public 0.3.0, under the app's old name, is replaced by this version
         shell: bash
         env: { CLEAN_MACHINE: "yes" }
