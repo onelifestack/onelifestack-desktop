@@ -16,5 +16,5 @@
     "contractcheck": "node lab/contractcheck.mjs",
     "probe:hidden": "node lab/probe-hidden.mjs"
   },
-  "devDependencies": { "@tauri-apps/cli": "2.13.0" }
+  "devDependencies": { "@tauri-apps/cli": "2.13.1" }
 }
